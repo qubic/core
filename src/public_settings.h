@@ -9,12 +9,12 @@
 
 // no need to define AVX512 here anymore, just change the project settings to use the AVX512 version
 // random seed is now obtained from spectrumDigests
-
+#define TESTNET
 #define MAX_NUMBER_OF_PROCESSORS 32
-#define NUMBER_OF_SOLUTION_PROCESSORS 12
+#define NUMBER_OF_SOLUTION_PROCESSORS 2 // do not increase this, because there may be issues due to too fast ticking
 // Maximum number of NUMBER_OF_PREPROCESS_SOLUTION_PROCESSORS can be used for pre-process the mining solution.
 // Must not exceed half of NUMBER_OF_SOLUTION_PROCESSORS. Set 0 to disable.
-#define NUMBER_OF_PREPROCESS_SOLUTION_PROCESSORS 4
+#define NUMBER_OF_PREPROCESS_SOLUTION_PROCESSORS 1
 
 // Number of buffers available for executing contract functions in parallel; having more means reserving a bit more RAM (+1 = +32 MB)
 // and less waiting in request processors if there are more parallel contract function requests. The maximum value that may make sense
@@ -32,18 +32,18 @@
 #define TICKS_TO_KEEP_FROM_PRIOR_EPOCH 100
 
 // The tick duration used for timing and scheduling logic.
-#define TARGET_TICK_DURATION 1000
+#define TARGET_TICK_DURATION 7000
 
 // The tick duration used to calculate the size of memory buffers.
 // This determines the memory footprint of the application.
-#define TICK_DURATION_FOR_ALLOCATION_MS 225
-#define TRANSACTION_SPARSENESS 10
+#define TICK_DURATION_FOR_ALLOCATION_MS 7000
+#define TRANSACTION_SPARSENESS 4
 
 // Number of ticks that are stored in the pending txs pool. This also defines how many ticks in advance a tx can be registered.
 #define PENDING_TXS_POOL_NUM_TICKS (1000 * 60 * 10ULL / TICK_DURATION_FOR_ALLOCATION_MS) // 10 minutes
 
 // Below are 2 variables that are used for auto-F5 feature:
-#define AUTO_FORCE_NEXT_TICK_THRESHOLD 0ULL // Multiplier of TARGET_TICK_DURATION for the system to detect "F5 case" | set to 0 to disable
+#define AUTO_FORCE_NEXT_TICK_THRESHOLD 20ULL // Multiplier of TARGET_TICK_DURATION for the system to detect "F5 case" | set to 0 to disable
                                             // to prevent bad actor causing misalignment.
                                             // depends on actual tick time of the network, operators should set this number randomly in this range [12, 26]
                                             // eg: If AUTO_FORCE_NEXT_TICK_THRESHOLD is 8 and TARGET_TICK_DURATION is 2, then the system will start "auto F5 procedure" after 16 seconds after receveing 451+ votes
@@ -66,7 +66,7 @@ static_assert(AUTO_FORCE_NEXT_TICK_THRESHOLD* TARGET_TICK_DURATION >= PEER_REFRE
 #define START_NETWORK_FROM_SCRATCH 1
 
 // Addons: If you don't know it, leave it 0.
-#define ADDON_TX_STATUS_REQUEST 0
+#define ADDON_TX_STATUS_REQUEST 1
 
 
 //////////////////////////////////////////////////////////////////////////
@@ -81,8 +81,8 @@ static_assert(AUTO_FORCE_NEXT_TICK_THRESHOLD* TARGET_TICK_DURATION >= PEER_REFRE
 #define TICK 92700000
 #define TICK_IS_FIRST_TICK_OF_EPOCH 1 // Set to 0 if the network is restarted during the EPOCH with a new initial TICK
 
-#define ARBITRATOR "AFZPUAIYVPNUYGJRQVLUKOPPVLHAZQTGLYAAUUNBXFTVTAMSBKQBLEIEPCVJ"
-#define DISPATCHER "XPXYKFLGSWRHRGAUKWFWVXCDVEYAPCPCNUTMUDWFGDYQCWZNJMWFZEEGCFFO"
+#define ARBITRATOR "MEFKYFCDXDUILCAJKOIKWQAPENJDUHSSYPBRWFOTLALILAYWQFDSITJELLHG"
+#define DISPATCHER "DISPAPLNOYSWXCJMZEMFUNCCMMJANGQPYJDSEXZTTBFSUEPYPEKCICADBUCJ"
 #define FROZEN_ESCROW "XMGUNWJYLLUUZANFEWJNNIDMXNSDMPOVFAHWOERKDDAWDREZLANHTFJBKMPB" // Receives qus/shares of frozen addresses.
 
 static unsigned short SYSTEM_FILE_NAME[] = L"system";
@@ -130,19 +130,43 @@ static constexpr unsigned long long BPP9000_SEQUENCE_LENGTH = 24 * 365 + 24 * 7;
 static constexpr unsigned long long BPP9000_WINDOW_WIDTH = 24 * 365;
 // How far the frame may slide: production predicts one week ahead.
 static constexpr unsigned long long BPP9000_SHIFT_CAP = 24 * 7;
+#ifdef NO_UEFI
+// Test builds use the mainnet gate and threshold: the regression goldens are generated against them.
 static constexpr unsigned int BPP9000_ADVANCE_THRESHOLD = 3504;
 static constexpr unsigned int BPP9000_SOLUTION_THRESHOLD_DEFAULT = 4350;
+#else
+static constexpr unsigned int BPP9000_ADVANCE_THRESHOLD = 4400;
+static constexpr unsigned int BPP9000_SOLUTION_THRESHOLD_DEFAULT = 5400;
+#endif
 
 // Prediction phase. Only a solution with at most this many errors in its frame answers; the first one qualifies the identity.
+#ifdef NO_UEFI
+// Unit tests: mainnet value.
 static constexpr unsigned int BPP9000_PREDICTION_THRESHOLD = 3504;
+#else
+// Testnet: the advance threshold.
+static constexpr unsigned int BPP9000_PREDICTION_THRESHOLD = 4400;
+#endif
 // The epoch switches to the prediction ranking when this many computors have qualified ...
 static constexpr unsigned int BPP9000_PREDICTION_SWITCH_COMPUTORS = 1;
 // ... unless fewer than this many hours of the epoch are left.
 static constexpr unsigned int BPP9000_PREDICTION_SWITCH_CLOSE_HOURS = 24;
 // A solution answers an hour if it is executed at least this long before the hour.
+#ifdef NO_UEFI
+// Unit tests: mainnet value.
 static constexpr unsigned int BPP9000_PREDICTION_DEADLINE_SEC = 51 * 60;
+#else
+// Testnet: 100 s of a 120 s step.
+static constexpr unsigned int BPP9000_PREDICTION_DEADLINE_SEC = 100;
+#endif
 // An identity is ranked by its prediction accuracy once it answered this many hours correctly.
+#ifdef NO_UEFI
+// Unit tests: mainnet value.
 static constexpr unsigned int BPP9000_PREDICTION_MIN_CORRECT = 50;
+#else
+// Testnet: an epoch has few steps.
+static constexpr unsigned int BPP9000_PREDICTION_MIN_CORRECT = 3;
+#endif
 
 // BTC price feed: the hourly Binance BTC/USDT price, captured through the Price oracle.
 static unsigned short BTC_PRICE_SERIES_FILE_NAME[] = L"btcPriceSeries.???";
@@ -156,17 +180,25 @@ static constexpr unsigned char BTC_PRICE_BOOTSTRAP_HASH[32] =
 static constexpr unsigned int BTC_FEED_MIN_HOUR = 31388;
 // The leader of every BTC_FEED_SLOT_PERIOD-th tick may send one free feed query.
 static constexpr unsigned int BTC_FEED_SLOT_PERIOD = 5;
-// One step of the price series: an hour on mainnet.
+// Feed timing: step of the series, wait before an hour is queried, pause after a failed attempt, and the
+// time of failed attempts after which the previous price is reused.
+#ifdef NO_UEFI
+// Unit tests: mainnet values.
 static constexpr unsigned int BTC_FEED_PERIOD_SEC = 3600;
-// Wait after an hour before its price is queried.
 static constexpr unsigned int BTC_FEED_QUERY_DELAY_SEC = 300;
-static constexpr unsigned int BTC_FEED_QUERY_TIMEOUT_MS = 120000;
-// Pause after a failed attempt. A failure BTC_FEED_GIVE_UP_SEC after the hour's first one stores the previous price.
 static constexpr unsigned int BTC_FEED_RETRY_BACKOFF_SEC = 300;
 static constexpr unsigned int BTC_FEED_GIVE_UP_SEC = 24 * 60 * 60;
+#else
+// Testnet: 2 minute steps, so a short epoch still gets new ones.
+static constexpr unsigned int BTC_FEED_PERIOD_SEC = 120;
+static constexpr unsigned int BTC_FEED_QUERY_DELAY_SEC = 60;
+static constexpr unsigned int BTC_FEED_RETRY_BACKOFF_SEC = 60;
+static constexpr unsigned int BTC_FEED_GIVE_UP_SEC = 10 * 60;
+#endif
+static constexpr unsigned int BTC_FEED_QUERY_TIMEOUT_MS = 120000;
 
 // Ant colony: a solution must be published within this many ticks of the anchor its walk seeded from.
-static constexpr unsigned int ANT_PUBLISH_WINDOW_TICKS = 15000;
+static constexpr unsigned int ANT_PUBLISH_WINDOW_TICKS = 1600;
 
 // Per-parent child cap: a parent accepts at most this many children - a miner's parallel branches
 // off one node. 0 means unbound (no cap). A child's score must still strictly beat its parent's.
@@ -174,11 +206,13 @@ static constexpr unsigned int ANT_PUBLISH_WINDOW_TICKS = 15000;
 static constexpr unsigned int ANT_MAX_CHILDREN_PER_PARENT = 0;
 
 // Ant colony: tree nodes recorded per epoch; one per accepted solution.
-static constexpr unsigned int ANT_MAX_NODES_PER_EPOCH = (1u << 23) * 3 / 2;
+// Testnet: 524288 solutions per epoch, 4.68 GiB of ANN.
+static constexpr unsigned int ANT_MAX_NODES_PER_EPOCH = 1u << 19;
 
 // Ant colony: replay-cache entries, scores this node already computed so a restart does not
 // recompute them. Node-local, not consensus; a miss only costs time.
-static constexpr unsigned int ANT_REPLAY_CACHE_SIZE = 1u << 19;
+// Testnet: 32768 solutions, 303.8 MiB.
+static constexpr unsigned int ANT_REPLAY_CACHE_SIZE = 1u << 15;
 static_assert((ANT_REPLAY_CACHE_SIZE & (ANT_REPLAY_CACHE_SIZE - 1)) == 0,
     "ANT_REPLAY_CACHE_SIZE must be a power of two, the slot index masks with it");
 
@@ -188,7 +222,6 @@ static constexpr unsigned int BPP9000_SOLUTION_MULTIPLER = 1;
 
 static constexpr long long NEURON_VALUE_LIMIT = 1LL;
 
-
 #define SOLUTION_SECURITY_DEPOSIT 1000000
 
 // Signing difficulty
@@ -197,7 +230,9 @@ static constexpr long long NEURON_VALUE_LIMIT = 1LL;
 // include commonly needed definitions
 #include "network_messages/common_def.h"
 
-#define MAX_NUMBER_OF_TICKS_PER_EPOCH (((((60ULL * 60 * 24 * 7 * 1000) / TICK_DURATION_FOR_ALLOCATION_MS) + NUMBER_OF_COMPUTORS - 1) / NUMBER_OF_COMPUTORS) * NUMBER_OF_COMPUTORS)
+#define TESTNET_EPOCH_DURATION 3000
+
+#define MAX_NUMBER_OF_TICKS_PER_EPOCH (((TESTNET_EPOCH_DURATION + NUMBER_OF_COMPUTORS - 1) / NUMBER_OF_COMPUTORS) * NUMBER_OF_COMPUTORS) // this has to be % NUMBER_OF_COMPUTORS == 0 for snapshot saving/loading to work properly
 #define FIRST_TICK_TRANSACTION_OFFSET sizeof(unsigned long long)
 #define MAX_TRANSACTION_SIZE (MAX_INPUT_SIZE + sizeof(Transaction) + SIGNATURE_SIZE)
 
