@@ -517,7 +517,7 @@ TEST(TestPredictionPhase, RankingKeyOrdersByAccuracyThenCountedHours)
             }
         }
     }
-    ASSERT_GT(entries.size(), 10000u);
+    ASSERT_GT(entries.size(), 5000u);
 
     unsigned long long wrong = 0;
     for (const PredictionEntry& a : entries)
@@ -551,9 +551,9 @@ TEST(TestPredictionPhase, RankingKeyOrdersByAccuracyThenCountedHours)
 
 TEST(TestPredictionPhase, RankingKeyValues)
 {
-    // 18 of 24 before 20 of 30; at the same accuracy 27 of 36 before 18 of 24.
-    EXPECT_LT(PredictionPhase::rankingKey(counted(24, 18)), PredictionPhase::rankingKey(counted(30, 20)));
-    EXPECT_LT(PredictionPhase::rankingKey(counted(36, 27)), PredictionPhase::rankingKey(counted(24, 18)));
+    // 54 of 72 before 60 of 90; at the same accuracy 81 of 108 before 54 of 72.
+    EXPECT_LT(PredictionPhase::rankingKey(counted(72, 54)), PredictionPhase::rankingKey(counted(90, 60)));
+    EXPECT_LT(PredictionPhase::rankingKey(counted(108, 81)), PredictionPhase::rankingKey(counted(72, 54)));
     // A record of the minimum of correct hours with none wrong is before every record with a wrong hour.
     EXPECT_LT(PredictionPhase::rankingKey(counted(BPP9000_PREDICTION_MIN_CORRECT, BPP9000_PREDICTION_MIN_CORRECT)),
         PredictionPhase::rankingKey(counted(PREDICTION_MAX_HOURS, PREDICTION_MAX_HOURS - 1)));

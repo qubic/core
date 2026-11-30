@@ -29,8 +29,8 @@ enough counted hours the identity is ranked by its **accuracy**.
 | Only an accepted solution with `error <= BPP9000_PREDICTION_THRESHOLD` (3504) in its frame, at any shift, **answers**. An identity **qualifies** with its first one. | only a qualified identity takes part in the prediction; a root child or any other solution above the threshold changes no answer | 2.4a |
 | The epoch **switches** when `BPP9000_PREDICTION_SWITCH_COMPUTORS` (1) computor has qualified, unless 24 hours or less of the epoch are left. | without a switch the epoch stays in training | 2.4a |
 | After the switch the **last accepted** solution of an identity that is within the threshold gives its answers, also when it is weaker than an earlier one. | the answers of every hour that is still open are replaced | 2.4a |
-| A solution answers hour `H` only if it is executed at least `BPP9000_PREDICTION_DEADLINE_SEC` (1800 s, 30 minutes) before `H`. | a later solution is valid but answers only the hours after `H` | 2.4a |
-| An identity with `BPP9000_PREDICTION_MIN_CORRECT` (12) correct hours is ranked by its **accuracy**: correct hours / counted hours. | it ranks above every identity that is not ranked by accuracy; those stay ranked as in training | 2.4a |
+| A solution answers hour `H` only if it is executed at least `BPP9000_PREDICTION_DEADLINE_SEC` (3060 s, 51 minutes) before `H`. | a later solution is valid but answers only the hours after `H` | 2.4a |
+| An identity with `BPP9000_PREDICTION_MIN_CORRECT` (50) correct hours is ranked by its **accuracy**: correct hours / counted hours. | it ranks above every identity that is not ranked by accuracy; those stay ranked as in training | 2.4a |
 
 **What a miner or pool has to change**
 
@@ -433,7 +433,7 @@ and the identity has qualified. When the price of `H` is stored (section 2.3a), 
 takes part gets one more counted hour, and one more correct hour if its answer equals the target of
 `H`. A filled hour (no price of its own) is counted for nobody.
 
-**Ranking.** An identity is **ranked by accuracy** once it has `BPP9000_PREDICTION_MIN_CORRECT` (12)
+**Ranking.** An identity is **ranked by accuracy** once it has `BPP9000_PREDICTION_MIN_CORRECT` (50)
 correct hours, however many hours were counted for it. Once ranked by accuracy it stays so for the rest of
 the epoch. Its accuracy is its correct hours divided by its counted hours. The order of the ranking is:
 
@@ -443,25 +443,28 @@ the epoch. Its accuracy is its correct hours divided by its counted hours. The o
 
 ```
 counted hours   correct   ranked by accuracy
-     11           11      no    fewer than 12 correct hours
-     12           12      yes   100%
-     13           12      yes   92.3%
-     24           11      no    fewer than 12 correct hours
-     24           18      yes   75%, behind 27 of 36 (same accuracy, more counted hours)
+     49           49      no    fewer than 50 correct hours
+     50           50      yes   100%
+     51           50      yes   98.0%
+    100           49      no    fewer than 50 correct hours
+     72           54      yes   75%, behind 81 of 108 (same accuracy, more counted hours)
 ```
 
-Accuracies are compared exactly: 18 of 24 equals 27 of 36. A new solution does not change the accuracy
+Accuracies are compared exactly: 54 of 72 equals 81 of 108. A new solution does not change the accuracy
 of its identity; it only changes the answers for the hours that are still open. Seats are given from
 the ranking as before.
 
 ```
-example with the deadline at 30 minutes, predicted hour 16:00 UTC
+example with the deadline at 51 minutes, predicted hour 16:00 UTC
 
 15:00      price that the target of 16:00 is compared with
-15:30:00   deadline: last time a solution can still answer 16:00
+~15:05     the 15:00 price is stored (section 2.3a)
+15:09:00   deadline: last time a solution can still answer 16:00
 16:00      the predicted price
 ~16:05     the 16:00 price is stored; every identity that takes part gets the hour as correct or wrong
 ```
+
+A solution is graded on the 15:00 price only if its anchor tick is after the tick that stored it.
 
 **Consensus.** The prediction state is folded into `resourceTestingDigest` in the switch tick and
 after every counted hour. A node that switches or counts differently differs from the network in its
