@@ -1668,8 +1668,14 @@ static bool ipoTargetAfterQpool()
         && contractDescriptions[TESTEXD_CONTRACT_INDEX].constructionEpoch - 1
             >= contractDescriptions[QPOOL_CONTRACT_INDEX].constructionEpoch;
 }
+// The Windows build uses googletest 1.8.1, which has no GTEST_SKIP, so the
+// test just reports why it does nothing and returns.
 #define QPOOL_REQUIRE_IPO_TARGET() \
-    if (!ipoTargetAfterQpool()) GTEST_SKIP() << "no IPO contract after QPOOL in this build"
+    if (!ipoTargetAfterQpool()) \
+    { \
+        std::cout << "[  NOTE    ] no IPO contract after QPOOL in this build; test not run" << std::endl; \
+        return; \
+    }
 
 class ContractTestingQPoolFlows : public ContractTestingQPoolVenues
 {
