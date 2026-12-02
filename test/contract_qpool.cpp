@@ -3,6 +3,8 @@
 #include "contract_testing.h"
 
 #include <map>
+#include <random>
+#include <string>
 #include <vector>
 
 // Pause contract logging for the whole binary (same rationale as
@@ -688,13 +690,24 @@ TEST(TestQPool, SeatSaleTransfersCostUnitsAndPaysSeller)
     EXPECT_EQ(t.buyPosition(CAROL, hid, ALICE, 49999).returnCode, QPOOL_ERR_PRICE_TOO_HIGH);
     EXPECT_EQ(getBalance(CAROL) - before, 49999LL);
 
+    // Carol is new to the pool, so the ask alone is not enough: a first seat
+    // takes a roster slot and costs the join fee on top. Refunded in full.
+    before = getBalance(CAROL);
+    EXPECT_EQ(t.buyPosition(CAROL, hid, ALICE, 50000).returnCode, QPOOL_ERR_INSUFFICIENT_FEE);
+    EXPECT_EQ(getBalance(CAROL) - before, 50000LL);
+
     sint64 sellerBefore = getBalance(ALICE);
-    auto b = t.buyPosition(CAROL, hid, ALICE, 50000);
+    uint64 revenueBefore = t.getStats().pendingRevenue;
+    before = getBalance(CAROL);
+    auto b = t.buyPosition(CAROL, hid, ALICE, 50000 + QPOOL_JOIN_FEE + 7);
     EXPECT_EQ(b.returnCode, QPOOL_OK);
     EXPECT_EQ(b.costUnitsBought, 300000ULL);
+    // Charged the ask plus the join fee; the extra 7 comes back.
+    EXPECT_EQ(getBalance(CAROL) - before, 7LL);
     // QU goes to the seller, not the pool -- minus the 1% management fee
     // (50000 * 1% = 500), same rate as a dividend or a market sale.
     EXPECT_EQ(getBalance(ALICE) - sellerBefore, 49500LL);
+    EXPECT_EQ(t.getStats().pendingRevenue - revenueBefore, 500 + QPOOL_JOIN_FEE);
 
     EXPECT_EQ(t.getPosition(hid, ALICE).cost, 300000ULL);
     EXPECT_EQ(t.getPosition(hid, CAROL).cost, 300000ULL);
@@ -718,7 +731,7 @@ TEST(TestQPool, SeatSaleDoesNotStealAlreadyEarnedPayouts)
 
     // Alice sells her whole seat AFTER the dividend accrued.
     EXPECT_EQ(t.offerPosition(ALICE, hid, 600000, 10000), QPOOL_OK);
-    EXPECT_EQ(t.buyPosition(CAROL, hid, ALICE, 10000).returnCode, QPOOL_OK);
+    EXPECT_EQ(t.buyPosition(CAROL, hid, ALICE, 10000 + QPOOL_JOIN_FEE).returnCode, QPOOL_OK);
 
     // Alice keeps what she earned while holding the seat.
     EXPECT_EQ(t.getPosition(hid, ALICE).owed, 59399ULL);
@@ -778,7 +791,13 @@ TEST(TestQPool, PermissionedPoolGatesEveryEntryPoint)
 
     // Admitted buyers can still fill it.
     EXPECT_EQ(t.setAdmission(CREATOR, c.poolId, CAROL, 1), QPOOL_OK);
-    EXPECT_EQ(t.buyPosition(CAROL, hid, ALICE, 5000).returnCode, QPOOL_OK);
+    EXPECT_EQ(t.buyPosition(CAROL, hid, ALICE, 5000 + QPOOL_JOIN_FEE).returnCode, QPOOL_OK);
+
+    // The creator curates admission and counts as admitted everywhere.
+    EXPECT_EQ(t.contribute(CREATOR, c.poolId, 100000 + QPOOL_JOIN_FEE).returnCode, QPOOL_OK);
+    EXPECT_EQ(t.offerPosition(BOB, hid, 1000, 100), QPOOL_OK);
+    EXPECT_EQ(t.buyPosition(CREATOR, hid, BOB, 100).returnCode, QPOOL_OK);
+    EXPECT_EQ(t.getPool(c.poolId).admittedCount, 3ULL);
 }
 
 TEST(TestQPool, RevokingAdmissionCannotClawBackOwnedSeats)
@@ -955,11 +974,18 @@ TEST(TestQPool, EndEpochSplitsRevenueEightyTwenty)
 
     t.endEpoch();
 
-    // 80% = 80,000,000 -> 118,343 per share * 676 = 79,999,868 distributed.
-    // 20% = 20,000,000 burned. Remainder carries over.
-    EXPECT_EQ(t.getStats().totalDistributedToShareholders, 79999868ULL);
-    EXPECT_EQ(t.getStats().totalBurned, 20000000ULL);
-    EXPECT_EQ(t.getStats().pendingRevenue, 100000000ULL - 79999868ULL - 20000000ULL);
+    // The operating reserve (100,000) stays; 99,900,000 is split.
+    // 80% = 79,920,000 -> 118,224 per share * 676 = 79,919,424 distributed.
+    // 20% = 19,980,000 burned. Reserve plus remainder carry over.
+    EXPECT_EQ(t.getStats().totalDistributedToShareholders, 79919424ULL);
+    EXPECT_EQ(t.getStats().totalBurned, 19980000ULL);
+    EXPECT_EQ(t.getStats().pendingRevenue, 100000000ULL - 79919424ULL - 19980000ULL);
+    EXPECT_GE(t.getStats().pendingRevenue, QPOOL_OPERATING_RESERVE);
+
+    // Below reserve + distribution floor nothing more is paid out.
+    t.endEpoch();
+    EXPECT_EQ(t.getStats().totalDistributedToShareholders, 79919424ULL);
+    EXPECT_EQ(t.getStats().totalBurned, 19980000ULL);
 }
 
 TEST(TestQPool, EndEpochCarriesRevenueBelowThreshold)
@@ -1190,7 +1216,7 @@ public:
         own.cost = budget - budget * 6 / 10;
         getState()->ownership.set(QPOOL::OwnKey{ BOB, hid }, own);
 
-        QPOOL::Contribution c{ 0, 0, 0, 0 };
+        QPOOL::Contribution c{ 0, 0, 0, 0, 0 };
         getState()->contributions.get(QPOOL::ContribKey{ ALICE, pid }, c);
         c.uncommitted -= budget * 6 / 10; c.committed += budget * 6 / 10;
         getState()->contributions.set(QPOOL::ContribKey{ ALICE, pid }, c);
@@ -1337,7 +1363,7 @@ TEST(TestQPoolAudit, F4_SecondIpoBuyWaitsForTheActiveOne)
     ASSERT_EQ(p.returnCode, QPOOL_OK);
     t.passProposal(p.proposalId);
     const sint64 contractBefore = getBalance(QPOOL_ID);
-    EXPECT_EQ(t.execute(CREATOR, p.proposalId).returnCode, QPOOL_ERR_IPO_BUSY);
+    EXPECT_EQ(t.execute(ALICE, p.proposalId).returnCode, QPOOL_ERR_IPO_BUSY);
     EXPECT_EQ(t.getProposal(p.proposalId).status, QPOOL_PROP_PASSED);
     EXPECT_EQ(t.getMember(pid, ALICE).uncommitted, 600000ULL);
     EXPECT_EQ(getBalance(QPOOL_ID), contractBefore);
@@ -1362,7 +1388,7 @@ TEST(TestQPoolAudit, F5_F6_FailedSwapChangesNothingAndVoterStaysLocked)
 
     // F5: there is no QSWAP pool for the token, so QSWAP refunds everything.
     const sint64 contractBefore = getBalance(QPOOL_ID);
-    EXPECT_EQ(t.execute(CREATOR, p.proposalId).returnCode, QPOOL_ERR_EXTERNAL_CALL);
+    EXPECT_EQ(t.execute(DAVE, p.proposalId).returnCode, QPOOL_ERR_EXTERNAL_CALL);
     EXPECT_EQ(getBalance(QPOOL_ID), contractBefore);
     EXPECT_EQ(t.getProposal(p.proposalId).status, QPOOL_PROP_PASSED);
     EXPECT_EQ(t.getMember(pid, ALICE).uncommitted, 600000ULL);
@@ -1396,7 +1422,7 @@ TEST(TestQPoolAudit, F5b_QxBuyAndSellAreSettledInsideExecute)
     ASSERT_EQ(p.returnCode, QPOOL_OK);
     t.passProposal(p.proposalId);
     const sint64 contractBefore = getBalance(QPOOL_ID);
-    auto e = t.execute(CREATOR, p.proposalId);
+    auto e = t.execute(ALICE, p.proposalId);
     ASSERT_EQ(e.returnCode, QPOOL_OK);
     EXPECT_EQ(e.acquired, 10ULL);
     EXPECT_EQ(getBalance(QPOOL_ID), contractBefore - 10000); // the unfilled half came back
@@ -1419,7 +1445,7 @@ TEST(TestQPoolAudit, F5b_QxBuyAndSellAreSettledInsideExecute)
     auto s = t.propose(ALICE, pid, QPOOL_KIND_SELL_QX, tok, 1, 10, 900, e.holdingId);
     ASSERT_EQ(s.returnCode, QPOOL_OK);
     t.passProposal(s.proposalId);
-    auto x = t.execute(CREATOR, s.proposalId);
+    auto x = t.execute(ALICE, s.proposalId);
     ASSERT_EQ(x.returnCode, QPOOL_OK);
     // 9,000 less QX's 28 fee = 8,972; less QPOOL's 1% = 8,883 to the members.
     EXPECT_EQ(x.proceeds, 8883ULL);
@@ -1459,7 +1485,9 @@ TEST(TestQPoolAudit, F7_VotedSeatsCannotChangeHandsUntilFinal)
     t.advanceTicks(QPOOL_EXECUTE_WINDOW + 1);
     EXPECT_EQ(t.execute(CREATOR, p.proposalId).returnCode, QPOOL_ERR_WINDOW_CLOSED);
     EXPECT_EQ(t.getPosition(hid, ALICE).voteLocks, 0ULL);
-    EXPECT_EQ(t.buyPosition(CAROL, hid, ALICE, 1).returnCode, QPOOL_OK);
+    // Carol is new to the pool, so she also pays the join fee.
+    EXPECT_EQ(t.buyPosition(CAROL, hid, ALICE, 1).returnCode, QPOOL_ERR_INSUFFICIENT_FEE);
+    EXPECT_EQ(t.buyPosition(CAROL, hid, ALICE, 1 + QPOOL_JOIN_FEE).returnCode, QPOOL_OK);
 }
 
 // F8: a failed Execute writes nothing: no frozen money, no half-made holding.
@@ -1474,7 +1502,7 @@ TEST(TestQPoolAudit, F8_FailedExecuteLeavesMembersUntouched)
     t.passProposal(p.proposalId);
 
     const sint64 contractBefore = getBalance(QPOOL_ID);
-    EXPECT_EQ(t.execute(CREATOR, p.proposalId).returnCode, QPOOL_ERR_IPO_REJECTED);
+    EXPECT_EQ(t.execute(ALICE, p.proposalId).returnCode, QPOOL_ERR_IPO_REJECTED);
     EXPECT_EQ(getBalance(QPOOL_ID), contractBefore);
     EXPECT_EQ(t.getMember(pid, ALICE).uncommitted, 600000ULL);
     EXPECT_EQ(t.getMember(pid, ALICE).committed, 0ULL);
@@ -1694,10 +1722,11 @@ public:
         auto p = propose(proposer, pid, kind, asset, quAmount, shares, price, holdingId);
         EXPECT_EQ(p.returnCode, QPOOL_OK);
         passProposal(p.proposalId);
-        return execute(CREATOR, p.proposalId);
+        return execute(ALICE, p.proposalId); // only a YES voter may execute
     }
 
-    void checkInvariants(const char* where)
+    // Returns the QU the contract holds beyond everything it owes.
+    sint64 checkInvariants(const char* where)
     {
         SCOPED_TRACE(where);
         QPOOL::StateData* s = getState();
@@ -1710,7 +1739,7 @@ public:
             uint64 sum = 0;
             for (uint64 j = 0; j < pool.contributorCount; ++j)
             {
-                QPOOL::Contribution c{ 0, 0, 0, 0 };
+                QPOOL::Contribution c{ 0, 0, 0, 0, 0 };
                 s->contributions.get(QPOOL::ContribKey{ s->members.get(p * QPOOL_MAX_CONTRIBUTORS_PER_POOL + j), p }, c);
                 sum += c.uncommitted;
             }
@@ -1765,6 +1794,150 @@ public:
 
         EXPECT_GE((uint64)getBalance(QPOOL_ID), owed) << "contract cannot cover what it owes";
         EXPECT_EQ(s->venueCallActive, 0ULL);
+        checkRecords();
+        return getBalance(QPOOL_ID) - (sint64)owed;
+    }
+
+    bool onRoster(uint64 poolId, const id& who)
+    {
+        QPOOL::Pool pool = getState()->pools.get(poolId);
+        for (uint64 j = 0; j < pool.contributorCount; ++j)
+            if (getState()->members.get(poolId * QPOOL_MAX_CONTRIBUTORS_PER_POOL + j) == who) return true;
+        return false;
+    }
+
+    static std::string keyOf(const id& who, uint64 n)
+    {
+        return std::string((const char*)&who, sizeof(who)) + std::string((const char*)&n, sizeof(n));
+    }
+
+    // Records that must agree with each other: rosters, vote locks, live
+    // proposals, payer chains, the active IPO holding, and QX orders.
+    void checkRecords()
+    {
+        QPOOL::StateData* s = getState();
+
+        // Rosters hold no duplicates.
+        for (uint64 p = 0; p < s->poolCount && p < QPOOL_MAX_POOLS; ++p)
+        {
+            QPOOL::Pool pool = s->pools.get(p);
+            for (uint64 a = 0; a < pool.contributorCount; ++a)
+                for (uint64 b = a + 1; b < pool.contributorCount; ++b)
+                    EXPECT_NE(s->members.get(p * QPOOL_MAX_CONTRIBUTORS_PER_POOL + a),
+                              s->members.get(p * QPOOL_MAX_CONTRIBUTORS_PER_POOL + b)) << "duplicate in roster of pool " << p;
+        }
+
+        // Every vote belongs to a proposal that is still open or passed and to
+        // a voter on that pool's roster (or _releaseVotes could not find it),
+        // and the locks add up to exactly the votes that back them.
+        std::map<std::string, uint64> buyLocks, sellLocks, liveCount;
+        for (sint64 i = s->votes.nextElementIndex(NULL_INDEX); i != NULL_INDEX; i = s->votes.nextElementIndex(i))
+        {
+            const QPOOL::VoteKey& k = s->votes.key(i);
+            const QPOOL::VoteChoice& v = s->votes.value(i);
+            QPOOL::Proposal p = s->proposals.get(k.proposalId);
+            EXPECT_TRUE(p.kind != 0 && (p.status == QPOOL_PROP_OPEN || p.status == QPOOL_PROP_PASSED))
+                << "vote left on proposal " << k.proposalId << " with status " << p.status;
+            EXPECT_TRUE(onRoster(p.poolId, k.voter)) << "voter not on the roster of pool " << p.poolId;
+            if (p.kind <= QPOOL_KIND_BUY_IPO) buyLocks[keyOf(k.voter, p.poolId)] += v.weight;
+            else sellLocks[keyOf(k.voter, p.holdingId)] += 1;
+            liveCount[keyOf(k.voter, p.poolId)] += 1;
+        }
+        for (sint64 i = s->contributions.nextElementIndex(NULL_INDEX); i != NULL_INDEX;
+             i = s->contributions.nextElementIndex(i))
+        {
+            const QPOOL::ContribKey& k = s->contributions.key(i);
+            const QPOOL::Contribution& c = s->contributions.value(i);
+            EXPECT_EQ(c.lockedForVotes, buyLocks[keyOf(k.member, k.poolId)]) << "buy-vote lock drifted";
+            EXPECT_EQ(c.liveVotes, liveCount[keyOf(k.member, k.poolId)]) << "live-vote count drifted";
+            EXPECT_LE(c.liveVotes, QPOOL_MAX_LIVE_VOTES_PER_MEMBER);
+            EXPECT_TRUE(onRoster(k.poolId, k.member)) << "member record without a roster entry";
+        }
+        // Admission and deposit counters match their records and stay within their caps.
+        std::map<uint64, uint64> admittedPerPool, depositsPerPool;
+        for (sint64 i = s->admitted.nextElementIndex(NULL_INDEX); i != NULL_INDEX; i = s->admitted.nextElementIndex(i))
+            admittedPerPool[s->admitted.key(i).poolId] += 1;
+        for (uint64 hid = 0; hid < s->holdingCount; ++hid)
+        {
+            QPOOL::Holding h = s->holdings.get(hid);
+            if (h.active != 0 && h.deposited != 0) depositsPerPool[h.poolId] += 1;
+        }
+        for (uint64 p = 0; p < s->poolCount && p < QPOOL_MAX_POOLS; ++p)
+        {
+            QPOOL::Pool pool = s->pools.get(p);
+            EXPECT_EQ(pool.admittedCount, admittedPerPool[p]) << "admitted count of pool " << p;
+            EXPECT_LE(pool.admittedCount, QPOOL_MAX_ADMITTED_PER_POOL);
+            EXPECT_EQ(pool.depositCount, depositsPerPool[p]) << "deposit count of pool " << p;
+            EXPECT_LE(pool.depositCount, QPOOL_MAX_DEPOSITS_PER_POOL);
+        }
+        for (sint64 i = s->ownership.nextElementIndex(NULL_INDEX); i != NULL_INDEX; i = s->ownership.nextElementIndex(i))
+        {
+            const QPOOL::OwnKey& k = s->ownership.key(i);
+            const QPOOL::Ownership& o = s->ownership.value(i);
+            EXPECT_EQ(o.voteLocks, sellLocks[keyOf(k.member, k.holdingId)]) << "sell-vote lock drifted";
+            EXPECT_TRUE(onRoster(s->holdings.get(k.holdingId).poolId, k.member)) << "owner not on the roster";
+        }
+
+        // One live proposal per member per pool, and the member record
+        // points at it.
+        for (uint64 pid = 0; pid < s->proposalCount && pid < QPOOL_MAX_PROPOSALS; ++pid)
+        {
+            QPOOL::Proposal p = s->proposals.get(pid);
+            if (p.kind == 0 || (p.status != QPOOL_PROP_OPEN && p.status != QPOOL_PROP_PASSED)) continue;
+            QPOOL::Contribution c{ 0, 0, 0, 0, 0 };
+            EXPECT_TRUE(s->contributions.get(QPOOL::ContribKey{ p.proposer, p.poolId }, c));
+            EXPECT_EQ(c.liveProposal, pid + 1) << "proposer has another live proposal besides " << pid;
+        }
+
+        // Payer chains: every linked holding is in its payer's chain exactly
+        // once, chains end, and nothing unlinked is in a chain.
+        std::vector<int> seen(s->holdingCount, 0);
+        for (sint64 i = s->payoutSources.nextElementIndex(NULL_INDEX); i != NULL_INDEX;
+             i = s->payoutSources.nextElementIndex(i))
+        {
+            const id payer = s->payoutSources.key(i);
+            uint64 next = s->payoutSources.value(i);
+            uint64 guard = 0;
+            while (next != 0 && next <= s->holdingCount && guard++ <= s->holdingCount)
+            {
+                QPOOL::Holding h = s->holdings.get(next - 1);
+                EXPECT_EQ(h.payer, payer) << "holding " << next - 1 << " in the wrong chain";
+                seen[next - 1]++;
+                next = h.nextSamePayer;
+            }
+            EXPECT_EQ(next, 0ULL) << "payer chain does not end";
+        }
+        for (uint64 hid = 0; hid < s->holdingCount; ++hid)
+        {
+            QPOOL::Holding h = s->holdings.get(hid);
+            EXPECT_EQ(seen[hid], (h.payer != NULL_ID) ? 1 : 0) << "holding " << hid << " chain membership";
+            // Only the active IPO holding may have QU in a book.
+            if (h.active && h.ipoContractIndex != 0 && h.ipoSettled == 0 && s->activeIpoHolding != hid + 1)
+                EXPECT_EQ(h.ipoAtRisk, 0ULL) << "parked IPO holding " << hid << " still has QU at risk";
+        }
+        if (s->activeIpoHolding != 0)
+        {
+            QPOOL::Holding h = s->holdings.get(s->activeIpoHolding - 1);
+            EXPECT_TRUE(h.active == 1 && h.ipoContractIndex != 0 && h.ipoSettled == 0) << "activeIpoHolding is stale";
+        }
+        else
+        {
+            EXPECT_EQ(s->ipoRefundEscrow, 0ULL) << "refunds in escrow with no IPO holding to own them";
+        }
+
+        // Execute's QX orders are immediate-or-cancel: nothing of QPOOL's
+        // may rest in the book.
+        QX::EntityAskOrders_input qin{ QPOOL_ID, 0 };
+        QX::EntityAskOrders_output asks;
+        callFunction(QX_CONTRACT_INDEX, 4, qin, asks);
+        QX::EntityBidOrders_input bin{ QPOOL_ID, 0 };
+        QX::EntityBidOrders_output bids;
+        callFunction(QX_CONTRACT_INDEX, 5, bin, bids);
+        for (uint64 i = 0; i < 256; ++i)
+        {
+            EXPECT_EQ(asks.orders.get(i).numberOfShares, 0) << "QPOOL ask left resting on QX";
+            EXPECT_EQ(bids.orders.get(i).numberOfShares, 0) << "QPOOL bid left resting on QX";
+        }
     }
 
     // TOKEN_ISSUER issues `name` under QX; `toQswap` of them are moved to QSWAP
@@ -1772,6 +1945,14 @@ public:
     Asset qxAssetWithQswapPool(const char* name, long long total, long long toQswap)
     {
         Asset a = giveQxShares(name, TOKEN_ISSUER, total, total);
+        addQswapPool(a, toQswap);
+        return a;
+    }
+
+    // TOKEN_ISSUER moves `toQswap` of its QX-managed shares of `a` to QSWAP
+    // and puts them into a 1:1 QSWAP pool against the same amount of QU.
+    void addQswapPool(const Asset& a, long long toQswap)
+    {
         QX::TransferShareManagementRights_input mv{ a, toQswap, QSWAP_CONTRACT_INDEX };
         QX::TransferShareManagementRights_output mvOut;
         callQx(TOKEN_ISSUER, 9, mv, mvOut, 1000);
@@ -1788,7 +1969,6 @@ public:
         increaseEnergy(TOKEN_ISSUER, toQswap + QSWAP_ADDITIONAL_FEE);
         invokeUserProcedure(QSWAP_CONTRACT_INDEX, 4, al, alOut, TOKEN_ISSUER, toQswap + QSWAP_ADDITIONAL_FEE);
         EXPECT_GT(alOut.userIncreaseLiquidity, 0);
-        return a;
     }
 };
 }
@@ -1965,7 +2145,7 @@ TEST(TestQPoolFlows, FailedIpoReturnsEverything)
     ASSERT_EQ(t.vote(CAROL, p2.proposalId, 1).returnCode, QPOOL_OK);
     t.advanceTicks(QPOOL_VOTE_WINDOW + 1);
     ASSERT_EQ(t.tally(CREATOR, p2.proposalId).status, QPOOL_PROP_PASSED);
-    EXPECT_EQ(t.execute(CREATOR, p2.proposalId).returnCode, QPOOL_ERR_IPO_BUSY);
+    EXPECT_EQ(t.execute(CAROL, p2.proposalId).returnCode, QPOOL_ERR_IPO_BUSY);
     EXPECT_EQ(t.getMember(other.poolId, CAROL).uncommitted, 400000ULL);
     t.checkInvariants("while one IPO is active");
 
@@ -1982,7 +2162,7 @@ TEST(TestQPoolFlows, FailedIpoReturnsEverything)
     t.checkInvariants("after failed IPO settled");
 
     // The waiting proposal can now run, but the auction is over.
-    EXPECT_EQ(t.execute(CREATOR, p2.proposalId).returnCode, QPOOL_ERR_IPO_REJECTED);
+    EXPECT_EQ(t.execute(CAROL, p2.proposalId).returnCode, QPOOL_ERR_IPO_REJECTED);
     EXPECT_EQ(t.getMember(other.poolId, CAROL).uncommitted, 400000ULL);
     t.checkInvariants("after late IPO attempt");
 }
@@ -2060,8 +2240,12 @@ TEST(TestQPoolFlows, CrossVenueQxBuyQswapSell)
     EXPECT_EQ(miss.returnCode, QPOOL_ERR_EXTERNAL_CALL);
     EXPECT_EQ(t.getStats().pendingRevenue, revenueBefore);
     EXPECT_EQ(getBalance(QPOOL_ID), balanceBefore);
-    for (int i = 0; i < 3; ++i) // the PASSED proposal can be fired again by anyone
-        EXPECT_EQ(t.execute(OUTSIDER, t.getState()->proposalCount - 1).returnCode, QPOOL_ERR_EXTERNAL_CALL);
+    // Only a YES voter may fire the PASSED proposal again, and a retry moves
+    // nothing: the shares already sit with QSWAP.
+    EXPECT_EQ(t.execute(OUTSIDER, t.getState()->proposalCount - 1).returnCode, QPOOL_ERR_NOT_AUTHORIZED);
+    EXPECT_EQ(t.execute(CREATOR, t.getState()->proposalCount - 1).returnCode, QPOOL_ERR_NOT_AUTHORIZED);
+    for (int i = 0; i < 3; ++i)
+        EXPECT_EQ(t.execute(BOB, t.getState()->proposalCount - 1).returnCode, QPOOL_ERR_EXTERNAL_CALL);
     EXPECT_EQ(t.getStats().pendingRevenue, revenueBefore);
     t.checkInvariants("after failed cross-venue sell");
 
@@ -2090,7 +2274,7 @@ TEST(TestQPoolFlows, TwoPoolsSameAssetShareIssuerDividend)
     ASSERT_EQ(t.vote(CAROL, pb.proposalId, 1).returnCode, QPOOL_OK);
     t.advanceTicks(QPOOL_VOTE_WINDOW + 1);
     ASSERT_EQ(t.tally(CREATOR, pb.proposalId).status, QPOOL_PROP_PASSED);
-    auto eb = t.execute(CREATOR, pb.proposalId);
+    auto eb = t.execute(CAROL, pb.proposalId);
     ASSERT_EQ(eb.returnCode, QPOOL_OK);
     t.checkInvariants("after both buys");
 
@@ -2116,7 +2300,9 @@ TEST(TestQPoolFlows, QswapBuyMinimumScalesWithAssignedBudget)
     ASSERT_EQ(t.tally(CREATOR, p.proposalId).status, QPOOL_PROP_PASSED);
     // Alice is assigned 300,000; 200,000 is swapped, so the minimum is
     // 350,000 x 200,000 / 400,000 = 175,000 instead of the full 350,000.
-    auto e = t.execute(CREATOR, p.proposalId);
+    // Bob voted NO, so he cannot execute it; Alice can.
+    EXPECT_EQ(t.execute(BOB, p.proposalId).returnCode, QPOOL_ERR_NOT_AUTHORIZED);
+    auto e = t.execute(ALICE, p.proposalId);
     ASSERT_EQ(e.returnCode, QPOOL_OK);
     EXPECT_GE(e.acquired, 175000ULL);
     EXPECT_EQ(t.getMember(pid, ALICE).uncommitted, 300000ULL);
@@ -2143,11 +2329,11 @@ TEST(TestQPoolFlows, OutbidIpoHoldingIsTakenOver)
     ASSERT_EQ(t.vote(CAROL, pb.proposalId, 1).returnCode, QPOOL_OK);
     t.advanceTicks(QPOOL_VOTE_WINDOW + 1);
     ASSERT_EQ(t.tally(CREATOR, pb.proposalId).status, QPOOL_PROP_PASSED);
-    EXPECT_EQ(t.execute(CREATOR, pb.proposalId).returnCode, QPOOL_ERR_IPO_BUSY); // A still has seats
+    EXPECT_EQ(t.execute(CAROL, pb.proposalId).returnCode, QPOOL_ERR_IPO_BUSY); // A still has seats
 
     EXPECT_EQ(t.userBid(OUTSIDER, 1500, NUMBER_OF_COMPUTORS), NUMBER_OF_COMPUTORS);
     EXPECT_EQ(t.seatsOf(QPOOL_ID), 0);
-    auto eb = t.execute(CREATOR, pb.proposalId);
+    auto eb = t.execute(CAROL, pb.proposalId);
     ASSERT_EQ(eb.returnCode, QPOOL_OK);
     uint64 hidB = eb.holdingId;
     EXPECT_EQ(t.getStats().activeIpoHolding, hidB + 1);
@@ -2214,7 +2400,7 @@ TEST(TestQPoolAudit, BuyerGetsTheOfferTheyExpected)
     EXPECT_EQ(t.buyPosition(CAROL, hid, ALICE, 5000, 30000).returnCode, QPOOL_ERR_OFFER_CHANGED);
     EXPECT_EQ(getBalance(CAROL), before + 5000); // helper funded 5000; all of it came back
     EXPECT_EQ(t.getPosition(hid, CAROL).cost, 0ULL);
-    auto ok = t.buyPosition(CAROL, hid, ALICE, 5000, 1);
+    auto ok = t.buyPosition(CAROL, hid, ALICE, 5000 + QPOOL_JOIN_FEE, 1); // Carol is new: join fee
     EXPECT_EQ(ok.returnCode, QPOOL_OK);
     EXPECT_EQ(ok.costUnitsBought, 1ULL);
 }
@@ -2247,4 +2433,1365 @@ TEST(TestQPoolAudit, UndepositedSharesCanBeReleased)
     EXPECT_EQ(numberOfPossessedShares(tok.assetName, tok.issuer, CAROL, CAROL, QPOOL_CONTRACT_INDEX, QPOOL_CONTRACT_INDEX), 0);
     EXPECT_GE(getBalance(CAROL), before);          // call() funded the 1000; at most that was spent
     EXPECT_EQ(getBalance(QPOOL_ID), qpoolBefore);  // QPOOL keeps nothing
+}
+
+// ======================== Randomized long run ========================
+// Seeded random operations by eight people across three pools (one of them
+// permissioned), against a live QX book (asks from the issuer, bids from a
+// market maker), a QSWAP pool and dividends from the issuer, with END_EPOCH
+// running now and then. After every step all of checkInvariants() must hold,
+// and every call is checked from the caller's side:
+//   - a refused call gave back everything that was attached,
+//   - a successful call moved exactly the QU it reports,
+//   - Execute moved the contract's QU and shares exactly as it reports.
+// At the end the QU the contract holds beyond what it owes must still be
+// rounding dust, and every kind of operation must have succeeded often
+// enough for the run to mean something.
+
+namespace
+{
+static id fuzzPerson(uint64 i) { return id(1000 + i, 77, 77, 77); }
+
+static Asset issueQxSharesTo(const char* name, const id& issuer, long long total,
+    const std::vector<std::pair<id, long long>>& gifts)
+{
+    int issuanceIndex, ownershipIndex, possessionIndex, dstO, dstP;
+    EXPECT_EQ(issueAsset(issuer, name, 0, "0000000", total, QX_CONTRACT_INDEX,
+        &issuanceIndex, &ownershipIndex, &possessionIndex), total);
+    for (const auto& g : gifts)
+        EXPECT_TRUE(transferShareOwnershipAndPossession(ownershipIndex, possessionIndex, g.first, g.second,
+            &dstO, &dstP, true));
+    return Asset{ issuer, assetNameFromString(name) };
+}
+
+class QPoolRandomRun : public ContractTestingQPoolFlows
+{
+public:
+    std::mt19937_64 rng;
+    std::vector<id> people;
+    std::vector<uint64> pools;
+    std::vector<uint64> proposals;
+    std::vector<Asset> tokens;
+    const id maker = id(2000, 77, 77, 77);
+    std::map<std::string, uint64> succeeded;
+    std::map<std::string, uint64> refused; // Execute outcomes other than OK, by kind and code
+    sint64 maxSurplus = 0;
+
+    explicit QPoolRandomRun(uint64 seed) : rng(seed)
+    {
+        for (uint64 i = 0; i < 8; ++i) people.push_back(fuzzPerson(i));
+        tokens.push_back(qxAssetWithQswapPool("FZA", 20000000, 10000000));
+        tokens.push_back(issueQxSharesTo("FZB", TOKEN_ISSUER, 10000000,
+            { { people[0], 50000 }, { people[1], 50000 }, { people[2], 50000 } }));
+        for (uint64 i = 0; i < 3; ++i)
+        {
+            auto c = createPool(CREATOR, POOL_NAME + i, i == 2 ? 1 : 0);
+            EXPECT_EQ(c.returnCode, QPOOL_OK);
+            pools.push_back(c.poolId);
+        }
+        for (uint64 i = 0; i < people.size(); i += 2)
+            EXPECT_EQ(setAdmission(CREATOR, pools[2], people[i], 1), QPOOL_OK);
+        increaseEnergy(maker, 1000000000000LL);
+        for (int i = 0; i < 8; ++i) opMarket();
+    }
+
+    uint64 pick(uint64 n) { return n ? rng() % n : 0; }
+    bool chance(uint64 percent) { return pick(100) < percent; }
+    template <typename T> const T& any(const std::vector<T>& v) { return v[pick(v.size())]; }
+
+    // Call a QPOOL procedure with `reward` attached; return the change in the
+    // caller's balance.
+    template <typename I, typename O>
+    sint64 run(const id& from, unsigned short proc, const I& in, O& out, sint64 reward)
+    {
+        increaseEnergy(from, reward);
+        sint64 before = getBalance(from);
+        invokeUserProcedure(QPOOL_CONTRACT_INDEX, proc, in, out, from, reward);
+        return getBalance(from) - before;
+    }
+
+    void done(const char* op, uint32 rc, sint64 delta, sint64 expectedOnOk)
+    {
+        if (rc == QPOOL_OK)
+        {
+            ++succeeded[op];
+            EXPECT_EQ(delta, expectedOnOk) << op << " moved the wrong amount";
+        }
+        else
+        {
+            ++refused[std::string(op) + ":" + std::to_string(rc)];
+            EXPECT_EQ(delta, 0) << op << " was refused with " << rc << " but kept QU";
+        }
+    }
+
+    void opMarket()
+    {
+        const Asset& a = any(tokens);
+        if (chance(40))
+        {
+            QX::AddToAskOrder_input ask{ a.issuer, a.assetName, (sint64)(95 + pick(40)), (sint64)(1 + pick(5000)) };
+            QX::AddToAskOrder_output out;
+            callQx(TOKEN_ISSUER, 5, ask, out, 0);
+        }
+        else
+        {
+            sint64 price = (sint64)(70 + pick(30)), n = (sint64)(1 + pick(5000));
+            QX::AddToBidOrder_input bid{ a.issuer, a.assetName, price, n };
+            QX::AddToBidOrder_output out;
+            callQx(maker, 6, bid, out, price * n);
+        }
+    }
+
+    void opContribute()
+    {
+        const id& who = any(people);
+        uint64 pid = any(pools);
+        bool existed = getState()->contributions.contains(QPOOL::ContribKey{ who, pid });
+        uint64 before = getMember(pid, who).uncommitted;
+        uint64 amount = chance(10) ? pick(QPOOL_MIN_CONTRIBUTION) : QPOOL_MIN_CONTRIBUTION + pick(2000000);
+        uint64 attach = amount + ((existed || chance(10)) ? 0 : QPOOL_JOIN_FEE);
+        QPOOL::Contribute_input in{ pid };
+        QPOOL::Contribute_output out;
+        sint64 d = run(who, QP_CONTRIBUTE, in, out, (sint64)attach);
+        done("contribute", out.returnCode, d, -(sint64)attach);
+        if (out.returnCode == QPOOL_OK)
+            EXPECT_EQ(getMember(pid, who).uncommitted, before + attach - (existed ? 0 : QPOOL_JOIN_FEE));
+    }
+
+    void opWithdraw()
+    {
+        const id& who = any(people);
+        uint64 pid = any(pools);
+        auto m = getMember(pid, who);
+        uint64 amount = 1 + pick(m.uncommitted + 1000);
+        QPOOL::WithdrawUncommitted_input in{ pid, amount };
+        QPOOL::WithdrawUncommitted_output out;
+        sint64 d = run(who, QP_WITHDRAW, in, out, chance(20) ? 500 : 0);
+        done("withdraw", out.returnCode, d, (sint64)amount);
+        if (out.returnCode == QPOOL_OK)
+        {
+            auto after = getMember(pid, who);
+            EXPECT_EQ(after.uncommitted, m.uncommitted - amount);
+            EXPECT_GE(after.uncommitted, after.lockedForVotes) << "withdrew capital that backs a vote";
+        }
+    }
+
+    void submit(const id& who, const QPOOL::Propose_input& in, const char* op)
+    {
+        QPOOL::Propose_output out;
+        sint64 d = run(who, QP_PROPOSE, in, out, chance(10) ? 777 : 0);
+        done(op, out.returnCode, d, 0);
+        if (out.returnCode == QPOOL_OK) proposals.push_back(out.proposalId);
+    }
+
+    void opProposeBuy()
+    {
+        QPOOL::Propose_input in{};
+        in.poolId = any(pools);
+        in.asset = any(tokens);
+        in.kind = chance(70) ? QPOOL_KIND_BUY_QX : QPOOL_KIND_BUY_QSWAP;
+        if (in.kind == QPOOL_KIND_BUY_QX)
+        {
+            in.price = 95 + pick(45);
+            in.shares = 1 + pick(3000);
+            in.quAmount = in.price * in.shares + (chance(5) ? 1 : 0);
+        }
+        else
+        {
+            in.quAmount = 100000 + pick(700000);
+            in.shares = 1 + pick(in.quAmount); // sometimes more than the pool can give
+        }
+        submit(any(people), in, "proposeBuy");
+    }
+
+    void opProposeSell()
+    {
+        uint64 pid = any(pools);
+        QPOOL::Pool pool = getState()->pools.get(pid);
+        if (pool.holdingCount == 0) return;
+        uint64 hid = getState()->poolHoldings.get(pid * QPOOL_MAX_HOLDINGS_PER_POOL + pick(pool.holdingCount));
+        QPOOL::Holding h = getState()->holdings.get(hid);
+        QPOOL::Propose_input in{};
+        in.poolId = pid;
+        in.kind = chance(60) ? QPOOL_KIND_SELL_QX : QPOOL_KIND_SELL_QSWAP;
+        in.asset = h.asset;
+        in.holdingId = hid;
+        in.shares = 1 + pick(h.shares);
+        if (in.kind == QPOOL_KIND_SELL_QX)
+        {
+            in.price = 50 + pick(50);
+            in.quAmount = 1 + pick(in.price * in.shares);
+        }
+        else
+        {
+            in.quAmount = 1 + pick(in.shares / 2 + 1);
+        }
+        submit(any(people), in, "proposeSell");
+    }
+
+    // Mostly a proposal in the given status, sometimes any at all.
+    bool pickProposal(uint64 status, uint64& pid)
+    {
+        if (proposals.empty()) return false;
+        std::vector<uint64> match;
+        for (uint64 x : proposals)
+            if (getState()->proposals.get(x).status == status) match.push_back(x);
+        pid = (!match.empty() && chance(85)) ? any(match) : any(proposals);
+        return true;
+    }
+
+    // Mostly someone on the proposal's roster, sometimes anyone.
+    id pickVoter(uint64 proposalId)
+    {
+        QPOOL::Pool pool = getState()->pools.get(getState()->proposals.get(proposalId).poolId);
+        if (pool.contributorCount == 0 || chance(15)) return any(people);
+        return getState()->members.get(getState()->proposals.get(proposalId).poolId * QPOOL_MAX_CONTRIBUTORS_PER_POOL
+            + pick(pool.contributorCount));
+    }
+
+    void castVote(uint64 pid, const id& who, uint64 approve)
+    {
+        QPOOL::Vote_input in{ pid, approve };
+        QPOOL::Vote_output out;
+        sint64 d = run(who, QP_VOTE, in, out, chance(10) ? 300 : 0);
+        done("vote", out.returnCode, d, 0);
+    }
+
+    void opVote()
+    {
+        uint64 pid;
+        if (!pickProposal(QPOOL_PROP_OPEN, pid)) return;
+        castVote(pid, pickVoter(pid), chance(75) ? 1ULL : 0ULL);
+    }
+
+    void tallyOne(uint64 pid)
+    {
+        QPOOL::Tally_input in{ pid };
+        QPOOL::Tally_output out;
+        sint64 d = run(any(people), QP_TALLY, in, out, chance(10) ? 300 : 0);
+        done("tally", out.returnCode, d, 0);
+    }
+
+    void opTally()
+    {
+        uint64 pid;
+        if (pickProposal(QPOOL_PROP_OPEN, pid)) tallyOne(pid);
+    }
+
+    // A whole roster turns out for one open proposal, the window closes and
+    // it is tallied -- and often executed straight away.
+    void opRally()
+    {
+        uint64 pid;
+        if (!pickProposal(QPOOL_PROP_OPEN, pid)) return;
+        QPOOL::Proposal p = getState()->proposals.get(pid);
+        QPOOL::Pool pool = getState()->pools.get(p.poolId);
+        for (uint64 j = 0; j < pool.contributorCount; ++j)
+            if (chance(80))
+                castVote(pid, getState()->members.get(p.poolId * QPOOL_MAX_CONTRIBUTORS_PER_POOL + j),
+                    chance(85) ? 1ULL : 0ULL);
+        advanceTicks(QPOOL_VOTE_WINDOW + 1);
+        tallyOne(pid);
+        if (getState()->proposals.get(pid).status == QPOOL_PROP_PASSED && chance(70)) executeOne(pid);
+    }
+
+    void opExecute()
+    {
+        uint64 pid;
+        if (pickProposal(QPOOL_PROP_PASSED, pid)) executeOne(pid);
+    }
+
+    // Mostly a YES voter on the proposal (only they may execute), sometimes anyone.
+    id pickExecutor(uint64 pid, bool& yesVoter)
+    {
+        std::vector<id> yes;
+        auto& votes = getState()->votes;
+        for (sint64 i = votes.nextElementIndex(NULL_INDEX); i != NULL_INDEX; i = votes.nextElementIndex(i))
+            if (votes.key(i).proposalId == pid && votes.value(i).approve != 0) yes.push_back(votes.key(i).voter);
+        id who = (yes.empty() || chance(15)) ? any(people) : any(yes);
+        yesVoter = false;
+        for (const id& y : yes) if (y == who) yesVoter = true;
+        return who;
+    }
+
+    void executeOne(uint64 pid)
+    {
+        QPOOL::Proposal p = getState()->proposals.get(pid);
+        Asset asset = p.asset;
+        if (p.kind >= QPOOL_KIND_SELL_QSWAP) asset = getState()->holdings.get(p.holdingId).asset;
+        sint64 balBefore = getBalance(QPOOL_ID);
+        sint64 sharesBefore = sharesOf(asset, QPOOL_ID);
+        uint64 revBefore = getState()->pendingRevenue;
+        uint64 activeBefore = getState()->activeIpoHolding;
+        uint64 poolUncommittedBefore = getState()->pools.get(p.poolId).uncommittedTotal;
+
+        QPOOL::Execute_input in{ pid };
+        QPOOL::Execute_output out;
+        bool yesVoter = false;
+        const id who = pickExecutor(pid, yesVoter);
+        sint64 d = run(who, QP_EXECUTE, in, out, chance(10) ? 300 : 0);
+        if (!yesVoter) EXPECT_NE(out.returnCode, QPOOL_OK) << "someone who did not vote YES executed";
+        sint64 dBal = getBalance(QPOOL_ID) - balBefore;
+        sint64 dShares = sharesOf(asset, QPOOL_ID) - sharesBefore;
+        sint64 dRev = (sint64)getState()->pendingRevenue - (sint64)revBefore;
+        if (out.returnCode != QPOOL_OK)
+        {
+            done(p.kind <= QPOOL_KIND_BUY_IPO ? "execBuy" : "execSell", out.returnCode, d, 0);
+            EXPECT_EQ(dShares, 0) << "failed Execute moved shares";
+            EXPECT_EQ(dBal, dRev) << "failed Execute moved QU other than a booked fee loss";
+            return;
+        }
+        if (p.kind == QPOOL_KIND_BUY_IPO)
+        {
+            done("executeIpo", out.returnCode, d, 0);
+            if (activeBefore != 0) ++succeeded["takeover"];
+            QPOOL::Holding h = getState()->holdings.get(out.holdingId);
+            EXPECT_EQ(dShares, 0);
+            EXPECT_EQ(h.shares, 0ULL);
+            EXPECT_EQ(h.ipoAvailable + h.ipoAtRisk, h.costBasis) << "IPO budget split wrongly";
+            EXPECT_EQ(poolUncommittedBefore - getState()->pools.get(p.poolId).uncommittedTotal, h.costBasis);
+            EXPECT_EQ(getState()->activeIpoHolding, out.holdingId + 1);
+        }
+        else if (p.kind <= QPOOL_KIND_BUY_IPO)
+        {
+            done("executeBuy", out.returnCode, d, 0);
+            QPOOL::Holding h = getState()->holdings.get(out.holdingId);
+            EXPECT_EQ((uint64)dShares, out.acquired);
+            EXPECT_EQ(h.shares, out.acquired);
+            // Members paid costBasis: what the venue took, plus rounding to revenue.
+            EXPECT_EQ(-dBal + dRev, (sint64)h.costBasis);
+            EXPECT_EQ(poolUncommittedBefore - getState()->pools.get(p.poolId).uncommittedTotal, h.costBasis);
+        }
+        else
+        {
+            done("executeSell", out.returnCode, d, 0);
+            EXPECT_LT(dShares, 0);
+            // Every QU that came in is either the members' proceeds or a fee.
+            EXPECT_EQ(dBal, (sint64)out.proceeds + dRev);
+        }
+    }
+
+    void opAdvance()
+    {
+        uint64 r = pick(10);
+        advanceTicks(r < 6 ? pick(3600) : r < 9 ? QPOOL_VOTE_WINDOW / 2 + pick(QPOOL_VOTE_WINDOW) : QPOOL_EXECUTE_WINDOW + 1);
+    }
+
+    void opClaim()
+    {
+        if (getState()->holdingCount == 0) return;
+        QPOOL::ClaimPayout_input in{ pick(getState()->holdingCount) };
+        QPOOL::ClaimPayout_output out;
+        sint64 d = run(any(people), QP_CLAIM_PAYOUT, in, out, chance(10) ? 50 : 0);
+        done("claim", out.returnCode, d, (sint64)out.paid);
+        if (out.returnCode == QPOOL_OK) EXPECT_GT(out.paid, 0ULL);
+    }
+
+    void opOffer()
+    {
+        if (getState()->holdingCount == 0) return;
+        uint64 hid = pick(getState()->holdingCount);
+        const id& who = any(people);
+        QPOOL::Ownership own{ 0, uint128(0, 0), 0, 0 };
+        uint64 cost = getState()->ownership.get(QPOOL::OwnKey{ who, hid }, own) ? own.cost : 0;
+        uint64 units = (cost && chance(90)) ? 1 + pick(cost) : 1 + pick(1000);
+        QPOOL::OfferPosition_input in{ hid, units, 1 + pick(units * 2) };
+        QPOOL::OfferPosition_output out;
+        sint64 d = run(who, QP_OFFER_POSITION, in, out, chance(10) ? 100 : 0);
+        done("offer", out.returnCode, d, 0);
+        if (chance(10))
+        {
+            QPOOL::CancelOffer_input cin{ hid };
+            QPOOL::CancelOffer_output cout;
+            sint64 cd = run(who, QP_CANCEL_OFFER, cin, cout, chance(50) ? 100 : 0);
+            done("cancelOffer", cout.returnCode, cd, 0);
+        }
+    }
+
+    void opBuyPosition()
+    {
+        auto& offers = getState()->offers;
+        std::vector<sint64> slots;
+        for (sint64 i = offers.nextElementIndex(NULL_INDEX); i != NULL_INDEX; i = offers.nextElementIndex(i))
+            slots.push_back(i);
+        if (slots.empty()) return;
+        sint64 slot = any(slots);
+        const QPOOL::OfferKey k = offers.key(slot);
+        const QPOOL::Offer f = offers.value(slot);
+        const id& buyer = any(people);
+        // A buyer new to the pool also pays the join fee (sometimes forgets).
+        const uint64 joinFee = onRoster(getState()->holdings.get(k.holdingId).poolId, buyer) ? 0 : QPOOL_JOIN_FEE;
+        uint64 pay = chance(10) ? f.askPrice - 1 : f.askPrice + (chance(20) ? pick(100) : 0);
+        if (joinFee != 0 && chance(90)) pay += joinFee;
+        uint64 units = chance(5) ? f.costUnits + 1 : f.costUnits;
+        sint64 sellerBefore = getBalance(k.seller);
+        uint64 revBefore = getState()->pendingRevenue;
+        QPOOL::BuyPosition_input in{ k.holdingId, k.seller, units };
+        QPOOL::BuyPosition_output out;
+        sint64 d = run(buyer, QP_BUY_POSITION, in, out, (sint64)pay);
+        done("buyPosition", out.returnCode, d, -(sint64)(f.askPrice + joinFee));
+        if (out.returnCode == QPOOL_OK)
+        {
+            uint64 fee = f.askPrice * QPOOL_MANAGEMENT_PERMILLE / 1000;
+            EXPECT_EQ(getBalance(k.seller) - sellerBefore, (sint64)(f.askPrice - fee));
+            EXPECT_EQ(getState()->pendingRevenue - revBefore, fee + joinFee);
+            EXPECT_TRUE(onRoster(getState()->holdings.get(k.holdingId).poolId, buyer));
+        }
+    }
+
+    void opIncoming()
+    {
+        uint64 amount = 1 + pick(200000);
+        if (chance(85)) incoming(TOKEN_ISSUER, (sint64)amount, TransferType::standardTransaction);
+        else incoming(id(3000 + pick(4), 77, 77, 77), (sint64)amount, TransferType::standardTransaction);
+    }
+
+    sint64 underManager(const Asset& a, const id& who, uint16 manager)
+    {
+        return numberOfPossessedShares(a.assetName, a.issuer, who, who, manager, manager);
+    }
+
+    void opDeposit()
+    {
+        const id& who = people[pick(3)];
+        const Asset& b = tokens[1];
+        sint64 underQx = underManager(b, who, QX_CONTRACT_INDEX);
+        if (underQx > 0 && (underManager(b, who, QPOOL_CONTRACT_INDEX) == 0 || chance(50)))
+        {
+            QX::TransferShareManagementRights_input mv{ b, (sint64)(1 + pick(underQx)), QPOOL_CONTRACT_INDEX };
+            QX::TransferShareManagementRights_output mvOut;
+            callQx(who, 9, mv, mvOut, 0);
+        }
+        uint64 amount = 1 + pick((uint64)underManager(b, who, QPOOL_CONTRACT_INDEX) + 10);
+        QPOOL::DepositHoldingAsset_input in{ any(pools), b, amount, 1 + pick(1000000) };
+        QPOOL::DepositHoldingAsset_output out;
+        sint64 d = run(who, QP_DEPOSIT_ASSET, in, out, (sint64)QPOOL_DEPOSIT_FEE + (chance(20) ? 5000 : 0));
+        done("deposit", out.returnCode, d, -(sint64)QPOOL_DEPOSIT_FEE);
+    }
+
+    void opRelease()
+    {
+        const id& who = people[pick(3)];
+        const Asset& b = tokens[1];
+        QPOOL::ReleaseShares_input in{ b, (sint64)(1 + pick((uint64)underManager(b, who, QPOOL_CONTRACT_INDEX) + 5)),
+            QX_CONTRACT_INDEX };
+        QPOOL::ReleaseShares_output out;
+        sint64 d = run(who, QP_RELEASE_SHARES, in, out, 1000);
+        done("release", out.returnCode, d, -100); // QX's management-transfer fee
+    }
+
+    void opEndEpoch()
+    {
+        sint64 before = getBalance(QPOOL_ID);
+        uint64 revBefore = getState()->pendingRevenue;
+        endEpoch();
+        EXPECT_EQ(before - getBalance(QPOOL_ID), (sint64)(revBefore - getState()->pendingRevenue));
+        ++succeeded["endEpoch"];
+    }
+
+    void step()
+    {
+        uint64 r = pick(100);
+        if (r < 12) opContribute();
+        else if (r < 17) opWithdraw();
+        else if (r < 25) opProposeBuy();
+        else if (r < 31) opProposeSell();
+        else if (r < 41) opVote();
+        else if (r < 45) opTally();
+        else if (r < 53) opRally();
+        else if (r < 64) opExecute();
+        else if (r < 70) opAdvance();
+        else if (r < 76) opClaim();
+        else if (r < 80) opOffer();
+        else if (r < 84) opBuyPosition();
+        else if (r < 87) opIncoming();
+        else if (r < 93) opMarket();
+        else if (r < 96) opDeposit();
+        else if (r < 98) opRelease();
+        else opEndEpoch();
+    }
+};
+}
+
+TEST(TestQPoolFlows, RandomizedLongRunKeepsTheBooks)
+{
+    const uint64 seeds[] = { 1, 2, 3, 4 };
+    const int steps = 2500;
+    const char* ops[] = { "contribute", "withdraw", "proposeBuy", "proposeSell", "vote", "tally",
+                          "executeBuy", "executeSell", "claim", "offer", "buyPosition", "deposit",
+                          "release", "endEpoch" };
+    std::map<std::string, uint64> total;
+    for (uint64 seed : seeds)
+    {
+        SCOPED_TRACE("seed " + std::to_string(seed));
+        QPoolRandomRun t(seed);
+        for (int i = 0; i < steps; ++i)
+        {
+            t.step();
+            sint64 surplus = t.checkInvariants(("step " + std::to_string(i)).c_str());
+            if (surplus > t.maxSurplus) t.maxSurplus = surplus;
+            if (::testing::Test::HasFailure()) break;
+        }
+        // Rounding leaves at most about one QU per owner per payout event.
+        EXPECT_LE(t.maxSurplus, steps * 16) << "QU is accumulating unattributed in the contract";
+        for (const char* op : ops)
+        {
+            EXPECT_GE(t.succeeded[op], 1u) << op << " never succeeded in this run";
+            total[op] += t.succeeded[op];
+        }
+        std::string summary;
+        for (const auto& e : t.succeeded) summary += e.first + "=" + std::to_string(e.second) + " ";
+        for (const auto& e : t.refused) summary += "| " + e.first + "=" + std::to_string(e.second) + " ";
+        std::cout << "seed " << seed << ": " << summary << " max surplus " << t.maxSurplus << std::endl;
+        if (::testing::Test::HasFailure()) return;
+    }
+    for (const char* op : ops)
+        EXPECT_GE(total[op], 10u) << op << " hardly ever succeeded; the run is not testing it";
+}
+
+// Randomized IPO auction: three pools bid for the same contract against
+// outside bidders -- proposing, voting, executing, re-bidding, reconciling,
+// taking over from an outbid holding and settling parked ones -- while
+// members keep contributing and withdrawing. While the auction runs, after
+// every step:
+//   - the active holding's at-risk QU is exactly the value of the
+//     contract's seats in the book plus the refunds in the escrow,
+//   - every IPO holding's budget is either available or at risk, nothing lost,
+//   - the contract never holds more seats than voted, or seats above the
+//     voted per-seat ceiling, and holds none without an active holding.
+// Then the auction closes and everything is settled: the contract owns
+// exactly the seats it won, the winning holding's cost is what those seats
+// cost at the clearing price (plus less than 1 QU of rounding per owner),
+// the contract's dividends reach it, and all invariants hold. The last case
+// rarely bids, so the book does not fill and the IPO fails.
+namespace
+{
+class QPoolIpoRandomRun : public QPoolRandomRun
+{
+public:
+    std::vector<id> bidders;
+    uint64 bidPercent;   // how often outsiders bid
+    uint64 pricePercent; // how high, relative to the active holding's ceiling
+
+    QPoolIpoRandomRun(uint64 seed, uint64 bidPercentIn, uint64 pricePercentIn)
+        : QPoolRandomRun(seed), bidPercent(bidPercentIn), pricePercent(pricePercentIn)
+    {
+        enterIpoEpoch();
+        for (uint64 i = 0; i < 5; ++i) bidders.push_back(id(4000 + i, 77, 77, 77));
+        for (uint64 pid : pools)
+            for (const id& who : people)
+                contribute(who, pid, 300000 + pick(1500000) + QPOOL_JOIN_FEE);
+    }
+
+    id pickMember(uint64 poolId)
+    {
+        QPOOL::Pool pool = getState()->pools.get(poolId);
+        if (pool.contributorCount == 0 || chance(10)) return any(people);
+        return getState()->members.get(poolId * QPOOL_MAX_CONTRIBUTORS_PER_POOL + pick(pool.contributorCount));
+    }
+
+    void opProposeIpo()
+    {
+        uint64 pid = any(pools);
+        QPOOL::Pool pool = getState()->pools.get(pid);
+        if (pool.uncommittedTotal < 2) return;
+        QPOOL::Propose_input in{};
+        in.poolId = pid;
+        in.kind = QPOOL_KIND_BUY_IPO;
+        in.asset = testexdShares();
+        in.holdingId = TESTEXD_CONTRACT_INDEX;
+        in.quAmount = 1 + pick(pool.uncommittedTotal);
+        in.shares = 1 + pick(200);
+        if (in.shares > in.quAmount) in.shares = in.quAmount;
+        in.price = 1 + pick(in.quAmount / in.shares);
+        submit(pickMember(pid), in, "proposeIpo");
+    }
+
+    // Priced relative to the active holding's ceiling, so how often pools
+    // are outbid depends on the case.
+    void opOutsiderBid()
+    {
+        uint64 active = getState()->activeIpoHolding;
+        uint64 ceiling = active ? getState()->holdings.get(active - 1).ipoMaxPrice : 1000;
+        userBid(any(bidders), (long long)(1 + pick(ceiling * pricePercent / 100 + 2)), (unsigned short)(1 + pick(300)));
+    }
+
+    void opRebid()
+    {
+        uint64 active = getState()->activeIpoHolding;
+        if (active == 0) return;
+        QPOOL::Holding h = getState()->holdings.get(active - 1);
+        QPOOL::RebidIpo_input in{ active - 1, 1 + pick(h.ipoMaxPrice + 10), 1 + pick(h.ipoQuantity + 2) };
+        QPOOL::RebidIpo_output out;
+        sint64 d = run(pickMember(h.poolId), QP_REBID_IPO, in, out, chance(10) ? 100 : 0);
+        done("rebid", out.returnCode, d, 0);
+    }
+
+    void opReconcile()
+    {
+        uint64 active = getState()->activeIpoHolding;
+        QPOOL::ReconcileIpo_input in{ active ? active - 1 : pick(getState()->holdingCount + 1) };
+        QPOOL::ReconcileIpo_output out;
+        sint64 d = run(any(people), QP_RECONCILE_IPO, in, out, 0);
+        done("reconcile", out.returnCode, d, 0);
+    }
+
+    void opSettle()
+    {
+        if (getState()->holdingCount == 0) return;
+        QPOOL::SettleIpo_input in{ pick(getState()->holdingCount) };
+        QPOOL::SettleIpo_output out;
+        sint64 d = run(any(people), QP_SETTLE_IPO, in, out, 0);
+        done("settle", out.returnCode, d, 0);
+    }
+
+    void ipoStep()
+    {
+        uint64 r = pick(100);
+        if (r < 10) opProposeIpo();
+        else if (r < 22) opRally();
+        else if (r < 32) opExecute();
+        else if (r < 32 + bidPercent) opOutsiderBid();
+        else if (r < 70) opRebid();
+        else if (r < 77) opReconcile();
+        else if (r < 83) opSettle();
+        else if (r < 89) opContribute();
+        else if (r < 95) opWithdraw();
+        else opVote();
+    }
+
+    void checkAuction()
+    {
+        QPOOL::StateData* s = getState();
+        const IPO* ipo = (const IPO*)contractStates[TESTEXD_CONTRACT_INDEX];
+        uint64 seats = 0, value = 0;
+        sint64 topSeatPrice = 0;
+        for (unsigned int i = 0; i < NUMBER_OF_COMPUTORS; ++i)
+        {
+            if (ipo->publicKeys[i] != QPOOL_ID) continue;
+            ++seats;
+            value += (uint64)ipo->prices[i];
+            if (ipo->prices[i] > topSeatPrice) topSeatPrice = ipo->prices[i];
+        }
+        for (uint64 hid = 0; hid < s->holdingCount; ++hid)
+        {
+            QPOOL::Holding h = s->holdings.get(hid);
+            if (!h.active || h.ipoContractIndex == 0 || h.ipoSettled) continue;
+            EXPECT_EQ(h.ipoAvailable + h.ipoAtRisk, h.costBasis) << "IPO budget of holding " << hid << " leaked";
+            if (s->activeIpoHolding == hid + 1)
+            {
+                EXPECT_EQ(h.ipoAtRisk, value + s->ipoRefundEscrow) << "at-risk QU is not the book plus the escrow";
+                EXPECT_LE(seats, h.ipoQuantity) << "more seats than the vote allowed";
+                EXPECT_LE((uint64)topSeatPrice, h.ipoMaxPrice) << "a seat above the voted ceiling";
+            }
+            else
+            {
+                EXPECT_EQ(h.ipoAtRisk, 0ULL) << "parked holding " << hid << " still at risk";
+            }
+        }
+        if (s->activeIpoHolding == 0) EXPECT_EQ(seats, 0u) << "seats in the book with no holding to own them";
+    }
+
+    uint64 ownersOf(uint64 hid)
+    {
+        uint64 n = 0;
+        for (sint64 i = getState()->ownership.nextElementIndex(NULL_INDEX); i != NULL_INDEX;
+             i = getState()->ownership.nextElementIndex(i))
+            if (getState()->ownership.key(i).holdingId == hid) ++n;
+        return n;
+    }
+
+    void finish()
+    {
+        const IPO* ipo = (const IPO*)contractStates[TESTEXD_CONTRACT_INDEX];
+        const sint64 finalPrice = ipo->prices[NUMBER_OF_COMPUTORS - 1];
+        uint64 seats = 0;
+        for (unsigned int i = 0; i < NUMBER_OF_COMPUTORS; ++i)
+            if (ipo->publicKeys[i] == QPOOL_ID) ++seats;
+        const uint64 won = finalPrice > 0 ? seats : 0;
+        const uint64 active = getState()->activeIpoHolding;
+
+        closeIpo();
+        checkInvariants("after the auction closed");
+        EXPECT_EQ((uint64)sharesOf(testexdShares(), QPOOL_ID), won);
+
+        if (active != 0)
+        {
+            const uint64 hid = active - 1;
+            if (chance(50))
+            {
+                auto s = settleIpo(any(people), hid);
+                EXPECT_EQ(s.returnCode, QPOOL_OK);
+                EXPECT_EQ(s.shares, won);
+            }
+            else
+            {
+                // Nobody calls SettleIpo: the next epoch's BEGIN_EPOCH does it.
+                callSystemProcedure(QPOOL_CONTRACT_INDEX, BEGIN_EPOCH);
+                EXPECT_EQ(getState()->activeIpoHolding, 0ULL);
+                if (won > 0) EXPECT_EQ(getState()->holdings.get(hid).shares, won);
+                ++succeeded["autoSettle"];
+            }
+            if (won > 0)
+            {
+                QPOOL::Holding h = getState()->holdings.get(hid);
+                const uint64 paid = won * (uint64)finalPrice;
+                EXPECT_GE(h.costBasis, paid) << "cost basis below what the seats cost";
+                EXPECT_LE(h.costBasis - paid, ownersOf(hid)) << "more than rounding left in the cost basis";
+
+                const uint64 dividend = won * 10;
+                const uint64 before = h.totalPayouts;
+                incoming(TESTEXD_ID, (sint64)dividend, TransferType::qpiDistributeDividends);
+                EXPECT_EQ(getState()->holdings.get(hid).totalPayouts - before,
+                    dividend - dividend * QPOOL_MANAGEMENT_PERMILLE / 1000);
+                ++succeeded["won"];
+            }
+            else
+            {
+                EXPECT_EQ(getHolding(hid).found, 0u);
+                ++succeeded["lost"];
+            }
+        }
+        else
+        {
+            EXPECT_EQ(won, 0u);
+        }
+        for (uint64 hid = 0; hid < getState()->holdingCount; ++hid)
+        {
+            QPOOL::Holding h = getState()->holdings.get(hid);
+            if (!h.active || h.ipoContractIndex == 0 || h.ipoSettled) continue;
+            auto s = settleIpo(any(people), hid);
+            EXPECT_EQ(s.returnCode, QPOOL_OK) << "parked holding " << hid << " cannot be settled";
+            EXPECT_EQ(s.shares, 0ULL);
+        }
+        EXPECT_EQ(getState()->activeIpoHolding, 0ULL);
+        EXPECT_EQ(getState()->ipoRefundEscrow, 0ULL);
+        checkInvariants("after everything settled");
+    }
+};
+}
+
+TEST(TestQPoolFlows, RandomizedIpoAuctionKeepsTheBooks)
+{
+    QPOOL_REQUIRE_IPO_TARGET();
+    struct Case { uint64 seed; uint64 bidPercent; uint64 pricePercent; };
+    const Case cases[] = { { 11, 25, 200 }, { 12, 20, 100 }, { 13, 30, 60 }, { 15, 25, 80 }, { 14, 0, 100 } };
+    std::map<std::string, uint64> total;
+    for (const Case& c : cases)
+    {
+        SCOPED_TRACE("seed " + std::to_string(c.seed));
+        QPoolIpoRandomRun t(c.seed, c.bidPercent, c.pricePercent);
+        for (int i = 0; i < 600; ++i)
+        {
+            t.ipoStep();
+            t.checkInvariants(("step " + std::to_string(i)).c_str());
+            t.checkAuction();
+            if (::testing::Test::HasFailure()) break;
+        }
+        if (!::testing::Test::HasFailure()) t.finish();
+        std::string summary;
+        for (const auto& e : t.succeeded) { summary += e.first + "=" + std::to_string(e.second) + " "; total[e.first] += e.second; }
+        for (const auto& e : t.refused) summary += "| " + e.first + "=" + std::to_string(e.second) + " ";
+        std::cout << "ipo seed " << c.seed << ": " << summary << std::endl;
+        if (::testing::Test::HasFailure()) return;
+    }
+    for (const char* op : { "executeIpo", "takeover", "rebid", "reconcile", "settle", "won", "lost", "autoSettle" })
+        EXPECT_GE(total[op], 1u) << op << " never happened; the run is not testing it";
+}
+
+// ======================== Second review regressions ========================
+// One test per finding of the second review (R1-R9). Each sets up the
+// situation that broke the previous version and checks it now holds.
+
+namespace
+{
+// A user procedure call whose invocator is not the transaction's originator,
+// which is what QPOOL sees when another contract calls it.
+struct QPoolCallFromContract : public QpiContextUserProcedureCall
+{
+    QPoolCallFromContract(const id& originator, const id& invocator)
+        : QpiContextUserProcedureCall(QPOOL_CONTRACT_INDEX, originator, 0)
+    {
+        _invocator = invocator;
+    }
+};
+
+class ContractTestingQPoolReview : public ContractTestingQPoolFlows
+{
+public:
+    ContractTestingQPoolReview()
+    {
+        INIT_CONTRACT(QUTIL);
+        callSystemProcedure(QUTIL_CONTRACT_INDEX, INITIALIZE);
+    }
+
+    template <typename I, typename O>
+    void callAs(const id& originator, const id& invocator, unsigned short proc, const I& in, O& out)
+    {
+        setMemory(out, 0);
+        QPoolCallFromContract ctx(originator, invocator);
+        ctx.call(proc, &in, sizeof(in));
+        copyMem(&out, ctx.outputBuffer, sizeof(out));
+        ctx.freeBuffer();
+    }
+
+    void beginEpoch() { callSystemProcedure(QPOOL_CONTRACT_INDEX, BEGIN_EPOCH); }
+
+    QUTIL::DistributeQuToShareholders_output qutilDistribute(const id& from, const Asset& asset, sint64 amount)
+    {
+        QUTIL::DistributeQuToShareholders_input in{ asset };
+        QUTIL::DistributeQuToShareholders_output out;
+        increaseEnergy(from, amount);
+        invokeUserProcedure(QUTIL_CONTRACT_INDEX, 7, in, out, from, amount);
+        return out;
+    }
+
+    sint64 qxTransferFee()
+    {
+        QX::Fees_input in;
+        QX::Fees_output out;
+        callFunction(QX_CONTRACT_INDEX, 1, in, out);
+        return out.transferFee;
+    }
+
+    sint64 qpoolSharesManagedBy(const Asset& a, uint16 manager)
+    {
+        return numberOfPossessedShares(a.assetName, a.issuer, QPOOL_ID, QPOOL_ID, manager, manager);
+    }
+
+    // Alice gets `count` shares of an asset that also has a 1:1 QSWAP pool,
+    // moves them under QPOOL's management and deposits them all into `pid`
+    // as one holding she alone owns.
+    uint64 aliceDeposits(uint64 pid, const char* name, long long count, Asset& tok)
+    {
+        tok = issueQxSharesTo(name, TOKEN_ISSUER, 20000000 + count, { { ALICE, count } });
+        addQswapPool(tok, 10000000);
+        QX::TransferShareManagementRights_input mv{ tok, count, QPOOL_CONTRACT_INDEX };
+        QX::TransferShareManagementRights_output mvOut;
+        callQx(ALICE, 9, mv, mvOut, 0);
+        EXPECT_EQ(mvOut.transferredNumberOfShares, count);
+        auto d = depositAsset(ALICE, pid, tok, (uint64)count, (uint64)count);
+        EXPECT_EQ(d.returnCode, QPOOL_OK);
+        return d.holdingId;
+    }
+
+    // A sale of Alice's deposit: proposed by `proposer`, approved by Alice.
+    uint64 proposeSell(const id& proposer, uint64 pid, uint64 kind, const Asset& tok, uint64 quAmount,
+        uint64 shares, uint64 price, uint64 hid)
+    {
+        auto p = propose(proposer, pid, kind, tok, quAmount, shares, price, hid);
+        EXPECT_EQ(p.returnCode, QPOOL_OK);
+        EXPECT_EQ(vote(ALICE, p.proposalId, 1).returnCode, QPOOL_OK);
+        return p.proposalId;
+    }
+
+    void closeVotes(std::initializer_list<uint64> proposalIds)
+    {
+        advanceTicks(QPOOL_VOTE_WINDOW + 1);
+        for (uint64 pid : proposalIds) EXPECT_EQ(tally(CREATOR, pid).status, QPOOL_PROP_PASSED);
+    }
+};
+}
+
+// The contract hard-codes the indices of the contracts it calls.
+TEST(TestQPoolReview, ExternalContractIndicesMatchTheCore)
+{
+    EXPECT_EQ(QPOOL_QX_CONTRACT_INDEX, QX_CONTRACT_INDEX);
+    EXPECT_EQ(QPOOL_QSWAP_CONTRACT_INDEX, QSWAP_CONTRACT_INDEX);
+    EXPECT_EQ(QPOOL_QUTIL_CONTRACT_INDEX, QUTIL_CONTRACT_INDEX);
+    // A contract may only call contracts with a lower index.
+    EXPECT_GT(QPOOL_CONTRACT_INDEX, QSWAP_CONTRACT_INDEX);
+}
+
+// R1: while Execute is inside a venue call (QX, QSWAP, an IPO bid), no QPOOL
+// procedure may run: a contract called back from there could otherwise act
+// on state that Execute overwrites when the call returns. Each procedure
+// refunds what was attached and changes nothing at all.
+TEST(TestQPoolReview, R1_NothingRunsDuringAVenueCall)
+{
+    ContractTestingQPoolReview t;
+    uint64 pid = t.poolWith6040();
+    uint64 hid = t.fabricateHolding(pid, 100000);
+    t.creditPayout(hid, 10000);
+    ASSERT_EQ(t.offerPosition(ALICE, hid, 1000, 100), QPOOL_OK);
+    auto p = t.propose(BOB, pid, QPOOL_KIND_BUY_QX, t.token(), 1000, 10, 100, 0);
+    ASSERT_EQ(p.returnCode, QPOOL_OK);
+
+    t.getState()->venueCallActive = 1;
+    const unsigned char* raw = (const unsigned char*)t.getState();
+    const std::vector<unsigned char> snapshot(raw, raw + sizeof(QPOOL::StateData));
+
+    auto busy = [&](const char* name, unsigned short proc, const auto& in, auto& out, const id& from, sint64 reward)
+    {
+        const sint64 before = getBalance(from);
+        t.call(from, proc, in, out, reward); // funds `from` with `reward` first
+        EXPECT_EQ(out.returnCode, QPOOL_ERR_BUSY) << name;
+        EXPECT_EQ(getBalance(from), before + reward) << name << " kept what was attached";
+    };
+    { QPOOL::CreatePool_input in{ POOL_NAME + 7, 0 }; QPOOL::CreatePool_output out;
+      busy("CreatePool", QP_CREATE_POOL, in, out, CAROL, QPOOL_CREATE_POOL_FEE); }
+    { QPOOL::Contribute_input in{ pid }; QPOOL::Contribute_output out;
+      busy("Contribute", QP_CONTRIBUTE, in, out, CAROL, 200000); }
+    { QPOOL::WithdrawUncommitted_input in{ pid, 1000 }; QPOOL::WithdrawUncommitted_output out;
+      busy("WithdrawUncommitted", QP_WITHDRAW, in, out, ALICE, 7); }
+    { QPOOL::Propose_input in{ pid, QPOOL_KIND_BUY_QX, t.token(), 1000, 10, 100, 0 }; QPOOL::Propose_output out;
+      busy("Propose", QP_PROPOSE, in, out, ALICE, 7); }
+    { QPOOL::Vote_input in{ p.proposalId, 1 }; QPOOL::Vote_output out;
+      busy("Vote", QP_VOTE, in, out, ALICE, 7); }
+    { QPOOL::Tally_input in{ p.proposalId }; QPOOL::Tally_output out;
+      busy("Tally", QP_TALLY, in, out, OUTSIDER, 7); }
+    { QPOOL::Execute_input in{ p.proposalId }; QPOOL::Execute_output out;
+      busy("Execute", QP_EXECUTE, in, out, ALICE, 7); }
+    { QPOOL::ClaimPayout_input in{ hid }; QPOOL::ClaimPayout_output out;
+      busy("ClaimPayout", QP_CLAIM_PAYOUT, in, out, ALICE, 7); }
+    { QPOOL::OfferPosition_input in{ hid, 500, 50 }; QPOOL::OfferPosition_output out;
+      busy("OfferPosition", QP_OFFER_POSITION, in, out, BOB, 7); }
+    { QPOOL::CancelOffer_input in{ hid }; QPOOL::CancelOffer_output out;
+      busy("CancelOffer", QP_CANCEL_OFFER, in, out, ALICE, 7); }
+    { QPOOL::BuyPosition_input in{ hid, ALICE, 1000 }; QPOOL::BuyPosition_output out;
+      busy("BuyPosition", QP_BUY_POSITION, in, out, CAROL, 100 + QPOOL_JOIN_FEE); }
+    { QPOOL::RebidIpo_input in{ hid, 100, 10 }; QPOOL::RebidIpo_output out;
+      busy("RebidIpo", QP_REBID_IPO, in, out, ALICE, 7); }
+    { QPOOL::SettleIpo_input in{ hid }; QPOOL::SettleIpo_output out;
+      busy("SettleIpo", QP_SETTLE_IPO, in, out, OUTSIDER, 7); }
+    { QPOOL::ReconcileIpo_input in{ hid }; QPOOL::ReconcileIpo_output out;
+      busy("ReconcileIpo", QP_RECONCILE_IPO, in, out, OUTSIDER, 7); }
+    { QPOOL::DepositHoldingAsset_input in{ pid, t.token(), 10, 10 }; QPOOL::DepositHoldingAsset_output out;
+      busy("DepositHoldingAsset", QP_DEPOSIT_ASSET, in, out, CAROL, QPOOL_DEPOSIT_FEE); }
+    { QPOOL::SetAdmission_input in{ pid, CAROL, 1 }; QPOOL::SetAdmission_output out;
+      busy("SetAdmission", QP_SET_ADMISSION, in, out, CREATOR, 7); }
+    { QPOOL::SetPermissioned_input in{ pid, 1 }; QPOOL::SetPermissioned_output out;
+      busy("SetPermissioned", QP_SET_PERMISSIONED, in, out, CREATOR, 7); }
+    { QPOOL::ReleaseShares_input in{ t.token(), 10, QX_CONTRACT_INDEX }; QPOOL::ReleaseShares_output out;
+      busy("ReleaseShares", QP_RELEASE_SHARES, in, out, CAROL, 1000); }
+    EXPECT_EQ(memcmp(snapshot.data(), raw, snapshot.size()), 0) << "a refused call changed the state";
+
+    // Normal service once the venue call is over.
+    t.getState()->venueCallActive = 0;
+    EXPECT_EQ(t.vote(ALICE, p.proposalId, 1).returnCode, QPOOL_OK);
+    // A flag left set by an aborted tick is cleared at the epoch boundaries.
+    t.getState()->venueCallActive = 1;
+    t.endEpoch();
+    EXPECT_EQ(t.getState()->venueCallActive, 0ULL);
+    t.getState()->venueCallActive = 1;
+    t.beginEpoch();
+    EXPECT_EQ(t.getState()->venueCallActive, 0ULL);
+}
+
+// R1: Execute is for users only. A contract calling it (the invocator is not
+// the originator) is refused, even if the invocator voted YES.
+TEST(TestQPoolReview, R1_ExecuteIsForUsersOnly)
+{
+    ContractTestingQPoolReview t;
+    uint64 pid = t.poolWith6040();
+    Asset tok = giveQxShares("USRTKN", DAVE, 1000, 100);
+    QX::AddToAskOrder_input ask{ tok.issuer, tok.assetName, 100, 10 };
+    QX::AddToAskOrder_output askOut;
+    t.callQx(DAVE, 5, ask, askOut, 0);
+    ASSERT_EQ(askOut.addedNumberOfShares, 10);
+    auto p = t.propose(BOB, pid, QPOOL_KIND_BUY_QX, tok, 1000, 10, 100, 0);
+    ASSERT_EQ(p.returnCode, QPOOL_OK);
+    t.passProposal(p.proposalId);
+
+    QPOOL::Execute_input in{ p.proposalId };
+    QPOOL::Execute_output out;
+    t.callAs(OUTSIDER, ALICE, QP_EXECUTE, in, out);
+    EXPECT_EQ(out.returnCode, QPOOL_ERR_NOT_AUTHORIZED);
+    EXPECT_EQ(t.getProposal(p.proposalId).status, QPOOL_PROP_PASSED);
+    EXPECT_EQ(sharesOf(tok, QPOOL_ID), 0);
+
+    auto e = t.execute(ALICE, p.proposalId);
+    ASSERT_EQ(e.returnCode, QPOOL_OK);
+    EXPECT_EQ(e.acquired, 10ULL);
+}
+
+// R2: a permissioned pool's admission list holds at most one entry per
+// roster seat, so no creator can fill the map every pool shares.
+TEST(TestQPoolReview, R2_AdmissionListIsCappedPerPool)
+{
+    ContractTestingQPool t;
+    uint64 pid = t.createPool(CREATOR, POOL_NAME, 1).poolId;
+    for (uint64 i = 0; i < QPOOL_MAX_ADMITTED_PER_POOL; ++i)
+        ASSERT_EQ(t.setAdmission(CREATOR, pid, id(5000 + i, 1, 2, 3), 1), QPOOL_OK) << "entry " << i;
+    EXPECT_EQ(t.getPool(pid).admittedCount, QPOOL_MAX_ADMITTED_PER_POOL);
+    const id late(9999, 1, 2, 3);
+    EXPECT_EQ(t.setAdmission(CREATOR, pid, late, 1), QPOOL_ERR_CAPACITY);
+    // Admitting someone already admitted takes no new place.
+    EXPECT_EQ(t.setAdmission(CREATOR, pid, id(5000, 1, 2, 3), 1), QPOOL_OK);
+    EXPECT_EQ(t.getPool(pid).admittedCount, QPOOL_MAX_ADMITTED_PER_POOL);
+    // Revoking someone never admitted frees nothing; revoking an entry does.
+    EXPECT_EQ(t.setAdmission(CREATOR, pid, late, 0), QPOOL_OK);
+    EXPECT_EQ(t.getPool(pid).admittedCount, QPOOL_MAX_ADMITTED_PER_POOL);
+    EXPECT_EQ(t.setAdmission(CREATOR, pid, id(5000, 1, 2, 3), 0), QPOOL_OK);
+    EXPECT_EQ(t.getPool(pid).admittedCount, QPOOL_MAX_ADMITTED_PER_POOL - 1);
+    EXPECT_EQ(t.setAdmission(CREATOR, pid, late, 1), QPOOL_OK);
+    EXPECT_EQ(t.getPool(pid).admittedCount, QPOOL_MAX_ADMITTED_PER_POOL);
+    // Every pool has its own allowance.
+    uint64 other = t.createPool(CREATOR, POOL_NAME + 1, 1).poolId;
+    EXPECT_EQ(t.setAdmission(CREATOR, other, late, 1), QPOOL_OK);
+    EXPECT_EQ(t.getPool(other).admittedCount, 1ULL);
+}
+
+// R2: a member may have at most QPOOL_MAX_LIVE_VOTES_PER_MEMBER votes on a
+// pool's proposals that are not final yet, so the vote map every pool shares
+// can never fill up. A proposal reaching a final status frees its place.
+TEST(TestQPoolReview, R2_LiveVotesPerMemberAreCapped)
+{
+    ContractTestingQPool t;
+    uint64 pid = t.poolWith6040();
+    for (const id& who : { CAROL, DAVE, OUTSIDER, CREATOR })
+        ASSERT_EQ(t.contribute(who, pid, QPOOL_MIN_CONTRIBUTION + QPOOL_JOIN_FEE).returnCode, QPOOL_OK);
+    std::vector<uint64> props;
+    for (const id& who : { BOB, CAROL, DAVE, OUTSIDER, CREATOR })
+    {
+        auto p = t.propose(who, pid, QPOOL_KIND_BUY_QX, t.token(), 1000, 10, 100, 0);
+        ASSERT_EQ(p.returnCode, QPOOL_OK);
+        props.push_back(p.proposalId);
+    }
+    EXPECT_EQ(t.vote(ALICE, props[0], 0).returnCode, QPOOL_OK);
+    for (int i = 1; i < 4; ++i) EXPECT_EQ(t.vote(ALICE, props[i], 1).returnCode, QPOOL_OK);
+    EXPECT_EQ(t.getMember(pid, ALICE).liveVotes, QPOOL_MAX_LIVE_VOTES_PER_MEMBER);
+    EXPECT_EQ(t.vote(ALICE, props[4], 1).returnCode, QPOOL_ERR_VOTE_LIMIT);
+    EXPECT_EQ(t.getProposal(props[4]).yesWeight, 0ULL);
+    // The allowance is each member's own.
+    EXPECT_EQ(t.vote(BOB, props[4], 1).returnCode, QPOOL_OK);
+
+    // Alice's NO rejects proposal 0, which frees her place; a passed proposal
+    // keeps its votes until it is executed or expires.
+    t.advanceTicks(QPOOL_VOTE_WINDOW + 1);
+    EXPECT_EQ(t.tally(OUTSIDER, props[0]).status, QPOOL_PROP_REJECTED);
+    EXPECT_EQ(t.tally(OUTSIDER, props[1]).status, QPOOL_PROP_PASSED);
+    EXPECT_EQ(t.getMember(pid, ALICE).liveVotes, QPOOL_MAX_LIVE_VOTES_PER_MEMBER - 1);
+    auto again = t.propose(BOB, pid, QPOOL_KIND_BUY_QX, t.token(), 1000, 10, 100, 0);
+    ASSERT_EQ(again.returnCode, QPOOL_OK);
+    EXPECT_EQ(t.vote(ALICE, again.proposalId, 1).returnCode, QPOOL_OK);
+    EXPECT_EQ(t.getMember(pid, ALICE).liveVotes, QPOOL_MAX_LIVE_VOTES_PER_MEMBER);
+    EXPECT_EQ((uint64)t.getState()->votes.capacity(), QPOOL_MAX_VOTES);
+}
+
+// R3: deposits need no vote, so they may take only QPOOL_MAX_DEPOSITS_PER_POOL
+// of a pool's holding slots; the rest stay free for what members vote to buy.
+TEST(TestQPoolReview, R3_DepositsTakeOnlyPartOfAPoolsSlots)
+{
+    ContractTestingQPool t;
+    uint64 pid = t.poolWith6040();
+    int iI, oI, pI, dO, dP;
+    ASSERT_EQ(issueAsset(TOKEN_ISSUER, "DEPCAP", 0, "0000000", 1000, QPOOL_CONTRACT_INDEX, &iI, &oI, &pI), 1000);
+    ASSERT_TRUE(transferShareOwnershipAndPossession(oI, pI, CAROL, 100, &dO, &dP, true));
+    const Asset tok{ TOKEN_ISSUER, assetNameFromString("DEPCAP") };
+    for (uint64 i = 0; i < QPOOL_MAX_DEPOSITS_PER_POOL; ++i)
+        ASSERT_EQ(t.depositAsset(CAROL, pid, tok, 1, 1).returnCode, QPOOL_OK) << "deposit " << i;
+    EXPECT_EQ(t.getPool(pid).depositCount, QPOOL_MAX_DEPOSITS_PER_POOL);
+    const sint64 before = getBalance(CAROL);
+    EXPECT_EQ(t.depositAsset(CAROL, pid, tok, 1, 1).returnCode, QPOOL_ERR_CAPACITY);
+    EXPECT_EQ(getBalance(CAROL), before + (sint64)QPOOL_DEPOSIT_FEE); // the helper attached it; all came back
+    EXPECT_EQ(t.getPool(pid).holdingCount, QPOOL_MAX_DEPOSITS_PER_POOL);
+    EXPECT_LT(t.getPool(pid).holdingCount, QPOOL_MAX_HOLDINGS_PER_POOL);
+    // Every pool has its own allowance.
+    uint64 other = t.createPool(CREATOR, POOL_NAME + 1, 0).poolId;
+    EXPECT_EQ(t.depositAsset(CAROL, other, tok, 1, 1).returnCode, QPOOL_OK);
+    EXPECT_EQ(t.getPool(other).depositCount, 1ULL);
+}
+
+// R4: QUtil pays shareholders from its own id. When the issuer runs the
+// distribution, the QU reaches the issuer's holdings; when anyone else runs
+// it, nothing says whose it is, and it becomes revenue.
+TEST(TestQPoolReview, R4_QutilDistributionByTheIssuerReachesTheHolding)
+{
+    ContractTestingQPoolReview t;
+    uint64 pid = t.poolWith6040();
+    int iI, oI, pI, dO, dP;
+    ASSERT_EQ(issueAsset(TOKEN_ISSUER, "UTLTKN", 0, "0000000", 1000, QPOOL_CONTRACT_INDEX, &iI, &oI, &pI), 1000);
+    ASSERT_TRUE(transferShareOwnershipAndPossession(oI, pI, ALICE, 100, &dO, &dP, true));
+    const Asset tok{ TOKEN_ISSUER, assetNameFromString("UTLTKN") };
+    auto d = t.depositAsset(ALICE, pid, tok, 100, 100);
+    ASSERT_EQ(d.returnCode, QPOOL_OK);
+
+    // Two shareholders (the issuer's 900, QPOOL's 100): 10 QU of fees, 10 QU a share.
+    auto q = t.qutilDistribute(TOKEN_ISSUER, tok, 10010);
+    EXPECT_EQ(q.shareholders, 2);
+    EXPECT_EQ(q.amountPerShare, 10);
+    EXPECT_EQ(t.getHolding(d.holdingId).totalPayouts, 990ULL);
+    EXPECT_NEAR((double)t.getPosition(d.holdingId, ALICE).owed, 990.0, 1.0);
+    EXPECT_EQ(t.getStats().globalUnattributed, 0ULL);
+
+    const uint64 revenueBefore = t.getStats().pendingRevenue;
+    auto r = t.qutilDistribute(OUTSIDER, tok, 10010);
+    EXPECT_EQ(r.amountPerShare, 10);
+    EXPECT_EQ(t.getHolding(d.holdingId).totalPayouts, 990ULL);
+    EXPECT_EQ(t.getStats().globalUnattributed, 1000ULL);
+    EXPECT_EQ(t.getStats().pendingRevenue, revenueBefore + 1000);
+    t.checkInvariants("after QUtil distributions");
+}
+
+// R5: two passed sales of one asset on different venues used to shuttle the
+// shares back and forth, each trip into QX paying its transfer fee out of
+// revenue. A proposal now pays for at most one move.
+TEST(TestQPoolReview, R5_SalesCannotShuttleSharesAtTheContractsCost)
+{
+    ContractTestingQPoolReview t;
+    uint64 pid = t.poolWith6040();
+    ASSERT_EQ(t.contribute(CAROL, pid, QPOOL_MIN_CONTRIBUTION + QPOOL_JOIN_FEE).returnCode, QPOOL_OK);
+    Asset tok;
+    uint64 hid = t.aliceDeposits(pid, "PNGTKN", 300000, tok);
+    const sint64 fee = t.qxTransferFee();
+    ASSERT_GT(fee, 0);
+
+    // Nobody bids on QX, and the QSWAP minimum cannot be met.
+    uint64 qxSell = t.proposeSell(ALICE, pid, QPOOL_KIND_SELL_QX, tok, 1, 300000, 1, hid);
+    uint64 swapSell = t.proposeSell(CAROL, pid, QPOOL_KIND_SELL_QSWAP, tok, 10000000, 300000, 0, hid);
+    t.closeVotes({ qxSell, swapSell });
+
+    uint64 revenue = t.getStats().pendingRevenue;
+    sint64 balance = getBalance(QPOOL_ID);
+    EXPECT_EQ(t.execute(ALICE, qxSell).returnCode, QPOOL_ERR_EXTERNAL_CALL);
+    EXPECT_EQ(t.qpoolSharesManagedBy(tok, QX_CONTRACT_INDEX), 300000);
+    EXPECT_EQ(t.getStats().pendingRevenue, revenue - (uint64)fee); // the one paid move
+    EXPECT_EQ(getBalance(QPOOL_ID), balance - fee);
+    revenue -= (uint64)fee;
+    balance -= fee;
+
+    for (int i = 0; i < 3; ++i)
+    {
+        // QX hands the shares to QSWAP for free; the swap misses its minimum.
+        EXPECT_EQ(t.execute(ALICE, swapSell).returnCode, QPOOL_ERR_EXTERNAL_CALL);
+        EXPECT_EQ(t.qpoolSharesManagedBy(tok, QSWAP_CONTRACT_INDEX), 300000);
+        // The QX sale already used its move, so it does not pay for another.
+        EXPECT_EQ(t.execute(ALICE, qxSell).returnCode, QPOOL_ERR_TRANSFER_FAILED);
+        EXPECT_EQ(t.qpoolSharesManagedBy(tok, QSWAP_CONTRACT_INDEX), 300000);
+    }
+    EXPECT_EQ(t.getStats().pendingRevenue, revenue);
+    EXPECT_EQ(getBalance(QPOOL_ID), balance);
+    EXPECT_EQ(t.getHolding(hid).shares, 300000ULL);
+    t.checkInvariants("after the shuttle attempts");
+}
+
+// R5: QPOOL's shares of one asset can sit with QPOOL itself, QX and QSWAP at
+// the same time; a sale gathers what its venue lacks from the other two. A
+// move that revenue cannot pay for is not attempted and does not use up the
+// proposal's one move.
+TEST(TestQPoolReview, R5_SaleGathersSharesFromEveryManager)
+{
+    ContractTestingQPoolReview t;
+    uint64 pid = t.poolWith6040();
+    ASSERT_EQ(t.contribute(CAROL, pid, QPOOL_MIN_CONTRIBUTION + QPOOL_JOIN_FEE).returnCode, QPOOL_OK);
+    Asset tok;
+    uint64 hid = t.aliceDeposits(pid, "FRGTKN", 300000, tok);
+    EXPECT_EQ(t.getPool(pid).depositCount, 1ULL);
+    const sint64 fee = t.qxTransferFee();
+
+    uint64 qxSell = t.proposeSell(ALICE, pid, QPOOL_KIND_SELL_QX, tok, 1, 100000, 1, hid);
+    t.closeVotes({ qxSell });
+
+    // Revenue below QX's fee: the move is not attempted.
+    const uint64 revenue = t.getStats().pendingRevenue;
+    t.getState()->pendingRevenue = (uint64)fee - 1;
+    const sint64 balance = getBalance(QPOOL_ID);
+    EXPECT_EQ(t.execute(ALICE, qxSell).returnCode, QPOOL_ERR_TRANSFER_FAILED);
+    EXPECT_EQ(getBalance(QPOOL_ID), balance);
+    EXPECT_EQ(t.qpoolSharesManagedBy(tok, QPOOL_CONTRACT_INDEX), 300000);
+    EXPECT_EQ(t.getState()->proposals.get(qxSell).moved, 0ULL);
+    t.getState()->pendingRevenue = revenue;
+
+    // Nobody bids on QX, so 100,000 shares stay with QX, unsold.
+    EXPECT_EQ(t.execute(ALICE, qxSell).returnCode, QPOOL_ERR_EXTERNAL_CALL);
+    EXPECT_EQ(getBalance(QPOOL_ID), balance - fee);
+    EXPECT_EQ(t.getStats().pendingRevenue, revenue - (uint64)fee);
+    EXPECT_EQ(t.qpoolSharesManagedBy(tok, QX_CONTRACT_INDEX), 100000);
+    EXPECT_EQ(t.qpoolSharesManagedBy(tok, QPOOL_CONTRACT_INDEX), 200000);
+    // A retry needs no move and costs nothing.
+    EXPECT_EQ(t.execute(ALICE, qxSell).returnCode, QPOOL_ERR_EXTERNAL_CALL);
+    EXPECT_EQ(getBalance(QPOOL_ID), balance - fee);
+
+    // Selling all of it on QSWAP takes 200,000 from QPOOL and 100,000 from QX.
+    uint64 swapSell = t.proposeSell(CAROL, pid, QPOOL_KIND_SELL_QSWAP, tok, 150000, 300000, 0, hid);
+    t.closeVotes({ swapSell });
+    auto x = t.execute(ALICE, swapSell);
+    ASSERT_EQ(x.returnCode, QPOOL_OK);
+    EXPECT_GT(x.proceeds, 150000ULL);
+    EXPECT_EQ(sharesOf(tok, QPOOL_ID), 0);
+    EXPECT_EQ(t.getHolding(hid).active, 0ULL);
+    EXPECT_EQ(t.getPool(pid).holdingCount, 0ULL);
+    EXPECT_EQ(t.getPool(pid).depositCount, 0ULL); // a sold-out deposit frees its place
+    t.checkInvariants("after the gathered sale");
+}
+
+// R5: shares bought on QSWAP sell on QX: QSWAP hands them to QX, QX's
+// transfer fee comes out of the sale, and nothing is booked as a loss.
+TEST(TestQPoolReview, R5_QswapSharesSellOnQx)
+{
+    ContractTestingQPoolReview t;
+    uint64 pid = t.poolWith6040();
+    Asset tok = t.qxAssetWithQswapPool("QSXTKN", 20000000, 10000000);
+    auto e = t.proposePassExecute(BOB, pid, QPOOL_KIND_BUY_QSWAP, tok, 500000, 350000, 0, 0);
+    ASSERT_EQ(e.returnCode, QPOOL_OK);
+    const sint64 bought = (sint64)e.acquired;
+    EXPECT_EQ(t.qpoolSharesManagedBy(tok, QSWAP_CONTRACT_INDEX), bought);
+
+    QX::AddToBidOrder_input bid{ tok.issuer, tok.assetName, 2, 1000 };
+    QX::AddToBidOrder_output bidOut;
+    t.callQx(DAVE, 6, bid, bidOut, 2000);
+    ASSERT_EQ(bidOut.addedNumberOfShares, 1000);
+
+    const uint64 revenueBefore = t.getStats().pendingRevenue;
+    const sint64 balanceBefore = getBalance(QPOOL_ID);
+    auto x = t.proposePassExecute(ALICE, pid, QPOOL_KIND_SELL_QX, tok, 1, 1000, 2, e.holdingId);
+    ASSERT_EQ(x.returnCode, QPOOL_OK);
+    EXPECT_EQ(sharesOf(tok, DAVE), 1000);
+    EXPECT_EQ(t.qpoolSharesManagedBy(tok, QSWAP_CONTRACT_INDEX), bought - 1000);
+    EXPECT_EQ(t.qpoolSharesManagedBy(tok, QX_CONTRACT_INDEX), 0);
+    EXPECT_EQ(t.getHolding(e.holdingId).shares, (uint64)(bought - 1000));
+    // 2,000 less QX's trade fee and its 100 transfer fee, less the 1% management fee.
+    EXPECT_LT(x.proceeds, 2000ULL - 100ULL);
+    EXPECT_GT(x.proceeds, 1800ULL);
+    EXPECT_GE(t.getStats().pendingRevenue, revenueBefore);
+    EXPECT_EQ(getBalance(QPOOL_ID) - balanceBefore,
+        (sint64)x.proceeds + (sint64)(t.getStats().pendingRevenue - revenueBefore));
+    t.checkInvariants("after the QSWAP-to-QX sale");
+}
+
+// R6: the IPO target index must fit in 16 bits, so the contract that is bid
+// on and the id its dividends are expected from are always the same.
+TEST(TestQPoolReview, R6_IpoTargetIndexFitsSixteenBits)
+{
+    ContractTestingQPool t;
+    uint64 pid = t.poolWith6040();
+    const Asset target{ NULL_ID, assetNameFromString("TARGET") };
+    // 0x10000 + n used to be bid on as contract n.
+    EXPECT_EQ(t.propose(BOB, pid, QPOOL_KIND_BUY_IPO, target, 100000, 10, 1000,
+        0x10000ULL + QPOOL_CONTRACT_INDEX + 1).returnCode, QPOOL_ERR_INVALID_INPUT);
+    EXPECT_EQ(t.propose(BOB, pid, QPOOL_KIND_BUY_IPO, target, 100000, 10, 1000,
+        0xFFFFFFFFULL).returnCode, QPOOL_ERR_INVALID_INPUT);
+    EXPECT_EQ(t.propose(BOB, pid, QPOOL_KIND_BUY_IPO, target, 100000, 10, 1000,
+        QPOOL_MAX_CONTRACT_INDEX).returnCode, QPOOL_OK);
+}
+
+// R7: only a member who voted YES may execute a passed proposal: whether and
+// when a mandate is used is up to those who gave it. Closing a lapsed one is
+// open to anyone, and frees the voters' locks.
+TEST(TestQPoolReview, R7_OnlyYesVotersExecuteAnyoneExpires)
+{
+    ContractTestingQPoolReview t;
+    uint64 pid = t.poolWith6040();
+    ASSERT_EQ(t.contribute(CAROL, pid, QPOOL_MIN_CONTRIBUTION + QPOOL_JOIN_FEE).returnCode, QPOOL_OK);
+    Asset tok = giveQxShares("YESTKN", DAVE, 1000, 100);
+    QX::AddToAskOrder_input ask{ tok.issuer, tok.assetName, 100, 10 };
+    QX::AddToAskOrder_output askOut;
+    t.callQx(DAVE, 5, ask, askOut, 0);
+    ASSERT_EQ(askOut.addedNumberOfShares, 10);
+
+    auto p = t.propose(BOB, pid, QPOOL_KIND_BUY_QX, tok, 1000, 10, 100, 0);
+    ASSERT_EQ(p.returnCode, QPOOL_OK);
+    ASSERT_EQ(t.vote(ALICE, p.proposalId, 1).returnCode, QPOOL_OK);
+    ASSERT_EQ(t.vote(BOB, p.proposalId, 0).returnCode, QPOOL_OK);
+    t.advanceTicks(QPOOL_VOTE_WINDOW + 1);
+    ASSERT_EQ(t.tally(OUTSIDER, p.proposalId).status, QPOOL_PROP_PASSED);
+    const sint64 contractBefore = getBalance(QPOOL_ID);
+    // The proposer who voted NO, a member who did not vote, the pool's
+    // creator, outsiders: all refused.
+    for (const id& who : { BOB, CAROL, CREATOR, OUTSIDER, DAVE })
+        EXPECT_EQ(t.execute(who, p.proposalId).returnCode, QPOOL_ERR_NOT_AUTHORIZED);
+    EXPECT_EQ(t.getProposal(p.proposalId).status, QPOOL_PROP_PASSED);
+    EXPECT_EQ(getBalance(QPOOL_ID), contractBefore);
+    auto e = t.execute(ALICE, p.proposalId);
+    ASSERT_EQ(e.returnCode, QPOOL_OK);
+    // Bob's NO keeps his part out: 1,000 x 610,000 / 1,010,000 = 603 QU buys 6.
+    EXPECT_EQ(e.acquired, 6ULL);
+
+    auto q = t.propose(CAROL, pid, QPOOL_KIND_BUY_QX, tok, 1000, 10, 100, 0);
+    ASSERT_EQ(q.returnCode, QPOOL_OK);
+    t.passProposal(q.proposalId);
+    EXPECT_GT(t.getMember(pid, ALICE).lockedForVotes, 0ULL);
+    t.advanceTicks(QPOOL_EXECUTE_WINDOW + 1);
+    EXPECT_EQ(t.execute(OUTSIDER, q.proposalId).returnCode, QPOOL_ERR_WINDOW_CLOSED);
+    EXPECT_EQ(t.getProposal(q.proposalId).status, QPOOL_PROP_EXPIRED);
+    EXPECT_EQ(t.getMember(pid, ALICE).lockedForVotes, 0ULL);
+    EXPECT_EQ(t.getMember(pid, ALICE).liveVotes, 0ULL);
+    t.checkInvariants("after the lapsed mandate");
+}
+
+// R8: the active IPO holding settles itself in the BEGIN_EPOCH after the
+// auction (QPOOL runs before the new contract), so the new contract's first
+// dividends reach the members instead of becoming revenue. While the auction
+// still runs, BEGIN_EPOCH leaves the holding alone.
+TEST(TestQPoolReview, R8_BeginEpochSettlesTheIpoHolding)
+{
+    QPOOL_REQUIRE_IPO_TARGET();
+    ContractTestingQPoolReview t;
+    t.enterIpoEpoch();
+    uint64 pid = t.poolWith6040();
+    auto e = t.proposePassExecute(BOB, pid, QPOOL_KIND_BUY_IPO, t.testexdShares(), 200000, 100, 1000, TESTEXD_CONTRACT_INDEX);
+    ASSERT_EQ(e.returnCode, QPOOL_OK);
+    uint64 hid = e.holdingId;
+    EXPECT_EQ(t.userBid(OUTSIDER, 500, NUMBER_OF_COMPUTORS - 100), NUMBER_OF_COMPUTORS - 100);
+
+    t.beginEpoch();
+    EXPECT_EQ(t.getStats().activeIpoHolding, hid + 1);
+    EXPECT_EQ(t.getHolding(hid).ipoSettled, 0ULL);
+
+    t.closeIpo();
+    t.beginEpoch();
+    EXPECT_EQ(t.getStats().activeIpoHolding, 0ULL);
+    EXPECT_EQ(t.getStats().ipoRefundEscrow, 0ULL);
+    EXPECT_EQ(t.getHolding(hid).ipoSettled, 1ULL);
+    EXPECT_EQ(t.getHolding(hid).shares, 100ULL);
+    EXPECT_EQ(t.getHolding(hid).costBasis, 50000ULL); // 100 seats at the 500 clearing price
+    EXPECT_EQ(t.getMember(pid, ALICE).uncommitted, 570000ULL);
+    EXPECT_EQ(t.settleIpo(CAROL, hid).returnCode, QPOOL_ERR_IPO_NOT_ACTIVE);
+    t.checkInvariants("after automatic settlement");
+
+    t.incoming(TESTEXD_ID, 1000, TransferType::qpiDistributeDividends);
+    EXPECT_EQ(t.getHolding(hid).totalPayouts, 990ULL);
+    t.checkInvariants("after the first dividend");
+}
+
+// R9: QU that a member contract cannot receive right now (here: it is in an
+// error state) is never lost. A withdrawal is refused and changes nothing; a
+// seat sale completes and the proceeds wait in the seller's claim; a claim
+// is refused and keeps what is owed. All of it arrives once it can.
+TEST(TestQPoolReview, R9_PaymentsAContractCannotReceiveAreKept)
+{
+    ContractTestingQPool t;
+    const id member(RANDOM_CONTRACT_INDEX, 0, 0, 0); // no incoming-transfer callback
+    const unsigned int savedError = contractError[RANDOM_CONTRACT_INDEX];
+    // Put the error state back however the test ends; later tests share it.
+    struct RestoreError
+    {
+        unsigned int saved;
+        ~RestoreError() { contractError[RANDOM_CONTRACT_INDEX] = saved; }
+    } restoreError{ savedError };
+    uint64 pid = t.poolWith6040();
+    ASSERT_EQ(t.contribute(member, pid, 300000 + QPOOL_JOIN_FEE).returnCode, QPOOL_OK);
+
+    contractError[RANDOM_CONTRACT_INDEX] = ContractErrorTimeout;
+    const sint64 contractBefore = getBalance(QPOOL_ID);
+    EXPECT_EQ(t.withdraw(member, pid, 100000).returnCode, QPOOL_ERR_TRANSFER_FAILED);
+    EXPECT_EQ(t.getMember(pid, member).uncommitted, 300000ULL);
+    EXPECT_EQ(t.getPool(pid).uncommittedTotal, 1300000ULL);
+    EXPECT_EQ(getBalance(QPOOL_ID), contractBefore);
+    contractError[RANDOM_CONTRACT_INDEX] = savedError;
+    sint64 memberBefore = getBalance(member);
+    EXPECT_EQ(t.withdraw(member, pid, 100000).returnCode, QPOOL_OK);
+    EXPECT_EQ(getBalance(member), memberBefore + 100000);
+
+    uint64 hid = t.fabricateHolding(pid, 100000);
+    ASSERT_EQ(t.offerPosition(ALICE, hid, 10000, 10000), QPOOL_OK);
+    ASSERT_EQ(t.buyPosition(member, hid, ALICE, 10000).returnCode, QPOOL_OK); // already a member: no join fee
+    ASSERT_EQ(t.offerPosition(member, hid, 10000, 20000), QPOOL_OK);
+
+    contractError[RANDOM_CONTRACT_INDEX] = ContractErrorTimeout;
+    auto b = t.buyPosition(CAROL, hid, member, 20000 + QPOOL_JOIN_FEE);
+    EXPECT_EQ(b.returnCode, QPOOL_OK);
+    EXPECT_EQ(t.getPosition(hid, CAROL).cost, 10000ULL);
+    EXPECT_EQ(t.getPosition(hid, member).cost, 0ULL);
+    EXPECT_EQ(t.getPosition(hid, member).owed, 19800ULL); // 20,000 less the 1% fee
+    EXPECT_EQ(t.claimPayout(member, hid).returnCode, QPOOL_ERR_TRANSFER_FAILED);
+    EXPECT_EQ(t.getPosition(hid, member).owed, 19800ULL);
+    contractError[RANDOM_CONTRACT_INDEX] = savedError;
+
+    memberBefore = getBalance(member);
+    auto c = t.claimPayout(member, hid);
+    EXPECT_EQ(c.returnCode, QPOOL_OK);
+    EXPECT_EQ(c.paid, 19800ULL);
+    EXPECT_EQ(getBalance(member), memberBefore + 19800);
 }
