@@ -145,3 +145,38 @@ struct SpecialCommandGetPredictionRanking
 
 static_assert(sizeof(SpecialCommandGetPredictionRanking<1>::Entry) == 48, "SpecialCommandGetPredictionRanking::Entry unexpected size");
 static_assert(sizeof(SpecialCommandGetPredictionRanking<1>) == 16 + 48, "SpecialCommandGetPredictionRanking unexpected size");
+
+#define SPECIAL_COMMAND_GET_MINING_SCORE_WITH_PREDICTION_RANKING 22ULL
+#pragma pack(push, 1)
+// Every miner of the ranking with its prediction state, in ranking order: the computors, then the candidates.
+template<unsigned int maxNumberOfMiners>
+struct SpecialCommandGetMiningScoreWithPredictionRanking
+{
+    struct Entry
+    {
+        m256i publicKey;
+        // Ranking value of the miner's best network: ((0xFFFF - shift) << 16) | error, 0xFFFFFFFF without a solution
+        unsigned int score;
+        // The key the miner is ranked by, 0xFFFFFFFF while it is ranked by its training score
+        unsigned int predictionKey;
+        // 0: the miner has not qualified. Else the first hour its answers can count for; no hour before the switch counts
+        unsigned int firstHour;
+        // Attempts (hours counted for the miner) and how many of them were correct
+        unsigned int hours;
+        unsigned int correct;
+    };
+
+    unsigned long long everIncreasingNonceAndCommandType;
+    // 0: training. Else the tick the epoch switched in
+    unsigned int switchTick;
+    // Correct hours a miner needs to be ranked by its prediction accuracy
+    unsigned int minCorrect;
+    // Identities that have qualified; one without a place in the ranking has no entry here
+    unsigned int numberOfQualified;
+    unsigned int numberOfEntries;
+    Entry entries[maxNumberOfMiners];
+};
+#pragma pack(pop)
+
+static_assert(sizeof(SpecialCommandGetMiningScoreWithPredictionRanking<1>::Entry) == 52, "SpecialCommandGetMiningScoreWithPredictionRanking::Entry unexpected size");
+static_assert(sizeof(SpecialCommandGetMiningScoreWithPredictionRanking<1>) == 24 + 52, "SpecialCommandGetMiningScoreWithPredictionRanking unexpected size");

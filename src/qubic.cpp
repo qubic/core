@@ -263,6 +263,7 @@ static unsigned long long K12MeasurementsSum = 0;
 static volatile char minerScoreArrayLock = 0;
 static SpecialCommandGetMiningScoreRanking<MAX_NUMBER_OF_MINERS> requestMiningScoreRanking;
 static SpecialCommandGetPredictionRanking<MAX_NUMBER_OF_MINERS> requestPredictionRanking;
+static SpecialCommandGetMiningScoreWithPredictionRanking<MAX_NUMBER_OF_MINERS> requestMiningScoreWithPredictionRanking;
 static constexpr unsigned int gScoreMultiplier[score_engine::AlgoType::MaxAlgoCount] =
 {
     NEURAXON_SOLUTION_MULTIPLER,   // Neuraxon (reserved)
@@ -297,7 +298,7 @@ static AntColonyBpp9000T::Ann gAntChildAnnScratch[MAX_NUMBER_OF_PROCESSORS];
 static unsigned char gAntTaskTargets[MAX_NUMBER_OF_PROCESSORS][BPP9000_SEQUENCE_LENGTH];
 
 static PredictionPhase gPredictionPhase;
-// The tick processor holds it while it changes the entries, the identity request while it reads one.
+// The tick processor holds it while it changes the entries, a request or an operator command while it reads them.
 static volatile char gPredictionPhaseLock = 0;
 // Tick processor only: answers of the solution being committed.
 static unsigned char gPredictionAnswers[PREDICTION_MAX_HOURS];
@@ -2564,6 +2565,61 @@ static void processSpecialCommand(Peer* peer, RequestResponseHeader* header)
                     SpecialCommand::type(),
                     header->dejavu(),
                     &requestPredictionRanking);
+            }
+            break;
+
+            case SPECIAL_COMMAND_GET_MINING_SCORE_WITH_PREDICTION_RANKING:
+            {
+                requestMiningScoreWithPredictionRanking.everIncreasingNonceAndCommandType =
+                    (request->everIncreasingNonceAndCommandType & 0xFFFFFFFFFFFFFF) | (SPECIAL_COMMAND_GET_MINING_SCORE_WITH_PREDICTION_RANKING << 56);
+                requestMiningScoreWithPredictionRanking.minCorrect = BPP9000_PREDICTION_MIN_CORRECT;
+
+                ACQUIRE(minerScoreArrayLock);
+                requestMiningScoreWithPredictionRanking.numberOfEntries = numberOfMiners;
+                for (unsigned int i = 0; i < requestMiningScoreWithPredictionRanking.numberOfEntries; ++i)
+                {
+                    requestMiningScoreWithPredictionRanking.entries[i].publicKey = minerPublicKeys[i];
+                    requestMiningScoreWithPredictionRanking.entries[i].score = minerScores[i];
+                    requestMiningScoreWithPredictionRanking.entries[i].predictionKey = minerPredictionKeys[i];
+                }
+                RELEASE(minerScoreArrayLock);
+
+                ACQUIRE(gPredictionPhaseLock);
+                requestMiningScoreWithPredictionRanking.switchTick = gPredictionPhase.switchTick;
+                requestMiningScoreWithPredictionRanking.numberOfQualified = gPredictionPhase.count;
+                RELEASE(gPredictionPhaseLock);
+
+                // A miner without a prediction entry has not qualified. The lock is held for one miner at a time.
+                for (unsigned int i = 0; i < requestMiningScoreWithPredictionRanking.numberOfEntries; ++i)
+                {
+                    const m256i publicKey = requestMiningScoreWithPredictionRanking.entries[i].publicKey;
+                    unsigned int firstHour = 0;
+                    unsigned int hours = 0;
+                    unsigned int correct = 0;
+                    ACQUIRE(gPredictionPhaseLock);
+                    const int index = gPredictionPhase.find(publicKey);
+                    if (index >= 0)
+                    {
+                        const PredictionEntry& entry = gPredictionPhase.entries[index];
+                        firstHour = entry.firstHour;
+                        hours = entry.hours;
+                        correct = entry.correct;
+                    }
+                    RELEASE(gPredictionPhaseLock);
+                    requestMiningScoreWithPredictionRanking.entries[i].firstHour = firstHour;
+                    requestMiningScoreWithPredictionRanking.entries[i].hours = hours;
+                    requestMiningScoreWithPredictionRanking.entries[i].correct = correct;
+                }
+                enqueueResponse(peer,
+                    sizeof(requestMiningScoreWithPredictionRanking.everIncreasingNonceAndCommandType)
+                    + sizeof(requestMiningScoreWithPredictionRanking.switchTick)
+                    + sizeof(requestMiningScoreWithPredictionRanking.minCorrect)
+                    + sizeof(requestMiningScoreWithPredictionRanking.numberOfQualified)
+                    + sizeof(requestMiningScoreWithPredictionRanking.numberOfEntries)
+                    + sizeof(requestMiningScoreWithPredictionRanking.entries[0]) * requestMiningScoreWithPredictionRanking.numberOfEntries,
+                    SpecialCommand::type(),
+                    header->dejavu(),
+                    &requestMiningScoreWithPredictionRanking);
             }
             break;
 
