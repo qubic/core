@@ -2106,9 +2106,23 @@ struct QBAY : public ContractBase
 			locals.updatedNFT.possessor = locals.tmpPossessor;
 
 			state.mut().NFTs.set(input.anotherNFT, locals.updatedNFT);
+
+			// Both NFTs changed hands. Any other open proposal offering one of them was made by its previous holder,
+			// accepting it would swap the NFT away from its new holder, so cancel it.
+			for(locals._t = 0 ; locals._t < state.get().numberOfNFT; locals._t++)
+			{
+				if(state.get().NFTs.get(locals._t).NFTidForExchange == input.possessedNFT || state.get().NFTs.get(locals._t).NFTidForExchange == input.anotherNFT)
+				{
+					locals.updatedNFT = state.get().NFTs.get(locals._t);
+					locals.updatedNFT.NFTidForExchange = QBAY_MAX_NUMBER_NFT;
+					locals.updatedNFT.statusOfExchange = 0;
+
+					state.mut().NFTs.set(locals._t, locals.updatedNFT);
+				}
+			}
 		}
 
-		else 
+		else
 		{
 			if(state.get().NFTs.get(input.anotherNFT).NFTidForExchange != QBAY_MAX_NUMBER_NFT)
 			{
@@ -2117,6 +2131,20 @@ struct QBAY : public ContractBase
 				locals.log = Logger{ QBAY_CONTRACT_INDEX, LogInfo::reservedNFT, 0 };
 				LOG_INFO(locals.log);
 				return ;
+			}
+
+			// An NFT can be offered in one proposal at a time. Otherwise, after the first swap, the other proposals
+			// would swap it away from its new holder.
+			for(locals._t = 0 ; locals._t < state.get().numberOfNFT; locals._t++)
+			{
+				if(state.get().NFTs.get(locals._t).NFTidForExchange == input.possessedNFT)
+				{
+					output.returnCode = LogInfo::exchangeStatus;
+					locals.log = Logger{ QBAY_CONTRACT_INDEX, LogInfo::exchangeStatus, 0 };
+					LOG_INFO(locals.log);
+
+					return;
+				}
 			}
 			locals.updatedNFT = state.get().NFTs.get(input.anotherNFT);
 			locals.updatedNFT.NFTidForExchange = input.possessedNFT;
@@ -2438,6 +2466,20 @@ struct QBAY : public ContractBase
 			locals.log = Logger{ QBAY_CONTRACT_INDEX, LogInfo::invalidInput, 0 };
 			LOG_INFO(locals.log);
 			return ;
+		}
+
+		// Like transfer, listInMarket and createTraditionalAuction: the NFT cannot change hands while it is offered in
+		// an exchange proposal, otherwise accepting that stale proposal later swaps the NFT away from the buyer.
+		for(locals._t = 0 ; locals._t < state.get().numberOfNFT; locals._t++)
+		{
+			if(state.get().NFTs.get(locals._t).NFTidForExchange == input.NFTid)
+			{
+				output.returnCode = LogInfo::exchangeStatus;
+				locals.log = Logger{ QBAY_CONTRACT_INDEX, LogInfo::exchangeStatus, 0 };
+				LOG_INFO(locals.log);
+
+				return;
+			}
 		}
 
 		locals.creatorFee = div(state.get().NFTs.get(input.NFTid).askMaxPrice * state.get().NFTs.get(input.NFTid).royalty * 1ULL, 100ULL);

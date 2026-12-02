@@ -2470,3 +2470,118 @@ TEST(TestContractQBAY, DuplicateCleanup_StaleProposalWouldResurrectBurnedNFTWith
     pfp.listInExchange(kAccomplice, 100, 11);
     EXPECT_EQ(pfp.getState()->NFTs.get(11).possessor, kAccomplice);
 }
+
+namespace {
+
+// Four NFTs with four different holders, marketplace open.
+static void initExchangeTest(ContractTestingQBAY& pfp, id (&holder)[4])
+{
+    id nftOwner;
+    uint32 nftId = 0;
+    initQbayMarketplaceForSignednessTests(pfp, nftOwner, nftId);
+
+    QBAY::InfoOfNFT nft = pfp.getState()->NFTs.get(0);
+    nft.NFTidForExchange = QBAY_MAX_NUMBER_NFT;
+    nft.statusOfExchange = 0;
+    for (uint32 t = 0; t < 4; t++)
+    {
+        holder[t] = getUser(700 + t);
+        increaseEnergy(holder[t], 1);
+        nft.possessor = holder[t];
+        pfp.getState()->NFTs.set(t, nft);
+    }
+    pfp.getState()->numberOfNFT = 4;
+}
+
+static void setProposal(ContractTestingQBAY& pfp, uint32 target, uint32 offered)
+{
+    QBAY::InfoOfNFT nft = pfp.getState()->NFTs.get(target);
+    nft.NFTidForExchange = offered;
+    nft.statusOfExchange = 1;
+    pfp.getState()->NFTs.set(target, nft);
+}
+
+static bool hasProposal(ContractTestingQBAY& pfp, uint32 target)
+{
+    return pfp.getState()->NFTs.get(target).NFTidForExchange != QBAY_MAX_NUMBER_NFT || pfp.getState()->NFTs.get(target).statusOfExchange != 0;
+}
+
+} // namespace
+
+TEST(TestContractQBAY, Exchange_AcceptOfferRejectedWhileNFTIsOfferedInProposal)
+{
+    // Holder 0 offers NFT 0 for NFT 1 (held by an accomplice), then sells NFT 0 through an offer. Before the fix,
+    // the accomplice then accepted the stale proposal and took NFT 0 back from the buyer.
+    ContractTestingQBAY pfp;
+    id holder[4];
+    initExchangeTest(pfp, holder);
+    const id buyer = getUser(710);
+    const uint64 price = 1000000000ULL;
+
+    EXPECT_EQ(pfp.listInExchange(holder[0], 0, 1).returnCode, QBAY::LogInfo::success);
+    ASSERT_EQ(pfp.getState()->NFTs.get(1).NFTidForExchange, 0u);
+
+    increaseEnergy(buyer, price);
+    EXPECT_EQ(pfp.makeOffer(buyer, (sint64)price, 0, 0).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.acceptOffer(holder[0], 0).returnCode, QBAY::LogInfo::exchangeStatus);
+    EXPECT_EQ(pfp.getState()->NFTs.get(0).possessor, holder[0]);
+    EXPECT_EQ(pfp.getState()->NFTs.get(0).askUser, buyer);
+
+    // after cancelling the proposal the offer can be accepted, and the proposal is gone for good
+    EXPECT_EQ(pfp.cancelExchange(holder[0], 0, 1).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.acceptOffer(holder[0], 0).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.getState()->NFTs.get(0).possessor, buyer);
+
+    pfp.listInExchange(holder[1], 1, 0);
+    EXPECT_EQ(pfp.getState()->NFTs.get(0).possessor, buyer);
+    EXPECT_EQ(pfp.getState()->NFTs.get(1).possessor, holder[1]);
+}
+
+TEST(TestContractQBAY, Exchange_NFTCanBeOfferedInOneProposalAtATime)
+{
+    ContractTestingQBAY pfp;
+    id holder[4];
+    initExchangeTest(pfp, holder);
+
+    EXPECT_EQ(pfp.listInExchange(holder[0], 0, 1).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.listInExchange(holder[0], 0, 2).returnCode, QBAY::LogInfo::exchangeStatus);
+    EXPECT_FALSE(hasProposal(pfp, 2));
+
+    // after a cancel it can be offered elsewhere
+    EXPECT_EQ(pfp.cancelExchange(holder[0], 0, 1).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.listInExchange(holder[0], 0, 2).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.getState()->NFTs.get(2).NFTidForExchange, 0u);
+
+    // a normal swap still works
+    EXPECT_EQ(pfp.listInExchange(holder[2], 2, 0).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.getState()->NFTs.get(0).possessor, holder[2]);
+    EXPECT_EQ(pfp.getState()->NFTs.get(2).possessor, holder[0]);
+    EXPECT_FALSE(hasProposal(pfp, 0));
+    EXPECT_FALSE(hasProposal(pfp, 2));
+}
+
+TEST(TestContractQBAY, Exchange_SwapCancelsOtherProposalsOfferingTheSwappedNFTs)
+{
+    // Proposals created before the fix: NFT 0 offered for both 1 and 2, and NFT 1 offered for 3.
+    ContractTestingQBAY pfp;
+    id holder[4];
+    initExchangeTest(pfp, holder);
+    setProposal(pfp, 1, 0);
+    setProposal(pfp, 2, 0);
+    setProposal(pfp, 3, 1);
+
+    EXPECT_EQ(pfp.listInExchange(holder[1], 1, 0).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.getState()->NFTs.get(0).possessor, holder[1]);
+    EXPECT_EQ(pfp.getState()->NFTs.get(1).possessor, holder[0]);
+    EXPECT_FALSE(hasProposal(pfp, 1));
+    EXPECT_FALSE(hasProposal(pfp, 2));
+    EXPECT_FALSE(hasProposal(pfp, 3));
+
+    // the cancelled proposals cannot take the NFTs from their new holders
+    pfp.listInExchange(holder[2], 2, 0);
+    pfp.listInExchange(holder[3], 3, 1);
+    EXPECT_EQ(pfp.getState()->NFTs.get(0).possessor, holder[1]);
+    EXPECT_EQ(pfp.getState()->NFTs.get(1).possessor, holder[0]);
+    EXPECT_EQ(pfp.getState()->NFTs.get(2).possessor, holder[2]);
+    EXPECT_EQ(pfp.getState()->NFTs.get(3).possessor, holder[3]);
+}
