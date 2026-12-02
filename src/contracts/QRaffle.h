@@ -2237,7 +2237,7 @@ protected:
 	BEGIN_EPOCH_WITH_LOCALS()
 	{
 		// One-time swap of initial register wallets 1-3 on the already-deployed contract.
-		if (qpi.epoch() == 240)
+		if (qpi.epoch() == 243)
 		{
 			locals.replaceInput.oldRegister = state.get().initialRegister1;
 			locals.replaceInput.newRegister = ID(_B, _O, _Y, _W, _O, _Y, _X, _A, _D, _Z, _O, _T, _E, _E, _S, _X, _C, _M, _V, _S, _O, _Z, _Q, _F, _Z, _O, _U, _B, _J, _S, _D, _I, _I, _R, _K, _H, _I, _T, _T, _F, _I, _D, _L, _T, _K, _A, _G, _I, _O, _M, _K, _I, _X, _Q, _F, _E);
