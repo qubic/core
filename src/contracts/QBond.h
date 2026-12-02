@@ -2,7 +2,7 @@ using namespace QPI;
 
 constexpr uint64 QBOND_MAX_EPOCH_COUNT = 1024ULL;
 constexpr sint64 QBOND_MBOND_PRICE = 1000000LL;
-constexpr uint64 QBOND_MIN_MBONDS_TO_STAKE = 10ULL;
+constexpr sint64 QBOND_MIN_MBONDS_TO_STAKE = 10LL;
 constexpr sint64 QBOND_MBONDS_EMISSION = 1000000000LL;
 constexpr uint64 QBOND_STAKE_LIMIT_PER_EPOCH = 1000000ULL;
 
@@ -15,7 +15,7 @@ constexpr uint64 QBOND_TRADE_FEE_PERCENT = 3; // 0.03%
 constexpr uint64 QBOND_MBOND_TRANSFER_FEE = 100;
 
 constexpr sint64 QBOND_ASK_ORDER_FEE = 100000LL;
-constexpr uint64 QBOND_MIN_BID_AMOUNT = 1000000ULL;
+constexpr sint64 QBOND_MIN_BID_AMOUNT = 1000000LL;
 constexpr uint64 QBOND_PROCEDURE_FEE = 100000ULL;
 constexpr sint64 QBOND_MIN_BURN_AMOUNT = 5000000LL;
 
@@ -376,7 +376,13 @@ protected:
 
     PUBLIC_PROCEDURE_WITH_LOCALS(TransferMBondOwnershipAndPossession)
     {
-        if (input.numberOfMBonds > QBOND_MBONDS_EMISSION || input.numberOfMBonds <= 0 || input.epoch != (uint16)input.epoch || qpi.invocationReward() < QBOND_MBOND_TRANSFER_FEE)
+        if (input.numberOfMBonds > QBOND_MBONDS_EMISSION
+                || input.numberOfMBonds <= 0
+                || input.epoch != (uint16) input.epoch
+                || input.epoch < QBOND_START_EPOCH
+                || input.epoch > qpi.epoch()
+                || qpi.epoch() - input.epoch >= QBOND_FULL_CYCLE_EPOCHS_AMOUNT
+                || qpi.invocationReward() < QBOND_MBOND_TRANSFER_FEE)
         {
             qpi.transfer(qpi.invocator(), qpi.invocationReward());
             return;
@@ -450,6 +456,10 @@ protected:
             || input.numberOfMBonds > QBOND_MBONDS_EMISSION
             || smul(input.price, input.numberOfMBonds) > MAX_SUPPLY
             || input.epoch != (uint16)input.epoch
+            || input.epoch < QBOND_START_EPOCH
+            || input.epoch > qpi.epoch()
+            || qpi.epoch() - input.epoch >= QBOND_FULL_CYCLE_EPOCHS_AMOUNT
+            || state.get()._askOrders.population() >= state.get()._askOrders.capacity()
             || !state.get()._epochMbondInfoMap.get((uint16)input.epoch, locals.tempMbondInfo))
         {
             output.addedMBondsAmount = 0;
@@ -497,13 +507,16 @@ protected:
             locals.tempBidOrder = state.get()._bidOrders.element(locals.elementIndex);
             if (input.numberOfMBonds <= locals.tempBidOrder.numberOfMBonds)
             {
-                qpi.transferShareOwnershipAndPossession(
+                if (qpi.transferShareOwnershipAndPossession(
                     locals.tempMbondInfo.name,
                     SELF,
                     qpi.invocator(),
                     qpi.invocator(),
                     input.numberOfMBonds,
-                    locals.tempBidOrder.owner);
+                    locals.tempBidOrder.owner) < 0)
+                {
+                    break;
+                }
 
                 locals.fee += div(input.numberOfMBonds * state.get()._bidOrders.priority(locals.elementIndex) * QBOND_TRADE_FEE_PERCENT, 10000ULL);
                 locals.soldAmount += input.numberOfMBonds * state.get()._bidOrders.priority(locals.elementIndex);
@@ -522,13 +535,16 @@ protected:
             }
             else if (input.numberOfMBonds > locals.tempBidOrder.numberOfMBonds)
             {
-                qpi.transferShareOwnershipAndPossession(
+                if (qpi.transferShareOwnershipAndPossession(
                     locals.tempMbondInfo.name,
                     SELF,
                     qpi.invocator(),
                     qpi.invocator(),
                     locals.tempBidOrder.numberOfMBonds,
-                    locals.tempBidOrder.owner);
+                    locals.tempBidOrder.owner) < 0)
+                {
+                    break;
+                }
 
                 locals.fee += div(locals.tempBidOrder.numberOfMBonds * state.get()._bidOrders.priority(locals.elementIndex) * QBOND_TRADE_FEE_PERCENT, 10000ULL);
                 locals.soldAmount += locals.tempBidOrder.numberOfMBonds * state.get()._bidOrders.priority(locals.elementIndex);
@@ -628,6 +644,7 @@ protected:
                 locals.tempAskOrder.epoch = input.epoch;
                 locals.tempAskOrder.numberOfMBonds = input.numberOfMBonds;
                 locals.tempAskOrder.owner = qpi.invocator();
+                locals.tempAskOrder.feeDebt = locals.tempFeeDebt;
                 state.mut()._askOrders.add(locals.mbondIdentity, locals.tempAskOrder, -input.price);
                 break;
             }
@@ -716,6 +733,10 @@ protected:
                 || input.numberOfMBonds > QBOND_MBONDS_EMISSION
                 || smul(input.price, input.numberOfMBonds) > MAX_SUPPLY
                 || input.epoch != (uint16)input.epoch
+                || input.epoch < QBOND_START_EPOCH
+                || input.epoch > qpi.epoch()
+                || qpi.epoch() - input.epoch >= QBOND_FULL_CYCLE_EPOCHS_AMOUNT
+                || state.get()._bidOrders.population() >= state.get()._bidOrders.capacity()
                 || !state.get()._epochMbondInfoMap.get((uint16)input.epoch, locals.tempMbondInfo))
         {
             output.addedMBondsAmount = 0;
@@ -748,13 +769,17 @@ protected:
             locals.tempAskOrder = state.get()._askOrders.element(locals.elementIndex);
             if (input.numberOfMBonds <= locals.tempAskOrder.numberOfMBonds)
             {
-                qpi.transferShareOwnershipAndPossession(
+                if (qpi.transferShareOwnershipAndPossession(
                     locals.tempMbondInfo.name,
                     SELF,
                     locals.tempAskOrder.owner,
                     locals.tempAskOrder.owner,
                     input.numberOfMBonds,
-                    qpi.invocator());
+                    qpi.invocator()) < 0)
+                {
+                    locals.elementIndex = state.mut()._askOrders.remove(locals.elementIndex);
+                    continue;
+                }
 
                 if (state.get()._commissionFreeAddresses.getElementIndex(locals.tempAskOrder.owner) != NULL_INDEX)
                 {
@@ -787,13 +812,17 @@ protected:
             }
             else if (input.numberOfMBonds > locals.tempAskOrder.numberOfMBonds)
             {
-                qpi.transferShareOwnershipAndPossession(
+                if (qpi.transferShareOwnershipAndPossession(
                     locals.tempMbondInfo.name,
                     SELF,
                     locals.tempAskOrder.owner,
                     locals.tempAskOrder.owner,
                     locals.tempAskOrder.numberOfMBonds,
-                    qpi.invocator());
+                    qpi.invocator()) < 0)
+                {
+                    locals.elementIndex = state.mut()._askOrders.remove(locals.elementIndex);
+                    continue;
+                }
 
                 if (state.get()._commissionFreeAddresses.getElementIndex(locals.tempAskOrder.owner) != NULL_INDEX)
                 {
@@ -914,12 +943,12 @@ protected:
                 }
                 else
                 {
-                    if (input.price * (locals.order.numberOfMBonds - input.numberOfMBonds) < QBOND_MIN_BID_AMOUNT)
+                    locals.order = state.get()._bidOrders.element(locals.elementIndex);
+                    if (smul(input.price, locals.order.numberOfMBonds - input.numberOfMBonds) < QBOND_MIN_BID_AMOUNT)
                     {
                         qpi.transfer(qpi.invocator(), QBOND_PROCEDURE_FEE);
                         return;
                     }
-                    locals.order = state.get()._bidOrders.element(locals.elementIndex);
                     locals.order.numberOfMBonds -= input.numberOfMBonds;
                     state.mut()._bidOrders.replace(locals.elementIndex, locals.order);
                     output.removedMBondsAmount = input.numberOfMBonds;
@@ -1216,6 +1245,7 @@ protected:
     {
         GetUserMBonds_output::MBondEntity tempMbondEntity;
         sint64 epoch;
+        sint64 startEpoch;
         sint64 index;
         sint64 mbondsAmount;
         MBondInfo tempMBondInfo;
@@ -1231,7 +1261,12 @@ protected:
             output.totalMBondsAmount = locals.mbondsAmount;
         }
 
-        for (locals.epoch = QBOND_START_EPOCH; locals.epoch <= qpi.epoch(); locals.epoch++)
+        locals.startEpoch = qpi.epoch() - QBOND_FULL_CYCLE_EPOCHS_AMOUNT + 1;
+        if (locals.startEpoch < QBOND_START_EPOCH)
+        {
+            locals.startEpoch = QBOND_START_EPOCH;
+        }
+        for (locals.epoch = locals.startEpoch; locals.epoch <= qpi.epoch(); locals.epoch++)
         {
             if (!state.get()._epochMbondInfoMap.get((uint16)locals.epoch, locals.tempMBondInfo))
             {

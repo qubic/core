@@ -357,6 +357,87 @@ public:
     
 };
 
+// Off-chain reference implementation of the drop commitment (what the QubicBay server / creator tool has to do).
+struct QbayDropList
+{
+    uint32 collectionId = 0;
+    uint32 depth = 0;
+    std::vector<Array<uint8, 64>> uris;
+    std::vector<std::vector<id>> levels; // levels[0] = leaves (padded with NULL_ID to 2^depth), levels.back()[0] = root
+
+    static id hashLeaf(uint32 collectionId, uint32 dropIndex, const Array<uint8, 64>& uri)
+    {
+        QBAY::DropMerkleLeaf leaf;
+        leaf.collectionId = collectionId;
+        leaf.dropIndex = dropIndex;
+        for (uint32 i = 0; i < 64; i++)
+        {
+            leaf.URI.set(i, i < QBAY_LENGTH_OF_URI ? uri.get(i) : 0);
+        }
+        id digest;
+        KangarooTwelve(&leaf, sizeof(leaf), &digest, sizeof(digest));
+        return digest;
+    }
+
+    static id hashNode(const id& left, const id& right)
+    {
+        QBAY::DropMerkleNode node;
+        node.left = left;
+        node.right = right;
+        id digest;
+        KangarooTwelve(&node, sizeof(node), &digest, sizeof(digest));
+        return digest;
+    }
+
+    QbayDropList(uint32 collectionId_, uint32 numberOfItems) : collectionId(collectionId_)
+    {
+        uint32 capacity = 1;
+        while (capacity < numberOfItems)
+        {
+            capacity <<= 1;
+            depth++;
+        }
+        std::vector<id> leaves(capacity, NULL_ID);
+        for (uint32 i = 0; i < numberOfItems; i++)
+        {
+            Array<uint8, 64> uri;
+            uri.setAll(0);
+            // distinct, deterministic 59-char "CID-like" URIs: "bafkrei" + item index digits + filler
+            const char* prefix = "bafkrei";
+            for (uint32 k = 0; k < 7; k++)
+                uri.set(k, (uint8)prefix[k]);
+            uint32 v = i;
+            for (uint32 k = 58; k >= 7; k--)
+            {
+                uri.set(k, (uint8)('a' + (v % 26)));
+                v /= 26;
+            }
+            uris.push_back(uri);
+            leaves[i] = hashLeaf(collectionId, i, uri);
+        }
+        levels.push_back(leaves);
+        while (levels.back().size() > 1)
+        {
+            const std::vector<id>& prev = levels.back();
+            std::vector<id> next(prev.size() / 2);
+            for (size_t j = 0; j < next.size(); j++)
+                next[j] = hashNode(prev[2 * j], prev[2 * j + 1]);
+            levels.push_back(next);
+        }
+    }
+
+    id root() const { return levels.back()[0]; }
+
+    Array<id, QBAY_DROP_MAX_MERKLE_DEPTH> proof(uint32 dropIndex) const
+    {
+        Array<id, QBAY_DROP_MAX_MERKLE_DEPTH> p;
+        p.setAll(NULL_ID);
+        for (uint32 l = 0; l < depth; l++)
+            p.set(l, levels[l][(dropIndex >> l) ^ 1]);
+        return p;
+    }
+};
+
 class ContractTestingQBAY : protected ContractTesting
 {
 public:
@@ -553,20 +634,98 @@ public:
         return output;
     }
 
-    QBAY::mintOfDrop_output mintOfDrop(const id& user, uint32 collectionId, Array<uint8, 64> URI, uint64 mintOfDropFee)
+    QBAY::mintOfDrop_output mintOfDrop(const id& user, uint32 collectionId, uint64 mintOfDropFee, const id& expectedRoot = NULL_ID)
     {
         QBAY::mintOfDrop_input input;
         QBAY::mintOfDrop_output output;
 
+        setMemory(input, 0);
         input.collectionId = collectionId;
-        
-        for(uint32 i = 0; i < 64; i++)
-        {
-            input.URI.set(i, URI.get(i));
-        }
+        input.expectedRoot = expectedRoot;
 
         invokeUserProcedure(QBAY_CONTRACT_INDEX, 4, input, output, user, mintOfDropFee);
 
+        return output;
+    }
+
+    // 4-byte input (collectionId only), as sent by clients that do not use expectedRoot.
+    QBAY::mintOfDrop_output mintOfDropShortInput(const id& user, uint32 collectionId, uint64 mintOfDropFee)
+    {
+        uint32 input = collectionId;
+        QBAY::mintOfDrop_output output;
+
+        invokeUserProcedure(QBAY_CONTRACT_INDEX, 4, input, output, user, mintOfDropFee, /*checkInputSize=*/false);
+
+        return output;
+    }
+
+    // Layout used by clients before the random-drop upgrade (collectionId + caller-chosen URI).
+    struct LegacyMintOfDropInput
+    {
+        uint32 collectionId;
+        Array<uint8, 64> URI;
+    };
+
+    QBAY::mintOfDrop_output mintOfDropLegacyInput(const id& user, uint32 collectionId, const Array<uint8, 64>& URI, uint64 mintOfDropFee)
+    {
+        LegacyMintOfDropInput input;
+        QBAY::mintOfDrop_output output;
+
+        input.collectionId = collectionId;
+        input.URI = URI;
+
+        invokeUserProcedure(QBAY_CONTRACT_INDEX, 4, input, output, user, mintOfDropFee, /*checkInputSize=*/false);
+
+        return output;
+    }
+
+    QBAY::configureDrop_output configureDrop(const id& user, uint32 collectionId, const id& merkleRoot, uint32 numberOfItems)
+    {
+        QBAY::configureDrop_input input;
+        QBAY::configureDrop_output output;
+
+        input.collectionId = collectionId;
+        input.merkleRoot = merkleRoot;
+        input.numberOfItems = numberOfItems;
+
+        invokeUserProcedure(QBAY_CONTRACT_INDEX, 18, input, output, user, 0);
+
+        return output;
+    }
+
+    QBAY::revealDropNFT_output revealDropNFT(const id& user, uint32 NFTid, const Array<uint8, 64>& URI, const Array<id, QBAY_DROP_MAX_MERKLE_DEPTH>& proof)
+    {
+        QBAY::revealDropNFT_input input;
+        QBAY::revealDropNFT_output output;
+
+        input.NFTid = NFTid;
+        input.URI = URI;
+        input.proof = proof;
+
+        invokeUserProcedure(QBAY_CONTRACT_INDEX, 19, input, output, user, 0);
+
+        return output;
+    }
+
+    QBAY::getDropConfig_output getDropConfig(uint32 collectionId) const
+    {
+        QBAY::getDropConfig_input input;
+        QBAY::getDropConfig_output output;
+
+        input.collectionId = collectionId;
+
+        callFunction(QBAY_CONTRACT_INDEX, 10, input, output);
+        return output;
+    }
+
+    QBAY::getDropNFTInfo_output getDropNFTInfo(uint32 NFTid) const
+    {
+        QBAY::getDropNFTInfo_input input;
+        QBAY::getDropNFTInfo_output output;
+
+        input.NFTid = NFTid;
+
+        callFunction(QBAY_CONTRACT_INDEX, 11, input, output);
         return output;
     }
 
@@ -978,11 +1137,17 @@ TEST(TestContractQBAY, testingAllProceduresAndFunctions)
     EXPECT_EQ(numberOfPossessedShares(QBAY_CFB_NAME, CFB_ISSUER, id(QBAY_CONTRACT_INDEX, 0, 0, 0), id(QBAY_CONTRACT_INDEX, 0, 0, 0), QBAY_CONTRACT_INDEX, QBAY_CONTRACT_INDEX), earnedCFB);
     EXPECT_EQ(getBalance(id(QBAY_CONTRACT_INDEX, 0, 0, 0)), earnedQubic);
 
-    // dropMint
+    // dropMint: the item list has to be committed first, then the contract draws the item and the URI is revealed
+    QbayDropList dropList(10, 200);
+    EXPECT_EQ(pfp.configureDrop(users[0], 10, dropList.root(), 200).returnCode, QBAY::LogInfo::success);
     increaseEnergy(users[0], pfp.getState()->getDropMintPrice(10));
-    pfp.mintOfDrop(users[0], 10, URI, pfp.getState()->getDropMintPrice(10));
+    auto mintOfDrop_output = pfp.mintOfDrop(users[0], 10, pfp.getState()->getDropMintPrice(10));
+    EXPECT_EQ(mintOfDrop_output.returnCode, QBAY::LogInfo::success);
     numberOfNFTCreated++;
-    pfp.getState()->mintChecker(users[0], 10, 10, URI, 0, numberOfNFTCreated - 1);
+    EXPECT_EQ(mintOfDrop_output.NFTid, numberOfNFTCreated - 1);
+    EXPECT_LT(mintOfDrop_output.dropIndex, 200u);
+    EXPECT_EQ(pfp.revealDropNFT(users[0], mintOfDrop_output.NFTid, dropList.uris[mintOfDrop_output.dropIndex], dropList.proof(mintOfDrop_output.dropIndex)).returnCode, QBAY::LogInfo::success);
+    pfp.getState()->mintChecker(users[0], 10, 10, dropList.uris[mintOfDrop_output.dropIndex], 0, numberOfNFTCreated - 1);
 
     // transfer NFT
 
@@ -1458,4 +1623,850 @@ TEST(TestContractQBAY, EconomicExploit_BuyWithCFBModeCanAcquireForFreeWhenSalePr
         + numberOfPossessedShares(QBAY_CFB_NAME, CFB_ISSUER, buyer, buyer, QX_CONTRACT_INDEX, QX_CONTRACT_INDEX);
     EXPECT_EQ(buyerCfbBefore, buyerCfbAfter);
     EXPECT_EQ(getBalance(buyer), 0ULL);
+}
+// ---------------------------------------------------------------------------------------------------------------
+// On-chain random drop (fix for "reverse lookup + re-roll" exploit of mintOfDrop)
+// ---------------------------------------------------------------------------------------------------------------
+namespace {
+
+constexpr uint32 kDropCollectionId = 0;
+constexpr uint32 kDropCollectionSize = 200; // volume 0
+
+static void initQbayWithDropCollection(ContractTestingQBAY& pfp, const id& creator, uint64 dropPrice, uint32 maxPerId)
+{
+    pfp.beginEpoch();
+    system.epoch = 200;
+
+    increaseEnergy(MARKETPLACE_OWNER, 1);
+    pfp.settingCFBAndQubicPrice(MARKETPLACE_OWNER, 1000, 1000);
+    pfp.changeStatusOfMarketPlace(MARKETPLACE_OWNER, 1);
+
+    const uint64 assetName = assetNameFromString("CFB");
+    increaseEnergy(CFB_ISSUER, QBAY_ISSUE_ASSET_FEE);
+    EXPECT_EQ(pfp.issueAsset(CFB_ISSUER, assetName, QBAY_CREATED_CFB_AMOUNT, 0, 0), QBAY_CREATED_CFB_AMOUNT);
+
+    increaseEnergy(CFB_ISSUER, QBAY_TOKEN_TRANSFER_FEE);
+    increaseEnergy(creator, QBAY_TOKEN_TRANSFER_FEE);
+    EXPECT_EQ(pfp.TransferShareOwnershipAndPossession(CFB_ISSUER, assetName, 10000000000, creator), 10000000000ULL);
+    // two collections of volume 0 can be paid (100 CFB units * priceOfCFB 1000 each)
+    EXPECT_EQ(pfp.TransferShareManagementRights(CFB_ISSUER, QBAY_CFB_NAME, QBAY_CONTRACT_INDEX, 2ULL * 1000ULL * 100ULL, creator), 200000ULL);
+
+    Array<uint8, 64> uri = makeTestUri();
+    EXPECT_EQ(pfp.createCollection(creator, dropPrice, 0, 10, maxPerId, 0, uri).returnCode, QBAY::LogInfo::success);
+}
+
+static bool isUriEmpty(const Array<uint8, 64>& uri)
+{
+    for (uint32 i = 0; i < 64; i++)
+    {
+        if (uri.get(i) != 0)
+            return false;
+    }
+    return true;
+}
+
+static bool isUriEqual(const Array<uint8, 64>& a, const Array<uint8, 64>& b)
+{
+    for (uint32 i = 0; i < 64; i++)
+    {
+        if (a.get(i) != b.get(i))
+            return false;
+    }
+    return true;
+}
+
+} // namespace
+
+TEST(TestContractQBAY, RandomDrop_MintIsDisabledUntilItemListIsCommitted)
+{
+    ContractTestingQBAY pfp;
+    const id creator = getUser(601);
+    const id minter = getUser(602);
+    initQbayWithDropCollection(pfp, creator, 1000, kDropCollectionSize);
+
+    increaseEnergy(minter, 1000);
+    EXPECT_EQ(pfp.mintOfDrop(minter, kDropCollectionId, 1000).returnCode, QBAY::LogInfo::dropNotConfigured);
+    // old client layout with a caller-chosen URI is rejected the same way
+    EXPECT_EQ(pfp.mintOfDropLegacyInput(minter, kDropCollectionId, makeTestUri(), 1000).returnCode, QBAY::LogInfo::dropNotConfigured);
+    EXPECT_EQ(getBalance(minter), 1000ULL);
+    EXPECT_EQ(pfp.getState()->numberOfNFT, 0u);
+    EXPECT_EQ(pfp.getState()->Collections.get(kDropCollectionId).currentSize, (sint16)kDropCollectionSize);
+}
+
+TEST(TestContractQBAY, RandomDrop_ConfigureDropValidation)
+{
+    ContractTestingQBAY pfp;
+    const id creator = getUser(611);
+    const id stranger = getUser(612);
+    initQbayWithDropCollection(pfp, creator, 0, kDropCollectionSize);
+    QbayDropList dropList(kDropCollectionId, kDropCollectionSize);
+
+    increaseEnergy(stranger, 1);
+    EXPECT_EQ(pfp.configureDrop(stranger, kDropCollectionId, dropList.root(), kDropCollectionSize).returnCode, QBAY::LogInfo::notCollectionCreator);
+    EXPECT_EQ(pfp.configureDrop(creator, kDropCollectionId, dropList.root(), 0).returnCode, QBAY::LogInfo::invalidInput);
+    EXPECT_EQ(pfp.configureDrop(creator, kDropCollectionId, dropList.root(), kDropCollectionSize + 1).returnCode, QBAY::LogInfo::invalidInput);
+    EXPECT_EQ(pfp.configureDrop(creator, kDropCollectionId, NULL_ID, kDropCollectionSize).returnCode, QBAY::LogInfo::invalidInput);
+    EXPECT_EQ(pfp.configureDrop(creator, 7, dropList.root(), kDropCollectionSize).returnCode, QBAY::LogInfo::invalidInput);
+    EXPECT_EQ(pfp.getDropConfig(kDropCollectionId).status, QBAY_DROP_STATUS_NOT_CONFIGURED);
+
+    // normal (non-drop) collection cannot be configured
+    Array<uint8, 64> uri = makeTestUri();
+    EXPECT_EQ(pfp.createCollection(creator, 0, 0, 10, 100, 1, uri).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.configureDrop(creator, 1, dropList.root(), kDropCollectionSize).returnCode, QBAY::LogInfo::notCollectionForDrop);
+
+    // marketplace owner may configure (needed for drops that were running before the upgrade); the creator may
+    // replace the list as long as nothing has been minted
+    EXPECT_EQ(pfp.configureDrop(MARKETPLACE_OWNER, kDropCollectionId, dropList.root(), kDropCollectionSize).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.configureDrop(creator, kDropCollectionId, dropList.root(), kDropCollectionSize).returnCode, QBAY::LogInfo::success);
+
+    auto cfg = pfp.getDropConfig(kDropCollectionId);
+    EXPECT_EQ(cfg.status, QBAY_DROP_STATUS_CONFIGURED);
+    EXPECT_EQ(cfg.merkleRoot, dropList.root());
+    EXPECT_EQ(cfg.numberOfItems, kDropCollectionSize);
+    EXPECT_EQ(cfg.remainingItems, kDropCollectionSize);
+    EXPECT_EQ(cfg.reservedItems, kDropCollectionSize);
+    EXPECT_EQ(cfg.merkleDepth, 8u);
+    // pool slots are only assigned when the first mint locks the list
+    EXPECT_EQ(pfp.getState()->dropPoolUsed, 0u);
+
+    increaseEnergy(stranger, 1);
+    ASSERT_EQ(pfp.mintOfDrop(stranger, kDropCollectionId, 0).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.getDropConfig(kDropCollectionId).status, QBAY_DROP_STATUS_LOCKED);
+    EXPECT_EQ(pfp.getState()->dropPoolUsed, kDropCollectionSize);
+    EXPECT_EQ(pfp.configureDrop(creator, kDropCollectionId, dropList.root(), kDropCollectionSize - 1).returnCode, QBAY::LogInfo::dropAlreadyConfigured);
+    EXPECT_EQ(pfp.configureDrop(MARKETPLACE_OWNER, kDropCollectionId, dropList.root(), kDropCollectionSize - 1).returnCode, QBAY::LogInfo::dropAlreadyConfigured);
+}
+
+TEST(TestContractQBAY, RandomDrop_EachCommittedItemIsDrawnExactlyOnceAndCallerCannotChooseIt)
+{
+    ContractTestingQBAY pfp;
+    const id creator = getUser(621);
+    const id minter = getUser(622);
+    initQbayWithDropCollection(pfp, creator, 0, kDropCollectionSize);
+    QbayDropList dropList(kDropCollectionId, kDropCollectionSize);
+    EXPECT_EQ(pfp.configureDrop(creator, kDropCollectionId, dropList.root(), kDropCollectionSize).returnCode, QBAY::LogInfo::success);
+
+    increaseEnergy(minter, 1);
+    std::vector<uint32> drawn;
+    std::vector<bool> seen(kDropCollectionSize, false);
+
+    // The old input layout passing the URI of item 0 does not choose anything: it is refunded (URI bytes land in
+    // expectedRoot, which does not match the committed list).
+    increaseEnergy(minter, 1000);
+    auto legacy = pfp.mintOfDropLegacyInput(minter, kDropCollectionId, dropList.uris[0], 1000);
+    EXPECT_EQ(legacy.returnCode, QBAY::LogInfo::dropRootMismatch);
+    EXPECT_EQ(getBalance(minter), 1001ULL);
+    EXPECT_EQ(pfp.getState()->numberOfNFT, 0u);
+
+    // 4-byte input (no expectedRoot) works
+    auto first = pfp.mintOfDropShortInput(minter, kDropCollectionId, 0);
+    EXPECT_EQ(first.returnCode, QBAY::LogInfo::success);
+    EXPECT_TRUE(isUriEmpty(pfp.getState()->NFTs.get(first.NFTid).URI));
+    drawn.push_back(first.dropIndex);
+
+    for (uint32 i = 1; i < kDropCollectionSize; i++)
+    {
+        auto out = pfp.mintOfDrop(minter, kDropCollectionId, 0);
+        EXPECT_EQ(out.returnCode, QBAY::LogInfo::success);
+        EXPECT_EQ(out.NFTid, i);
+        drawn.push_back(out.dropIndex);
+    }
+    EXPECT_EQ(pfp.mintOfDrop(minter, kDropCollectionId, 0).returnCode, QBAY::LogInfo::limitCollectionVolume);
+
+    bool isIdentityOrder = true;
+    for (uint32 i = 0; i < kDropCollectionSize; i++)
+    {
+        ASSERT_LT(drawn[i], kDropCollectionSize);
+        EXPECT_FALSE(seen[drawn[i]]) << "item drawn twice: " << drawn[i];
+        seen[drawn[i]] = true;
+        if (drawn[i] != i)
+            isIdentityOrder = false;
+
+        auto info = pfp.getDropNFTInfo(i);
+        EXPECT_TRUE(info.isRandomDrop);
+        EXPECT_FALSE(info.isRevealed);
+        EXPECT_EQ(info.collectionId, kDropCollectionId);
+        EXPECT_EQ(info.dropIndex, drawn[i]);
+        EXPECT_EQ(pfp.getState()->NFTs.get(i).creator, creator);
+        EXPECT_EQ(pfp.getState()->NFTs.get(i).possessor, minter);
+    }
+    EXPECT_FALSE(isIdentityOrder);
+    EXPECT_EQ(pfp.getDropConfig(kDropCollectionId).remainingItems, 0u);
+}
+
+TEST(TestContractQBAY, RandomDrop_RevealOnlyAcceptsCommittedUriOfDrawnIndex)
+{
+    ContractTestingQBAY pfp;
+    const id creator = getUser(631);
+    const id minter = getUser(632);
+    const id anybody = getUser(633);
+    initQbayWithDropCollection(pfp, creator, 0, kDropCollectionSize);
+    QbayDropList dropList(kDropCollectionId, kDropCollectionSize);
+    EXPECT_EQ(pfp.configureDrop(creator, kDropCollectionId, dropList.root(), kDropCollectionSize).returnCode, QBAY::LogInfo::success);
+
+    increaseEnergy(minter, 1);
+    increaseEnergy(anybody, 1);
+    auto out = pfp.mintOfDrop(minter, kDropCollectionId, 0);
+    ASSERT_EQ(out.returnCode, QBAY::LogInfo::success);
+    const uint32 idx = out.dropIndex;
+    const uint32 otherIdx = (idx + 1) % kDropCollectionSize;
+
+    // another item's URI (e.g. a "legendary" one) cannot be attached, neither with its own nor with the right proof
+    EXPECT_EQ(pfp.revealDropNFT(minter, out.NFTid, dropList.uris[otherIdx], dropList.proof(otherIdx)).returnCode, QBAY::LogInfo::invalidMerkleProof);
+    EXPECT_EQ(pfp.revealDropNFT(minter, out.NFTid, dropList.uris[otherIdx], dropList.proof(idx)).returnCode, QBAY::LogInfo::invalidMerkleProof);
+    EXPECT_EQ(pfp.revealDropNFT(minter, out.NFTid, dropList.uris[idx], dropList.proof(otherIdx)).returnCode, QBAY::LogInfo::invalidMerkleProof);
+    EXPECT_TRUE(isUriEmpty(pfp.getState()->NFTs.get(out.NFTid).URI));
+
+    // reveal is permissionless
+    EXPECT_EQ(pfp.revealDropNFT(anybody, out.NFTid, dropList.uris[idx], dropList.proof(idx)).returnCode, QBAY::LogInfo::success);
+    EXPECT_TRUE(isUriEqual(pfp.getState()->NFTs.get(out.NFTid).URI, dropList.uris[idx]));
+    EXPECT_TRUE(pfp.getDropNFTInfo(out.NFTid).isRevealed);
+    EXPECT_TRUE(isUriEqual(pfp.getInfoOfNFTById(out.NFTid).URI, dropList.uris[idx]));
+    EXPECT_EQ(pfp.revealDropNFT(anybody, out.NFTid, dropList.uris[idx], dropList.proof(idx)).returnCode, QBAY::LogInfo::alreadyRevealed);
+
+    EXPECT_EQ(pfp.revealDropNFT(anybody, out.NFTid + 1, dropList.uris[idx], dropList.proof(idx)).returnCode, QBAY::LogInfo::wrongNFTId);
+
+    // NFTs not minted through the random drop cannot be "revealed"
+    increaseEnergy(creator, QBAY_SINGLE_NFT_CREATE_FEE);
+    EXPECT_EQ(pfp.mint(creator, 0, 0, makeTestUri(), 1, QBAY_SINGLE_NFT_CREATE_FEE).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.revealDropNFT(anybody, out.NFTid + 1, dropList.uris[idx], dropList.proof(idx)).returnCode, QBAY::LogInfo::notDropNFT);
+    EXPECT_FALSE(pfp.getDropNFTInfo(out.NFTid + 1).isRandomDrop);
+}
+
+TEST(TestContractQBAY, RandomDrop_LegacyPartiallyMintedCollectionCommitsRemainingItems)
+{
+    ContractTestingQBAY pfp;
+    const id creator = getUser(641);
+    const id minter = getUser(642);
+    initQbayWithDropCollection(pfp, creator, 0, kDropCollectionSize);
+
+    // emulate a drop that was partially minted (with off-chain chosen URIs) before the upgrade
+    constexpr uint32 remaining = 150;
+    QBAY::InfoOfCollection c = pfp.getState()->Collections.get(kDropCollectionId);
+    c.currentSize = (sint16)remaining;
+    pfp.getState()->Collections.set(kDropCollectionId, c);
+
+    QbayDropList fullList(kDropCollectionId, kDropCollectionSize);
+    QbayDropList remainingList(kDropCollectionId, remaining);
+    EXPECT_EQ(pfp.configureDrop(MARKETPLACE_OWNER, kDropCollectionId, fullList.root(), kDropCollectionSize).returnCode, QBAY::LogInfo::invalidInput);
+    EXPECT_EQ(pfp.configureDrop(MARKETPLACE_OWNER, kDropCollectionId, remainingList.root(), remaining).returnCode, QBAY::LogInfo::success);
+
+    increaseEnergy(minter, 1);
+    std::vector<bool> seen(remaining, false);
+    for (uint32 i = 0; i < remaining; i++)
+    {
+        auto out = pfp.mintOfDrop(minter, kDropCollectionId, 0);
+        ASSERT_EQ(out.returnCode, QBAY::LogInfo::success);
+        ASSERT_LT(out.dropIndex, remaining);
+        EXPECT_FALSE(seen[out.dropIndex]);
+        seen[out.dropIndex] = true;
+        EXPECT_EQ(pfp.revealDropNFT(minter, out.NFTid, remainingList.uris[out.dropIndex], remainingList.proof(out.dropIndex)).returnCode, QBAY::LogInfo::success);
+    }
+    EXPECT_EQ(pfp.mintOfDrop(minter, kDropCollectionId, 0).returnCode, QBAY::LogInfo::limitCollectionVolume);
+}
+
+TEST(TestContractQBAY, RandomDrop_PaymentGoesToCreatorAndOverpaymentIsRefunded)
+{
+    ContractTestingQBAY pfp;
+    const id creator = getUser(651);
+    const id minter = getUser(652);
+    constexpr uint64 price = 1000;
+    initQbayWithDropCollection(pfp, creator, price, kDropCollectionSize);
+    QbayDropList dropList(kDropCollectionId, kDropCollectionSize);
+    EXPECT_EQ(pfp.configureDrop(creator, kDropCollectionId, dropList.root(), kDropCollectionSize).returnCode, QBAY::LogInfo::success);
+
+    const uint64 creatorBefore = getBalance(creator);
+    increaseEnergy(minter, 1500);
+    EXPECT_EQ(pfp.mintOfDrop(minter, kDropCollectionId, 999).returnCode, QBAY::LogInfo::insufficientQubic);
+    EXPECT_EQ(getBalance(minter), 1500ULL);
+    EXPECT_EQ(pfp.mintOfDrop(minter, kDropCollectionId, 1500).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(getBalance(minter), 500ULL);
+    EXPECT_EQ(getBalance(creator), creatorBefore + price);
+    EXPECT_EQ(getBalance(id(QBAY_CONTRACT_INDEX, 0, 0, 0)), 0ULL);
+}
+
+TEST(TestContractQBAY, RandomDrop_ShorterListReducesSupplyAndReleasesUnusedSlots)
+{
+    ContractTestingQBAY pfp;
+    const id creator = getUser(661);
+    const id minter = getUser(662);
+    initQbayWithDropCollection(pfp, creator, 0, kDropCollectionSize);
+    constexpr uint32 realItems = 4;
+    QbayDropList dropList(kDropCollectionId, realItems);
+    EXPECT_EQ(pfp.getState()->numberOfNFTIncoming, (uint64)kDropCollectionSize);
+
+    // 200 free slots, only 4 real items
+    EXPECT_EQ(pfp.configureDrop(creator, kDropCollectionId, dropList.root(), realItems).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.getState()->Collections.get(kDropCollectionId).currentSize, (sint16)realItems);
+    EXPECT_EQ(pfp.getInfoOfCollectionById(kDropCollectionId).currentSize, (sint32)realItems);
+    auto cfg = pfp.getDropConfig(kDropCollectionId);
+    EXPECT_EQ(cfg.numberOfItems, realItems);
+    EXPECT_EQ(cfg.remainingItems, realItems);
+    EXPECT_EQ(cfg.reservedItems, kDropCollectionSize);
+    EXPECT_EQ(cfg.merkleDepth, 2u);
+    // still reserved while the list can be replaced
+    EXPECT_EQ(pfp.getState()->numberOfNFTIncoming, (uint64)kDropCollectionSize);
+
+    increaseEnergy(minter, 1);
+    std::vector<bool> seen(realItems, false);
+    for (uint32 i = 0; i < realItems; i++)
+    {
+        auto out = pfp.mintOfDrop(minter, kDropCollectionId, 0, dropList.root());
+        ASSERT_EQ(out.returnCode, QBAY::LogInfo::success);
+        ASSERT_LT(out.dropIndex, realItems);
+        EXPECT_FALSE(seen[out.dropIndex]);
+        seen[out.dropIndex] = true;
+        EXPECT_EQ(pfp.revealDropNFT(minter, out.NFTid, dropList.uris[out.dropIndex], dropList.proof(out.dropIndex)).returnCode, QBAY::LogInfo::success);
+        if (i == 0)
+        {
+            // first mint locks the list and releases the 196 unused slots for other collections
+            EXPECT_EQ(pfp.getDropConfig(kDropCollectionId).status, QBAY_DROP_STATUS_LOCKED);
+            EXPECT_EQ(pfp.getState()->numberOfNFTIncoming, (uint64)realItems);
+            EXPECT_EQ(pfp.getState()->dropPoolUsed, realItems);
+        }
+    }
+    EXPECT_EQ(pfp.mintOfDrop(minter, kDropCollectionId, 0).returnCode, QBAY::LogInfo::limitCollectionVolume);
+    EXPECT_EQ(pfp.getState()->numberOfNFT, realItems);
+    EXPECT_EQ(pfp.getState()->numberOfNFTIncoming, (uint64)realItems);
+    EXPECT_EQ(pfp.getDropConfig(kDropCollectionId).remainingItems, 0u);
+}
+
+TEST(TestContractQBAY, RandomDrop_LegacyPartiallyMintedCollectionWithShorterList)
+{
+    ContractTestingQBAY pfp;
+    const id creator = getUser(665);
+    const id minter = getUser(666);
+    initQbayWithDropCollection(pfp, creator, 0, kDropCollectionSize);
+
+    // like mainnet collection 1: a partially minted legacy drop with more free slots than real items left
+    constexpr uint32 freeSlots = 150;
+    constexpr uint32 realItems = 4;
+    QBAY::InfoOfCollection c = pfp.getState()->Collections.get(kDropCollectionId);
+    c.currentSize = (sint16)freeSlots;
+    pfp.getState()->Collections.set(kDropCollectionId, c);
+    const uint64 incomingBefore = pfp.getState()->numberOfNFTIncoming;
+
+    QbayDropList dropList(kDropCollectionId, realItems);
+    EXPECT_EQ(pfp.configureDrop(MARKETPLACE_OWNER, kDropCollectionId, dropList.root(), freeSlots + 1).returnCode, QBAY::LogInfo::invalidInput);
+    EXPECT_EQ(pfp.configureDrop(MARKETPLACE_OWNER, kDropCollectionId, dropList.root(), realItems).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.getDropConfig(kDropCollectionId).reservedItems, freeSlots);
+
+    increaseEnergy(minter, 1);
+    for (uint32 i = 0; i < realItems; i++)
+    {
+        ASSERT_EQ(pfp.mintOfDrop(minter, kDropCollectionId, 0).returnCode, QBAY::LogInfo::success);
+    }
+    EXPECT_EQ(pfp.mintOfDrop(minter, kDropCollectionId, 0).returnCode, QBAY::LogInfo::limitCollectionVolume);
+    EXPECT_EQ(pfp.getState()->numberOfNFTIncoming, incomingBefore - (freeSlots - realItems));
+}
+
+TEST(TestContractQBAY, RandomDrop_ListCanBeReplacedUntilFirstMint)
+{
+    ContractTestingQBAY pfp;
+    const id creator = getUser(671);
+    const id minter = getUser(672);
+    initQbayWithDropCollection(pfp, creator, 0, kDropCollectionSize);
+
+    // a wrong list is committed first ...
+    QbayDropList wrongList(kDropCollectionId, 4);
+    EXPECT_EQ(pfp.configureDrop(creator, kDropCollectionId, wrongList.root(), 4).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.getState()->Collections.get(kDropCollectionId).currentSize, (sint16)4);
+
+    // ... and replaced by a longer one (bounded by the free slots at the first configuration, not by currentSize)
+    QbayDropList rightList(kDropCollectionId, 10);
+    EXPECT_EQ(pfp.configureDrop(creator, kDropCollectionId, rightList.root(), kDropCollectionSize + 1).returnCode, QBAY::LogInfo::invalidInput);
+    EXPECT_EQ(pfp.configureDrop(creator, kDropCollectionId, rightList.root(), 10).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.getState()->Collections.get(kDropCollectionId).currentSize, (sint16)10);
+    auto cfg = pfp.getDropConfig(kDropCollectionId);
+    EXPECT_EQ(cfg.merkleRoot, rightList.root());
+    EXPECT_EQ(cfg.numberOfItems, 10u);
+    EXPECT_EQ(cfg.reservedItems, kDropCollectionSize);
+    EXPECT_EQ(cfg.status, QBAY_DROP_STATUS_CONFIGURED);
+    EXPECT_EQ(pfp.getState()->dropPoolUsed, 0u);
+
+    // the full list could still be restored before the first mint
+    QbayDropList fullList(kDropCollectionId, kDropCollectionSize);
+    EXPECT_EQ(pfp.configureDrop(creator, kDropCollectionId, fullList.root(), kDropCollectionSize).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.configureDrop(creator, kDropCollectionId, rightList.root(), 10).returnCode, QBAY::LogInfo::success);
+
+    increaseEnergy(minter, 1);
+    auto out = pfp.mintOfDrop(minter, kDropCollectionId, 0);
+    ASSERT_EQ(out.returnCode, QBAY::LogInfo::success);
+    ASSERT_LT(out.dropIndex, 10u);
+    EXPECT_EQ(pfp.getDropConfig(kDropCollectionId).status, QBAY_DROP_STATUS_LOCKED);
+    EXPECT_EQ(pfp.getState()->numberOfNFTIncoming, 10ULL);
+
+    // locked: no replacement any more, by nobody
+    EXPECT_EQ(pfp.configureDrop(creator, kDropCollectionId, wrongList.root(), 4).returnCode, QBAY::LogInfo::dropAlreadyConfigured);
+    EXPECT_EQ(pfp.configureDrop(MARKETPLACE_OWNER, kDropCollectionId, wrongList.root(), 4).returnCode, QBAY::LogInfo::dropAlreadyConfigured);
+    EXPECT_EQ(pfp.getDropConfig(kDropCollectionId).merkleRoot, rightList.root());
+    EXPECT_EQ(pfp.getState()->Collections.get(kDropCollectionId).currentSize, (sint16)9);
+
+    // only the final list reveals
+    if (out.dropIndex < 4)
+    {
+        EXPECT_EQ(pfp.revealDropNFT(minter, out.NFTid, wrongList.uris[out.dropIndex], wrongList.proof(out.dropIndex)).returnCode, QBAY::LogInfo::invalidMerkleProof);
+    }
+    EXPECT_EQ(pfp.revealDropNFT(minter, out.NFTid, rightList.uris[out.dropIndex], rightList.proof(out.dropIndex)).returnCode, QBAY::LogInfo::success);
+}
+
+TEST(TestContractQBAY, RandomDrop_ExpectedRootRefundsMintIfListWasReplaced)
+{
+    ContractTestingQBAY pfp;
+    const id creator = getUser(681);
+    const id minter = getUser(682);
+    constexpr uint64 price = 1000;
+    initQbayWithDropCollection(pfp, creator, price, kDropCollectionSize);
+
+    QbayDropList shownList(kDropCollectionId, 10);
+    QbayDropList swappedList(kDropCollectionId, 5);
+    EXPECT_EQ(pfp.configureDrop(creator, kDropCollectionId, shownList.root(), 10).returnCode, QBAY::LogInfo::success);
+    // creator swaps the list right before the minter's transaction is executed
+    EXPECT_EQ(pfp.configureDrop(creator, kDropCollectionId, swappedList.root(), 5).returnCode, QBAY::LogInfo::success);
+
+    const uint64 creatorBefore = getBalance(creator);
+    increaseEnergy(minter, price);
+    EXPECT_EQ(pfp.mintOfDrop(minter, kDropCollectionId, price, shownList.root()).returnCode, QBAY::LogInfo::dropRootMismatch);
+    EXPECT_EQ(getBalance(minter), price);
+    EXPECT_EQ(getBalance(creator), creatorBefore);
+    EXPECT_EQ(pfp.getState()->numberOfNFT, 0u);
+    EXPECT_EQ(pfp.getDropConfig(kDropCollectionId).status, QBAY_DROP_STATUS_CONFIGURED);
+
+    EXPECT_EQ(pfp.mintOfDrop(minter, kDropCollectionId, price, swappedList.root()).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(getBalance(minter), 0ULL);
+    EXPECT_EQ(getBalance(creator), creatorBefore + price);
+}
+
+TEST(TestContractQBAY, RandomDrop_MintOfDropIsPausedWithMarketplaceStatus)
+{
+    ContractTestingQBAY pfp;
+    const id creator = getUser(691);
+    const id minter = getUser(692);
+    constexpr uint64 price = 1000;
+    initQbayWithDropCollection(pfp, creator, price, kDropCollectionSize);
+    QbayDropList dropList(kDropCollectionId, kDropCollectionSize);
+    EXPECT_EQ(pfp.configureDrop(creator, kDropCollectionId, dropList.root(), kDropCollectionSize).returnCode, QBAY::LogInfo::success);
+
+    increaseEnergy(minter, 2 * price);
+    auto first = pfp.mintOfDrop(minter, kDropCollectionId, price);
+    ASSERT_EQ(first.returnCode, QBAY::LogInfo::success);
+
+    // only the marketplace owner can pause
+    EXPECT_EQ(pfp.changeStatusOfMarketPlace(creator, 0).returnCode, QBAY::LogInfo::notOwner);
+    EXPECT_EQ(pfp.changeStatusOfMarketPlace(MARKETPLACE_OWNER, 0).returnCode, QBAY::LogInfo::success);
+
+    // paused: refunded, for everybody (including creator and owner), nothing changes
+    const uint64 creatorBefore = getBalance(creator);
+    EXPECT_EQ(pfp.mintOfDrop(minter, kDropCollectionId, price).returnCode, QBAY::LogInfo::notAvailableCreateAndMint);
+    EXPECT_EQ(getBalance(minter), price);
+    EXPECT_EQ(getBalance(creator), creatorBefore);
+    increaseEnergy(creator, price);
+    EXPECT_EQ(pfp.mintOfDrop(creator, kDropCollectionId, price).returnCode, QBAY::LogInfo::notAvailableCreateAndMint);
+    EXPECT_EQ(pfp.mintOfDrop(MARKETPLACE_OWNER, kDropCollectionId, 0).returnCode, QBAY::LogInfo::notAvailableCreateAndMint);
+    EXPECT_EQ(pfp.getState()->numberOfNFT, 1u);
+    EXPECT_EQ(pfp.getState()->Collections.get(kDropCollectionId).currentSize, (sint16)(kDropCollectionSize - 1));
+    EXPECT_EQ(getBalance(id(QBAY_CONTRACT_INDEX, 0, 0, 0)), 0ULL);
+
+    // reveal still works while paused
+    EXPECT_EQ(pfp.revealDropNFT(minter, first.NFTid, dropList.uris[first.dropIndex], dropList.proof(first.dropIndex)).returnCode, QBAY::LogInfo::success);
+
+    // resume
+    EXPECT_EQ(pfp.changeStatusOfMarketPlace(MARKETPLACE_OWNER, 1).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.mintOfDrop(minter, kDropCollectionId, price).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.getState()->numberOfNFT, 2u);
+}
+
+TEST(TestContractQBAY, RandomDrop_ListCanBeFixedWhilePaused)
+{
+    ContractTestingQBAY pfp;
+    const id creator = getUser(695);
+    const id minter = getUser(696);
+    initQbayWithDropCollection(pfp, creator, 0, kDropCollectionSize);
+
+    QbayDropList wrongList(kDropCollectionId, 7);
+    QbayDropList rightList(kDropCollectionId, 4);
+    EXPECT_EQ(pfp.configureDrop(creator, kDropCollectionId, wrongList.root(), 7).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.changeStatusOfMarketPlace(MARKETPLACE_OWNER, 0).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.configureDrop(creator, kDropCollectionId, rightList.root(), 4).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.changeStatusOfMarketPlace(MARKETPLACE_OWNER, 1).returnCode, QBAY::LogInfo::success);
+
+    increaseEnergy(minter, 1);
+    auto out = pfp.mintOfDrop(minter, kDropCollectionId, 0, rightList.root());
+    ASSERT_EQ(out.returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.revealDropNFT(minter, out.NFTid, rightList.uris[out.dropIndex], rightList.proof(out.dropIndex)).returnCode, QBAY::LogInfo::success);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// One-time duplicate NFT cleanup (BEGIN_EPOCH)
+// ---------------------------------------------------------------------------------------------------------------
+// Generated from QubicBay's duplicate-NFT list (93 entries, checked against mainnet in epoch 241), plus NFT 4287
+// found by the full mainnet scan.
+struct QbayCleanupEntry { uint32 NFTid; bool burn; const char* collection; const char* currentURI; const char* newURI; };
+static const QbayCleanupEntry kQbayCleanupList[] = {
+    { 11, true, "0 Qbros", "QmUwdk6TQRTAR91KJjQPUHhP8KRcMyFbvTQGQTJAsffYR7", "" },
+    { 12, true, "0 Qbros", "QmPL2DyvsKFYK1pM6wftGw5nwHZpTDbiTsXUJFte82FEZB", "" },
+    { 32, true, "0 Qbros", "QmZHi3GzSNUXhpcjxGMtr58YNdPzsd2fm7KTVMRgnsoyuC", "" },
+    { 2318, true, "5 COINS", "bafkreieghnd5ix2f2lh4c66sdeqtku3aodzxvdjbctqrmcywbiocr4jym4", "" },
+    { 2459, true, "5 COINS", "bafkreigt5rdo7n5xw5k6tmdlihyiqmqpbp657pkqii2cyo2ispkoj4z5ra", "" },
+    { 2500, true, "5 COINS", "bafkreibv3lqzih2szlzqmxter2lrkduc53c3x5mdj73gcqdmwc7zpjstei", "" },
+    { 2505, true, "5 COINS", "bafkreicd2tgc6273ojuz2h67okksxnqk3atxw5esxsdt4uhklgn7uzkigi", "" },
+    { 2507, true, "5 COINS", "bafkreicd2tgc6273ojuz2h67okksxnqk3atxw5esxsdt4uhklgn7uzkigi", "" },
+    { 2508, true, "5 COINS", "bafkreicd2tgc6273ojuz2h67okksxnqk3atxw5esxsdt4uhklgn7uzkigi", "" },
+    { 2510, true, "5 COINS", "bafkreicd2tgc6273ojuz2h67okksxnqk3atxw5esxsdt4uhklgn7uzkigi", "" },
+    { 2538, true, "5 COINS", "bafkreihwt6yyj2etcca4x553l57tdgk3mlzwqgatbk3wmdnuig4csfa2yq", "" },
+    { 2549, true, "5 COINS", "bafkreiarue7iiipmgpc7pebujredpt2bk7zrh4hqpq4fbvzaeczkhey57u", "" },
+    { 2592, true, "5 COINS", "bafkreie5ejjcnplkqpm4ucz6mfvpa36stumlweg5o5ildj76jwuxnuwcmq", "" },
+    { 2598, true, "5 COINS", "bafkreigvfriropaikxg3lar3xzhy2c5qzoeok3rup64air3jndk5axyvvm", "" },
+    { 2600, true, "5 COINS", "bafkreihcbfhbuk5lzdvawq2y3njg7gz4jrvtpo47e6eenqqzwx4euwegh4", "" },
+    { 2613, true, "5 COINS", "bafkreiab6mmrv3uw2hmplwzxcomoq3hlppdnzx3ffagbd2y3bin346enfu", "" },
+    { 2624, true, "5 COINS", "bafkreihtypgeqqbmev3tze77ws557i2qu4x5ovqq4zqw3zyyaewr6bzyba", "" },
+    { 2625, true, "5 COINS", "bafkreihtypgeqqbmev3tze77ws557i2qu4x5ovqq4zqw3zyyaewr6bzyba", "" },
+    { 2628, true, "5 COINS", "bafkreigvmro6iiob2eyoml5twazslbs2b6hlb66pudkd25lapd7d7bd6he", "" },
+    { 2629, true, "5 COINS", "bafkreigvmro6iiob2eyoml5twazslbs2b6hlb66pudkd25lapd7d7bd6he", "" },
+    { 2705, true, "5 COINS", "bafkreibalzshepmg72bs3hzvqecwillowowapjfcb5dvcvbvuvjb55d5yq", "" },
+    { 2706, true, "5 COINS", "bafkreibalzshepmg72bs3hzvqecwillowowapjfcb5dvcvbvuvjb55d5yq", "" },
+    { 2715, true, "5 COINS", "bafkreiaalw3yeqrcehbh26hd3ce5xqymwbukh2htph3c7tk7x6gey3kvza", "" },
+    { 2716, true, "5 COINS", "bafkreiaalw3yeqrcehbh26hd3ce5xqymwbukh2htph3c7tk7x6gey3kvza", "" },
+    { 2718, true, "5 COINS", "bafkreiclgb75afeoe3vtsoauptewgkpn3nfb2rsa7dcyi2hojdvofebiua", "" },
+    { 2729, true, "5 COINS", "bafkreifgpjtnoan4o7ya2tjcuuxkfbyvyyxjaybs5lm2fhisn3kdpslmca", "" },
+    { 2783, true, "5 COINS", "bafkreib72ksvgd4jfzilmbkyip5dzwqa47apuzuoezb5m2skqm4nhr6oma", "" },
+    { 2793, true, "5 COINS", "bafkreiarelizl6c4soxd7hzsxth3maknbke5qvnytceddcpdi3wbqwwroa", "" },
+    { 2801, true, "5 COINS", "bafkreihf77gwkiuj2yf7tis5lbxlsbg5tycitebtzm3mldm64p7d7ncco4", "" },
+    { 2831, true, "5 COINS", "bafkreievvwkhxcgxhnhybuelztnxtztec5ja5q7mttoz7plgbnxlrureru", "" },
+    { 2834, true, "5 COINS", "bafkreigv535tgz3uxwer34a226kg4npyrlb4enhlxopsskcsxypj3mvmi4", "" },
+    { 2863, true, "5 COINS", "bafkreibddkpu6i7atuw37owpjzrjlq4kwlarejhpyuiepc32ydw6qzxxnq", "" },
+    { 2878, true, "5 COINS", "bafkreiakmbdmk4cbaog4mcdfcla7qdl7kgx7q4z235kl7s732bwhc3zoii", "" },
+    { 2884, true, "5 COINS", "bafkreiebakukrkafzlnzv2sxhrap4h34llealfei3qquhwn6ueadurhdli", "" },
+    { 2892, true, "5 COINS", "bafkreib2lmhvgeersmsttmpzfm6q6cahr4wtmctsmn7i6mv2pje3qatunu", "" },
+    { 2951, true, "5 COINS", "bafkreic6d5eoxgkx65sxjegraqhocw5mchwstcj4ilaoz2sow26arbvjo4", "" },
+    { 2955, true, "5 COINS", "bafkreihf7ktg2cp375bkirx7xxvf5v37efi3rxcdta3w7ynzvj26hmzwqm", "" },
+    { 2957, true, "5 COINS", "bafkreihf7ktg2cp375bkirx7xxvf5v37efi3rxcdta3w7ynzvj26hmzwqm", "" },
+    { 2987, true, "5 COINS", "bafkreicoye6lazruo53ux6agrsdzzv5gqdznbk2gcycly4gm4xawdsj4lq", "" },
+    { 2992, true, "5 COINS", "bafkreihykkfmx2kuqooxjkstlfmfso45yff5uk6lsby335uqeto4tz5v5a", "" },
+    { 3033, true, "5 COINS", "bafkreihgp6l6yj4ggnzsud3tvb5ezhlut5uqfu3jwp2ggh7itfzdidfn6q", "" },
+    { 4287, true, "creator SLYTYG", "Qmdp4qrwB4rUbXnQCT9GK6y33U8UVCrnhz76mkVt4648v3", "" },
+    { 58, false, "0 Qbros", "QmZDWEAfu3idRbHMxKZ2tWkfjyq1wVh4ZeESDJAnjd2RQN", "QmVxrTgtgFJDbv2rhbY5gfexA8FhVmGzHQ7VSEPzTtoy7c" },
+    { 1093, false, "1 Qub3s", "bafkreidl2466vup54msnmoqs2pj5cwxyl7kznwfeidnbu7izngffntfxte", "bafkreiai7kh5736g5ww5fgm5ozpcie744tc3z2snhzhkd56fxivi6ouf64" },
+    { 1351, false, "1 Qub3s", "bafkreihprtknbui4eqmj3vmigg727guds3qvommtlmckb5wl5e4acfsyjq", "bafkreiftenmweonnuyuujw6evic3ftqxlwyihci6azawmg53oost66c6zm" },
+    { 1442, false, "2 Quties", "bafkreignpafvhrv2ijkxs3jaecwugd4hjd34fycyrzpixsmyqxcqgcxqsm", "bafkreihf4hgad76u4opv2vb3xlw32ec3yv3smiukbuwzuyytn63mbw2yuu" },
+    { 1613, false, "3 piQcells", "bafkreias46nxhambq5neinwo34ercrnrff5pp32xm7en33lemhqm5z3c4u", "bafkreicyxoh4xzgar6axbg2vffrkuychxtwtt4wnxu6pymrnk3feuzm2um" },
+    { 1662, false, "0 Qbros", "QmRM9bwhcQJXjCRqt4fR6zhVFN9k39vBb751A7p84Qt8Z2", "QmRS8RrhSH7LqME12UvfVkDg5ctqEoLuGcPJfFPwz7k5BD" },
+    { 1664, false, "2 Quties", "bafkreibzql7qzmv7wdidp75ivmuehefey3vzya2isnwx26crlxdu5pably", "bafkreickvks6wqe63j57ddhugg22nzihjgriorbrecchtfntxfjq7d6iq4" },
+    { 1678, false, "4 Garth: The Source Code", "bafkreicw433z4tzf6jdy5e5jrxydsiz5ak6rg4jf5y4eg4ss5ghtguwdqa", "bafkreibsglcwfko6ydmw6lqgiucyjvkfk7kwlhekkyal73qllldndpzgu4" },
+    { 1698, false, "4 Garth: The Source Code", "bafkreidkbrb5zbvhc2xogyzonf6g6dkx4x7lgeh2qqlqw665ytfhfusuee", "bafkreiexlq5tsrldo266oryoskw5xgstm62ietx4h7loiha3b7su2a7knu" },
+    { 1722, false, "4 Garth: The Source Code", "bafkreibjex3fuotpewn2pwmieqea3vpb3nfkongmrro4t5jr6gfilvtpni", "bafkreicgzjkvqkhffasxmozj2p63gkmds5biwlaqkoruiwzvnjdh3uz3oq" },
+    { 1725, false, "4 Garth: The Source Code", "bafkreibjex3fuotpewn2pwmieqea3vpb3nfkongmrro4t5jr6gfilvtpni", "bafkreigh7mslnx4foyt5geufw2jitechbo66xasmlmysl4gns6auoiv7we" },
+    { 1750, false, "4 Garth: The Source Code", "bafkreihe22y47bciyaaxbsvk4gkhqotljbfq53bxm5erllf345j7nahty4", "bafkreiech5g3karq2qrhkbg33yzqguk4wq3wyx65ugfu66kyjrau43qnye" },
+    { 1760, false, "4 Garth: The Source Code", "bafkreicxvfijqdch7qsvypgio2m33zjdlyrvtyciywd2cv3ck6mrrjnvte", "bafkreigsmr6po7guejskymu7v5ny4d2qsqqxam3tm3elhchpzjy5ns3ic4" },
+    { 1761, false, "4 Garth: The Source Code", "bafkreieiksukzptzv6j6fm6uwjrjs7bmb3g3wdveld2r2s7gyanx26pdre", "bafkreib3exkaycw2wtjufwddbgmnqwxlkisthta7yxlzj2zsaq5eapt7gu" },
+    { 1764, false, "4 Garth: The Source Code", "bafkreickli7gyv5saoamtqjroyfizcyzanfpfc6iaqr6seopa5ffp3glaq", "bafkreieopzuziloacqjr6op2mg6o3csjtynlizvjlzeq7o4pozhfpxuoku" },
+    { 1769, false, "4 Garth: The Source Code", "bafkreihbd4ri4xklu2no3x5jvqjugraqs5yb2hnkkiohdy53jkpe3hrspq", "bafkreia6llycqbc34rykmwfqj2ttugmnukyi6s4wwxw34wrzouoj5ba4n4" },
+    { 1770, false, "4 Garth: The Source Code", "bafkreih3ig6r4gr4mzcn7g27e4xe7kqid34mwcq546ik74anzsktiy57y4", "bafkreiff5g2pb2c6vpj7a2nimfsulrpb2iqcdtmmlvne7433mnuibgu5vu" },
+    { 1772, false, "4 Garth: The Source Code", "bafkreiaritvmtwwzfcadk72x7dh32stsfgbmnmq73aj5d7hyiwpijzekhm", "bafkreietxcafi6v6c4tnf27nvrwkbbceb3yfg6axb6sdsbt2ovrwif23k4" },
+    { 1775, false, "4 Garth: The Source Code", "bafkreia5pr6sf5mxgl2emmcsdvdvfcsmbfxbj6wjbphenvyswy6f7sktwm", "bafkreieqs5vlqc4m6hemrws6qanqg24tnivb5tp7tf3rv2uh4k5lnugt4e" },
+    { 1780, false, "4 Garth: The Source Code", "bafkreiewsds4v6gself2ofelecnvxczgn4l7atrkclinrwjaxkbxwo4kma", "bafkreiah7eadg4cuoz4b4jixrc2ljhxkif35k5to2isd37twvrxe2yqi7q" },
+    { 1781, false, "4 Garth: The Source Code", "bafkreidv5wtd64o5b6ns3zofwfekqdw5xv6nku6a4p4zrfkvhsqfzwxlcy", "bafkreie63525hr5rht23gukr4p76bat3nr5ebt7pbofkkufhaitxuh3zka" },
+    { 1785, false, "4 Garth: The Source Code", "bafkreicngz6u6jchxzvzocmcr52el2yrkbdypw5vvky6qi5uyozcoinsi4", "bafkreidvo2cpz5m5i6mhabkkhnprwldvhujdo4k3zy5htqtsgxljh5xfdy" },
+    { 1786, false, "4 Garth: The Source Code", "bafkreibbe37bwicydqdcml4mlcfd2l67eeigg7ycikwnm6v72fjn54vkaa", "bafkreigpe36xwtljsmsnnwjy4p7y5bbiyfnhpspyj4dhg3gql35ywgqr74" },
+    { 1788, false, "4 Garth: The Source Code", "bafkreiedeczj3vxa2y6xuvw3dwn6v24tbmr62lan237db5lzjeuf3ec4le", "bafkreifcd3blrsgyjd2f6np6kuonfy3qhsjnhvrcof75rfkayx22dt763y" },
+    { 1793, false, "4 Garth: The Source Code", "bafkreih3ig6r4gr4mzcn7g27e4xe7kqid34mwcq546ik74anzsktiy57y4", "bafkreibfg4lpailwg4xm7xaeqgrypvqqnssm7thz3b5noqhimwkdc22zfe" },
+    { 1794, false, "4 Garth: The Source Code", "bafkreib5syahs2bfj3h2zcnoo3nosd4cqddl3fkojtxvwmcetiwx4bwhc4", "bafkreidkugh447f52nlwvz257kvt5csu5lsyv472odibt4mkh4r34d2cde" },
+    { 1800, false, "4 Garth: The Source Code", "bafkreidugz3jlvzhvnpbkbmleeb2ye7bvl4msxr7fwvtptx3ga5qze4rxm", "bafkreiawm2bd6forf4btbcd5zjwmicjmi6fzmxqwxh7u5gbc7h6dgw3ytq" },
+    { 1802, false, "4 Garth: The Source Code", "bafkreianabzvvfgf5kwxvbtl2vogmz72kmfe3x6yeqioffkrtjago2vqk4", "bafkreic7nhfblmsrz6jvij55iqanvfi2nb52j5u2qr7ytgbl6nqg3tsney" },
+    { 1810, false, "4 Garth: The Source Code", "bafkreifgvmhmtxh5yzndu3qhooffzgakxtzs55e5rndvyw66xai5at2x6m", "bafkreifr7xrip7uhqabwc3tfvk7bloxzxtylrcgalamjokiuebyrjgd5me" },
+    { 1811, false, "4 Garth: The Source Code", "bafkreih2mvnqkwnitrk5ueaxp5h7sm6f7svla7pn5gozavnk2oollspmz4", "bafkreibn7tu24z6jvdhgfq5td37rtz4v5cv7jj2s5vrg46l6rdc4zuxzuu" },
+    { 1812, false, "4 Garth: The Source Code", "bafkreidugz3jlvzhvnpbkbmleeb2ye7bvl4msxr7fwvtptx3ga5qze4rxm", "bafkreiby35jizdcytbjg4rdw3u2xccbwryuoavkshtd3ijvieuiwqn4ome" },
+    { 1814, false, "4 Garth: The Source Code", "bafkreifn5uzs6rbkigrip36ba5d3ykgadlgorupcstvmqpaujm2y2dpgfq", "bafkreighxgvoys2sqxhjzmqu27ley57a2frufp7xyswhg25l3dmkqp554q" },
+    { 1815, false, "4 Garth: The Source Code", "bafkreigpjvmfsclylqx7lkhxqgrtufhkoyv53kanekb5cc6ztb7qusqjuu", "bafkreieh6ezx6nuqwsp7k5hhu4uhzfbekgwombmyb476bwta77dnzcjkne" },
+    { 1821, false, "4 Garth: The Source Code", "bafkreigbrnjtdceedgb6px2uhh7uqis7cejyynxxrtrpvjlxncfr7q4ude", "bafkreigqamnz5a4tlmqwskxbvgk3hgomb4zk6bucorgjp7tkxwpeffoko4" },
+    { 1822, false, "4 Garth: The Source Code", "bafkreicxvfijqdch7qsvypgio2m33zjdlyrvtyciywd2cv3ck6mrrjnvte", "bafkreic4an4vdjydjdwnquoag4ayk6ddjcswrewquofjhjkahbevslspjy" },
+    { 1823, false, "4 Garth: The Source Code", "bafkreihe22y47bciyaaxbsvk4gkhqotljbfq53bxm5erllf345j7nahty4", "bafkreih5zgh7vxsfgjyxyfs3pcndcyjali22ekkwrhhfypkjw2fdsocplm" },
+    { 1825, false, "4 Garth: The Source Code", "bafkreiauonh4sdgolgw4mizrh4fnmqvaa7ztgxzmgdkwuwlyz6m3hhvo7a", "bafkreie6gwo5dbv35aj7stmvtcjtx5cl7px4jyc3iw3onpenuanzff5f5e" },
+    { 1832, false, "4 Garth: The Source Code", "bafkreibg4wwza3f4kfqpvr4maojx66memfy4bp5pjfm3aqlyhk35g6q3hq", "bafkreicawsdkjnpd4pdvzfcgpytonbqybf7meikmxlwybkr7npowuey2ui" },
+    { 1840, false, "4 Garth: The Source Code", "bafkreienrqaobbzr4uo3wezfeyi6ul36qmlh6fb5ibinc56d5223eoxq6y", "bafkreihb3dyp2gauim5nlolhcgavsqceugzcqpsmzos23udfljsvytjm4i" },
+    { 1843, false, "4 Garth: The Source Code", "bafkreif7dfzwa7ludjctgujt5dmlvhgjronbgdgfqiuo37owtswtaoqybu", "bafkreiccwnwr2robkkzqr6vqikuc7psg5ky4qg4wjr4uknbqerr6smvbne" },
+    { 1864, false, "4 Garth: The Source Code", "bafkreigto7kk4qftzb2i3magubj42bpnzrvygo3sdptojafdvd4fmnqwbu", "bafkreifbqgouhpwor2kkb6ovg5qcbjmf3bj2j4i7qxyqrzub3xusobs2ee" },
+    { 1872, false, "4 Garth: The Source Code", "bafkreiewsds4v6gself2ofelecnvxczgn4l7atrkclinrwjaxkbxwo4kma", "bafkreifz6bo44fattmt5psewcn5lf7j32fwwm4c2pgebkxc33zrc6wltxu" },
+    { 1878, false, "4 Garth: The Source Code", "bafkreidbuoddcb35uifmvgkdkxz3jclyx47y3p2wy4jhp3knbubln6gf2a", "bafkreifpss746fvjj5wp422hbu35yuyaehtveze27dwwtgtfn67577grwq" },
+    { 1880, false, "4 Garth: The Source Code", "bafkreicaactn33hnyuhyb6ur6qt3zyep7tgsvc2zn6ppgvlwdhzjro3ax4", "bafkreihesr3qxne24rdexgpinwvanbwxxqch5uk7om6nmyv6grditphkn4" },
+    { 1884, false, "4 Garth: The Source Code", "bafkreif3uoumb5wykywvjwywcd4tpw3sysmupsldobyu4sfn2qdwbcoug4", "bafkreic2mlej432ewmvexu3yg3ogbpuyfsit6fagu5zwqjkdvzkamshcvu" },
+    { 1887, false, "4 Garth: The Source Code", "bafkreiewsds4v6gself2ofelecnvxczgn4l7atrkclinrwjaxkbxwo4kma", "bafkreifwud4va6qquqyjwklqfxh4ulydsjix5yepargxcpulj6pahxrt4a" },
+    { 1904, false, "1 Qub3s", "bafkreibvpuaysuy4ppfikzudb6pmj7gz2h4qo5d73dg35vfeclh2hejyh4", "bafkreigbzkmkajw43bl4yo2w5mxz5sm3tng33p3hwpuzw7lxe4pvumf63m" },
+    { 1915, false, "3 piQcells", "bafkreifxnzluqkbmuc43gf2x2gjvb4kyrc3fj4d5yvuu6u2e4mq4huagky", "bafkreicua4h2nyzsl7gayioskna76hhv7lrl4iavge5cymu5fvpf3xmoqy" },
+    { 4991, false, "15 QDoge NFTs 1.0", "bafkreias4fpguix2mgqbvw43zcijtbtertxa2kk5s5ntlpptozucafct2m", "bafkreihnyikvrkatpvioa34bdakgpoqd2k5ostmdpr6icj23l5mmxeazna" },
+    { 5077, false, "15 QDoge NFTs 1.0", "bafkreibvlxngjmzcx52v3fcdj2ytnjhdhafywwajlbh72likcl2t3r7qti", "bafkreiaryhdum64ch6fdsa6vnadqwb7w3p7e7yenlomn4i7pvu4lmxhqji" },
+    { 5085, false, "15 QDoge NFTs 1.0", "bafkreichjhxh2hkemla3a5ceqbexuwurmdeebzvclfpedz57fs7a5pfjby", "bafkreihxqgj4xe6kpxj37stedxbrnwv7md75lvqfzdgr5piz4qrofck32m" },
+    { 5752, false, "1 Qub3s", "bafkreig76xptwjb7vgugsnh3us4qdxdez5niqypt5kyutkpblsgxcgz6lm", "bafkreihduhk2qcxawjnzsu3mdvqdopveelvuqajy5clayi5tck5zja6tha" },
+};
+
+namespace {
+
+constexpr uint32 kMainnetNumberOfNFT = 7683;
+
+static Array<uint8, 64> uriFromString(const char* s)
+{
+    Array<uint8, 64> uri;
+    uri.setAll(0);
+    for (uint32 i = 0; s[i] != 0 && i < 64; i++)
+        uri.set(i, (uint8)s[i]);
+    return uri;
+}
+
+static uint32 qbayDate(uint32 year, uint32 month, uint32 day, uint32 hour)
+{
+    uint32 res;
+    QBAY::packQbayDate(year, month, day, hour, 0, 0, res);
+    return res;
+}
+
+static bool isListed(uint32 NFTid)
+{
+    for (uint32 x : { 1351u, 1761u, 1769u, 1772u, 1781u, 1802u, 1814u, 1821u, 1832u, 1864u, 4991u })
+        if (x == NFTid)
+            return true;
+    return false;
+}
+
+static const id kOtherCreator = getUser(901);
+static const id kOtherHolder = getUser(902);
+static const id kBurnCreator = getUser(903);
+static const id kAccomplice = getUser(904);
+
+static id setUriCreator(uint32 NFTid) { return getUser(910 + (NFTid % 7)); }
+static id setUriHolder(uint32 NFTid) { return getUser(10000 + NFTid); }
+
+// Replica of the relevant mainnet state of epoch 241 (all 7683 NFTs; listed ones with their state of that epoch).
+static void buildMainnetLikeState(ContractTestingQBAY& pfp, uint32 numberOfNFT = kMainnetNumberOfNFT)
+{
+    setMemory(utcTime, 0);
+    utcTime.Year = 2026;
+    utcTime.Month = 11;
+    utcTime.Day = 27;
+    utcTime.Hour = 12;
+    updateQpiTime();
+
+    QBAY::InfoOfNFT nft;
+    setMemory(nft, 0);
+    nft.creator = kOtherCreator;
+    nft.possessor = kOtherHolder;
+    nft.NFTidForExchange = QBAY_MAX_NUMBER_NFT;
+    nft.salePrice = QBAY_SALE_PRICE;
+    for (uint32 t = 0; t < numberOfNFT; t++)
+    {
+        nft.URI = uriFromString(("bafkreiunrelatednft" + std::to_string(t)).c_str());
+        pfp.getState()->NFTs.set(t, nft);
+    }
+    for (const auto& e : kQbayCleanupList)
+    {
+        if (e.NFTid >= numberOfNFT)
+            continue;
+        QBAY::InfoOfNFT n = nft;
+        n.URI = uriFromString(e.currentURI);
+        n.creator = e.burn ? kBurnCreator : setUriCreator(e.NFTid);
+        n.possessor = e.burn ? kBurnCreator : setUriHolder(e.NFTid);
+        if (isListed(e.NFTid))
+        {
+            n.statusOfSale = 1;
+            n.salePrice = 222222222;
+        }
+        if (e.NFTid == 1814)
+        {
+            // auction of 2026-04-20..21 is over, NFT is still listed for sale
+            n.statusOfAuction = 1;
+            n.startTimeOfAuction = qbayDate(26, 4, 20, 9);
+            n.endTimeOfAuction = qbayDate(26, 4, 21, 8);
+            n.creatorOfAuction = n.possessor;
+        }
+        if (e.NFTid == 1872)
+        {
+            // NFT 1703 was offered in exchange for 1872
+            n.NFTidForExchange = 1703;
+            n.statusOfExchange = 1;
+        }
+        pfp.getState()->NFTs.set(e.NFTid, n);
+    }
+    pfp.getState()->numberOfNFT = numberOfNFT;
+    pfp.getState()->duplicateCleanupDone = 0;
+}
+
+} // namespace
+
+TEST(TestContractQBAY, DuplicateCleanup_AppliesMainnetListOnceAtFirstBeginEpoch)
+{
+    ContractTestingQBAY pfp;
+    buildMainnetLikeState(pfp);
+    EXPECT_EQ(sizeof(kQbayCleanupList) / sizeof(kQbayCleanupList[0]), 94u);
+
+    // 5680 is the buyer-held copy of 4287's item; it must keep it
+    QBAY::InfoOfNFT k5680 = pfp.getState()->NFTs.get(5680);
+    k5680.URI = uriFromString("Qmdp4qrwB4rUbXnQCT9GK6y33U8UVCrnhz76mkVt4648v3");
+    k5680.creator = kBurnCreator;
+    k5680.possessor = kOtherHolder;
+    pfp.getState()->NFTs.set(5680, k5680);
+
+    // Burn targets 11 and 2318 carry open exchange proposals set up before the upgrade:
+    //  - 100 (accomplice) holds a proposal that offers 11 -> accepting it after the burn would resurrect 11
+    //  - 2318 holds a proposal that offers 200 for it
+    QBAY::InfoOfNFT t100 = pfp.getState()->NFTs.get(100);
+    t100.possessor = kAccomplice;
+    t100.NFTidForExchange = 11;
+    t100.statusOfExchange = 1;
+    pfp.getState()->NFTs.set(100, t100);
+    QBAY::InfoOfNFT b2318 = pfp.getState()->NFTs.get(2318);
+    b2318.NFTidForExchange = 200;
+    b2318.statusOfExchange = 1;
+    pfp.getState()->NFTs.set(2318, b2318);
+    const QBAY::InfoOfNFT untouchedBefore = pfp.getState()->NFTs.get(5000);
+    std::map<uint32, QBAY::InfoOfNFT> setUriBefore;
+    for (const auto& e : kQbayCleanupList)
+        if (!e.burn)
+            setUriBefore[e.NFTid] = pfp.getState()->NFTs.get(e.NFTid);
+
+    pfp.beginEpoch();
+    EXPECT_EQ(pfp.getState()->duplicateCleanupDone, 1u);
+    EXPECT_EQ(pfp.getState()->numberOfNFT, kMainnetNumberOfNFT);
+
+    uint32 burned = 0, changed = 0;
+    for (const auto& e : kQbayCleanupList)
+    {
+        const QBAY::InfoOfNFT n = pfp.getState()->NFTs.get(e.NFTid);
+        if (e.burn)
+        {
+            EXPECT_EQ(n.possessor, NULL_ID) << e.NFTid;
+            EXPECT_EQ(n.creator, kBurnCreator) << e.NFTid;
+            EXPECT_TRUE(isUriEqual(n.URI, uriFromString(e.currentURI))) << e.NFTid;
+            EXPECT_EQ(n.NFTidForExchange, QBAY_MAX_NUMBER_NFT) << e.NFTid;
+            EXPECT_EQ(n.statusOfExchange, 0) << e.NFTid;
+            burned++;
+        }
+        else
+        {
+            EXPECT_TRUE(isUriEqual(n.URI, uriFromString(e.newURI))) << e.NFTid;
+            EXPECT_EQ(n.creator, setUriCreator(e.NFTid)) << e.NFTid;
+            EXPECT_EQ(n.possessor, setUriHolder(e.NFTid)) << e.NFTid;
+            // only the URI changes: the 11 listings (incl. 1814) stay listed at their price
+            EXPECT_EQ(n.statusOfSale, isListed(e.NFTid) ? 1 : 0) << e.NFTid;
+            EXPECT_EQ(n.salePrice, isListed(e.NFTid) ? 222222222ULL : QBAY_SALE_PRICE) << e.NFTid;
+            // every other field is exactly as before (compared field by field; memcmp would include padding bytes)
+            const QBAY::InfoOfNFT& b = setUriBefore[e.NFTid];
+            EXPECT_EQ(n.askUser, b.askUser) << e.NFTid;
+            EXPECT_EQ(n.creatorOfAuction, b.creatorOfAuction) << e.NFTid;
+            EXPECT_EQ(n.askMaxPrice, b.askMaxPrice) << e.NFTid;
+            EXPECT_EQ(n.currentPriceOfAuction, b.currentPriceOfAuction) << e.NFTid;
+            EXPECT_EQ(n.startTimeOfAuction, b.startTimeOfAuction) << e.NFTid;
+            EXPECT_EQ(n.endTimeOfAuction, b.endTimeOfAuction) << e.NFTid;
+            EXPECT_EQ(n.royalty, b.royalty) << e.NFTid;
+            EXPECT_EQ(n.NFTidForExchange, b.NFTidForExchange) << e.NFTid;
+            EXPECT_EQ(n.statusOfAuction, b.statusOfAuction) << e.NFTid;
+            EXPECT_EQ(n.statusOfAsk, b.statusOfAsk) << e.NFTid;
+            EXPECT_EQ(n.paymentMethodOfAsk, b.paymentMethodOfAsk) << e.NFTid;
+            EXPECT_EQ(n.statusOfExchange, b.statusOfExchange) << e.NFTid;
+            EXPECT_EQ(n.paymentMethodOfAuction, b.paymentMethodOfAuction) << e.NFTid;
+            changed++;
+        }
+    }
+    EXPECT_EQ(burned, 42u);
+    EXPECT_EQ(changed, 52u);
+    EXPECT_EQ(pfp.getState()->NFTs.get(5680).possessor, kOtherHolder);
+    EXPECT_TRUE(isUriEqual(pfp.getState()->NFTs.get(5680).URI, uriFromString("Qmdp4qrwB4rUbXnQCT9GK6y33U8UVCrnhz76mkVt4648v3")));
+
+    // 1814: auction fields untouched; 1872: incoming exchange proposal untouched
+    EXPECT_EQ(pfp.getState()->NFTs.get(1814).statusOfAuction, 1);
+    EXPECT_EQ(pfp.getState()->NFTs.get(1814).endTimeOfAuction, qbayDate(26, 4, 21, 8));
+    EXPECT_EQ(pfp.getState()->NFTs.get(1872).NFTidForExchange, 1703u);
+    EXPECT_EQ(pfp.getState()->NFTs.get(1872).statusOfExchange, 1);
+
+    // the stale proposal offering burned NFT 11 is cancelled -> 11 cannot be swapped out of NULL_ID
+    EXPECT_EQ(pfp.getState()->NFTs.get(100).NFTidForExchange, QBAY_MAX_NUMBER_NFT);
+    EXPECT_EQ(pfp.getState()->NFTs.get(100).statusOfExchange, 0);
+    increaseEnergy(kAccomplice, 1);
+    pfp.listInExchange(kAccomplice, 100, 11);
+    EXPECT_EQ(pfp.getState()->NFTs.get(11).possessor, NULL_ID);
+    EXPECT_EQ(pfp.getState()->NFTs.get(100).possessor, kAccomplice);
+
+    // nobody can sell or transfer a burned NFT
+    increaseEnergy(kBurnCreator, 1);
+    EXPECT_NE(pfp.transfer(kBurnCreator, 12, kOtherHolder, 0).returnCode, QBAY::LogInfo::success);
+    EXPECT_EQ(pfp.getState()->NFTs.get(12).possessor, NULL_ID);
+
+    // other NFTs are untouched
+    const QBAY::InfoOfNFT untouchedAfter = pfp.getState()->NFTs.get(5000);
+    EXPECT_EQ(memcmp(&untouchedBefore, &untouchedAfter, sizeof(untouchedAfter)), 0);
+
+    // one-time: a later epoch does not run it again
+    QBAY::InfoOfNFT n58 = pfp.getState()->NFTs.get(58);
+    n58.URI = uriFromString("QmZDWEAfu3idRbHMxKZ2tWkfjyq1wVh4ZeESDJAnjd2RQN");
+    pfp.getState()->NFTs.set(58, n58);
+    QBAY::InfoOfNFT n2459 = pfp.getState()->NFTs.get(2459);
+    n2459.possessor = kBurnCreator;
+    pfp.getState()->NFTs.set(2459, n2459);
+    pfp.beginEpoch();
+    EXPECT_TRUE(isUriEqual(pfp.getState()->NFTs.get(58).URI, uriFromString("QmZDWEAfu3idRbHMxKZ2tWkfjyq1wVh4ZeESDJAnjd2RQN")));
+    EXPECT_EQ(pfp.getState()->NFTs.get(2459).possessor, kBurnCreator);
+}
+
+TEST(TestContractQBAY, DuplicateCleanup_SkipsEntriesWhoseStateChanged)
+{
+    ContractTestingQBAY pfp;
+    buildMainnetLikeState(pfp, 5000); // 5077, 5085, 5752 do not exist
+
+    auto edit = [&](uint32 NFTid, auto fn) {
+        QBAY::InfoOfNFT n = pfp.getState()->NFTs.get(NFTid);
+        fn(n);
+        pfp.getState()->NFTs.set(NFTid, n);
+    };
+    edit(11, [](QBAY::InfoOfNFT& n) { n.possessor = kOtherHolder; });                       // burn: possessor changed
+    edit(12, [](QBAY::InfoOfNFT& n) { n.statusOfSale = 1; n.salePrice = 5; });              // burn: listed for sale
+    edit(32, [](QBAY::InfoOfNFT& n) { n.statusOfAsk = 1; n.askUser = kOtherHolder; });       // burn: open offer
+    edit(2318, [](QBAY::InfoOfNFT& n) { n.statusOfAuction = 1; n.endTimeOfAuction = qbayDate(26, 12, 31, 0); }); // burn: auction running
+    edit(1093, [](QBAY::InfoOfNFT& n) { n.URI = uriFromString("bafkreisomethingelse"); });   // set URI: URI changed
+    edit(1351, [](QBAY::InfoOfNFT& n) { n.statusOfAuction = 1; n.endTimeOfAuction = qbayDate(26, 12, 31, 0); }); // listed + auction running
+
+    pfp.beginEpoch();
+
+    EXPECT_EQ(pfp.getState()->NFTs.get(11).possessor, kOtherHolder);
+    EXPECT_EQ(pfp.getState()->NFTs.get(12).possessor, kBurnCreator);
+    EXPECT_EQ(pfp.getState()->NFTs.get(12).statusOfSale, 1);
+    EXPECT_EQ(pfp.getState()->NFTs.get(32).possessor, kBurnCreator);
+    EXPECT_EQ(pfp.getState()->NFTs.get(2318).possessor, kBurnCreator);
+    EXPECT_EQ(pfp.getState()->NFTs.get(2459).possessor, NULL_ID);    // unaffected entries still applied
+    EXPECT_TRUE(isUriEqual(pfp.getState()->NFTs.get(1093).URI, uriFromString("bafkreisomethingelse")));
+    // URI is applied, the listing (here with a running auction) is not touched
+    EXPECT_TRUE(isUriEqual(pfp.getState()->NFTs.get(1351).URI, uriFromString("bafkreiftenmweonnuyuujw6evic3ftqxlwyihci6azawmg53oost66c6zm")));
+    EXPECT_EQ(pfp.getState()->NFTs.get(1351).statusOfSale, 1);
+    EXPECT_EQ(pfp.getState()->NFTs.get(1351).salePrice, 222222222ULL);
+    // ids beyond numberOfNFT are skipped and nothing is written there
+    EXPECT_EQ(pfp.getState()->numberOfNFT, 5000u);
+    EXPECT_TRUE(isUriEmpty(pfp.getState()->NFTs.get(5077).URI));
+    EXPECT_EQ(pfp.getState()->NFTs.get(5752).possessor, NULL_ID);
+    EXPECT_EQ(pfp.getState()->duplicateCleanupDone, 1u);
+}
+
+TEST(TestContractQBAY, DuplicateCleanup_FreshStateDoesNothing)
+{
+    ContractTestingQBAY pfp;
+    pfp.beginEpoch();
+    EXPECT_EQ(pfp.getState()->duplicateCleanupDone, 1u);
+    EXPECT_EQ(pfp.getState()->numberOfNFT, 0u);
+    EXPECT_TRUE(isUriEmpty(pfp.getState()->NFTs.get(58).URI));
+    EXPECT_EQ(pfp.getState()->NFTs.get(4991).possessor, NULL_ID);
+}
+
+TEST(TestContractQBAY, DuplicateCleanup_StaleProposalWouldResurrectBurnedNFTWithoutCancellation)
+{
+    // Documents why _cleanupCancelProposals is needed: with the proposal still open, accepting it swaps the
+    // burned NFT to the accomplice.
+    ContractTestingQBAY pfp;
+    buildMainnetLikeState(pfp);
+    pfp.beginEpoch();
+    ASSERT_EQ(pfp.getState()->NFTs.get(11).possessor, NULL_ID);
+
+    QBAY::InfoOfNFT t100 = pfp.getState()->NFTs.get(100);
+    t100.possessor = kAccomplice;
+    t100.NFTidForExchange = 11;     // re-create the stale proposal after the cleanup (cannot happen on chain)
+    t100.statusOfExchange = 1;
+    pfp.getState()->NFTs.set(100, t100);
+    increaseEnergy(kAccomplice, 1);
+    pfp.listInExchange(kAccomplice, 100, 11);
+    EXPECT_EQ(pfp.getState()->NFTs.get(11).possessor, kAccomplice);
 }
