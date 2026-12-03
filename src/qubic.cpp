@@ -7569,7 +7569,10 @@ static void tickProcessor(void*)
                     }
 
 
-                    if (system.tick > system.latestCreatedTick || (system.tick == system.initialTick && !haveStoredTickVotes()))
+                    const bool createVotes = (system.tick == system.initialTick)
+                        ? (!haveStoredTickVotes() || storedTickVotesCount != numberOfOwnComputorIndices)
+                        : (system.tick > system.latestCreatedTick);
+                    if (createVotes)
                     {
                         if (isMainMode())
                         {
