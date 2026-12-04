@@ -870,10 +870,12 @@ holds at most 8192 rows, 676 of them computors. An identity that has qualified b
 of an identity that qualified earlier lies before its first counted hour.
 
 `predictionKey` is the key the ranking holds for the miner. The order, the score and the key are read
-together, the prediction fields right after, miner by miner. They are never older than the row but can be
+together, the prediction state of all identities right after in one read, which also gives
+`numberOfQualified`. A row without a solution (`score` 0xFFFFFFFF) has no prediction state: its
+`firstHour`, `hours` and `correct` are 0. The prediction fields are never older than the row but can be
 newer: in the tick of a counted hour `hours` and `correct` can be one hour ahead of `predictionKey`, and in
-the tick of an identity's first answering solution `firstHour` can be set while `score` is still the one
-before that solution.
+the tick of an identity's first answering solution `firstHour` can be set while `score` is still that of an
+earlier solution.
 
 ### 2.8 Network message + transaction types
 
