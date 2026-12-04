@@ -22,6 +22,11 @@ constexpr uint32 QVAULT_MIN_BUY_QCAP_AMOUNT = 50; // Minimum amount of QCAP to b
 constexpr uint32 QVAULT_MIN_INCOMING_TRANSFER = 5000000; // Minimum amount of qu for incoming standard transaction
 constexpr uint32 QVAULT_UNSTAKE_FEE = 100000; // Fee required to unstake qcap
 
+// Stakers who don't vote in this many consecutive epochs with proposals are unstaked automatically
+// (epochs without any proposal are not counted), so inactive QCAP doesn't block the quorum
+constexpr uint8 QVAULT_MAX_MISSED_VOTING_EPOCHS = 3;
+constexpr uint8 QVAULT_NEW_STAKER_FLAG = 0x80;  // staker joined in the current epoch and has no voting power yet
+
 // Yearly QCAP sale limits
 constexpr uint32 QVAULT_2025MAX_QCAP_SALE_AMOUNT = 10714286; // Maximum QCAP sales for 2025
 constexpr uint32 QVAULT_2026MAX_QCAP_SALE_AMOUNT = 15571429; // Maximum QCAP sales for 2026
@@ -294,6 +299,11 @@ struct QVAULT : public ContractBase
         uint32 quorumPercent;               // Current quorum percentage for proposals 
 
         HashMap<id, uint8, 16384> userEpochActionsFlags;
+
+        // Voting activity of the stakers, same index as staker (appended at the end of the state, zero-padded on update):
+        // the lower bits count the consecutive epochs with proposals in which the staker didn't vote,
+        // QVAULT_NEW_STAKER_FLAG marks a staker who joined in the current epoch
+        Array<uint8, QVAULT_X_MULTIPLIER> stakerVotingActivity;
     };
 public:
 
@@ -802,6 +812,11 @@ public:
         state.mut().userEpochActionsFlags.set(qpi.invocator(), locals.actionsFlag);
         state.mut().totalStakedQcapAmount += input.amount;
         state.mut().staker.set(locals._t, locals.user);
+        if (locals.isNewStaker)
+        {
+            // no voting power before the next epoch, so this epoch doesn't count as missed
+            state.mut().stakerVotingActivity.set(locals._t, QVAULT_NEW_STAKER_FLAG);
+        }
         output.returnCode = QVAULT_SUCCESS;
     }
 
@@ -880,6 +895,8 @@ public:
                     {
                         state.mut().numberOfStaker--;
                         state.mut().staker.set(locals._t, state.get().staker.get(state.get().numberOfStaker));
+                        state.mut().stakerVotingActivity.set(locals._t, state.get().stakerVotingActivity.get(state.get().numberOfStaker));
+                        state.mut().stakerVotingActivity.set(state.get().numberOfStaker, 0);
                     }
                 }
 
@@ -3108,6 +3125,56 @@ public:
         state.get().userEpochActionsFlags.get(input.userID, output.flag);
     }
 
+    /**
+     * Input structure for getStakerVotingActivity function
+     * @param address Staker address
+     */
+    struct getStakerVotingActivity_input
+    {
+        id address;
+    };
+
+    /**
+     * Output structure for getStakerVotingActivity function
+     * @param missedVotingEpochs Consecutive epochs with proposals in which the staker didn't vote
+     * @param maxMissedVotingEpochs The staker is unstaked automatically when missedVotingEpochs reaches this value
+     * @param isNewStaker The staker joined in the current epoch and has no voting power yet
+     */
+    struct getStakerVotingActivity_output
+    {
+        sint32 returnCode;
+        uint32 missedVotingEpochs;
+        uint32 maxMissedVotingEpochs;
+        bit isNewStaker;
+    };
+
+    struct getStakerVotingActivity_locals
+    {
+        sint32 _t;
+    };
+
+    /**
+     * Returns the voting activity of a staker used for the automatic unstake of inactive stakers
+     *
+     * @param input Staker address
+     * @param output Missed voting epochs, limit and new staker flag
+     */
+    PUBLIC_FUNCTION_WITH_LOCALS(getStakerVotingActivity)
+    {
+        output.maxMissedVotingEpochs = QVAULT_MAX_MISSED_VOTING_EPOCHS;
+        for (locals._t = 0; locals._t < (sint32)state.get().numberOfStaker; locals._t++)
+        {
+            if (state.get().staker.get(locals._t).stakerAddress == input.address)
+            {
+                output.isNewStaker = (state.get().stakerVotingActivity.get(locals._t) & QVAULT_NEW_STAKER_FLAG) != 0;
+                output.missedVotingEpochs = state.get().stakerVotingActivity.get(locals._t) & (QVAULT_NEW_STAKER_FLAG - 1);
+                output.returnCode = QVAULT_SUCCESS;
+                return;
+            }
+        }
+        output.returnCode = QVAULT_NOT_STAKER;
+    }
+
     REGISTER_USER_FUNCTIONS_AND_PROCEDURES()
     {
         REGISTER_USER_FUNCTION(getData, 1);
@@ -3131,6 +3198,7 @@ public:
         REGISTER_USER_FUNCTION(getAmountForQearnInUpcomingEpoch, 20);
         REGISTER_USER_FUNCTION(getVoteInProposal, 21);
         REGISTER_USER_FUNCTION(getStakeEpochFlag, 22);
+        REGISTER_USER_FUNCTION(getStakerVotingActivity, 23);
 
         REGISTER_USER_PROCEDURE(stake, 1);
         REGISTER_USER_PROCEDURE(unStake, 2);
@@ -3291,6 +3359,9 @@ public:
         uint64 paymentForProposalCreateFund;          // Payment amount for proposal create fund
         uint32 numberOfVote;                         // Number of votes
         sint32 _t, _r;                               // Loop counter variables
+        stakingInfo inactiveStaker;                  // Staker unstaked automatically because of missed votings
+        uint8 votingActivity;                        // Voting activity of a staker
+        bit votingHeld;                              // Whether any proposal was open for voting in this epoch
         uint32 curDate;                              // Current date (packed)
         uint8 year;                                  // Current year
         uint8 month;                                 // Current month
@@ -3745,6 +3816,64 @@ public:
             {
                 break;
             }
+        }
+
+        /*
+            Automatic unstake of inactive stakers
+        */
+
+        // proposals are voted in the epoch they are submitted in, so this epoch counts only if any proposal was submitted
+        locals.votingHeld = (state.get().numberOfGP > 0 && state.get().GP.get(state.get().numberOfGP - 1).proposedEpoch == qpi.epoch())
+            || (state.get().numberOfQCP > 0 && state.get().QCP.get(state.get().numberOfQCP - 1).proposedEpoch == qpi.epoch())
+            || (state.get().numberOfIPOP > 0 && state.get().IPOP.get(state.get().numberOfIPOP - 1).proposedEpoch == qpi.epoch())
+            || (state.get().numberOfQEarnP > 0 && state.get().QEarnP.get(state.get().numberOfQEarnP - 1).proposedEpoch == qpi.epoch())
+            || (state.get().numberOfFundP > 0 && state.get().FundP.get(state.get().numberOfFundP - 1).proposedEpoch == qpi.epoch())
+            || (state.get().numberOfMKTP > 0 && state.get().MKTP.get(state.get().numberOfMKTP - 1).proposedEpoch == qpi.epoch())
+            || (state.get().numberOfAlloP > 0 && state.get().AlloP.get(state.get().numberOfAlloP - 1).proposedEpoch == qpi.epoch());
+
+        // iterate downwards: a removed staker is replaced by the last one, which is already processed
+        for (locals._t = (sint32)state.get().numberOfStaker - 1; locals._t >= 0; locals._t--)
+        {
+            locals.votingActivity = state.get().stakerVotingActivity.get(locals._t);
+
+            // joined in this epoch: had no voting power yet
+            if (locals.votingActivity & QVAULT_NEW_STAKER_FLAG)
+            {
+                state.mut().stakerVotingActivity.set(locals._t, 0);
+                continue;
+            }
+
+            if (!locals.votingHeld)
+            {
+                continue;
+            }
+
+            // voted in at least one proposal of this epoch
+            if (state.get().countOfVote.contains(state.get().staker.get(locals._t).stakerAddress))
+            {
+                state.mut().stakerVotingActivity.set(locals._t, 0);
+                continue;
+            }
+
+            // capped: if the QCAP can't be returned, the unstake is retried in the next epoch with proposals
+            if (locals.votingActivity < QVAULT_MAX_MISSED_VOTING_EPOCHS)
+            {
+                locals.votingActivity++;
+            }
+            if (locals.votingActivity >= QVAULT_MAX_MISSED_VOTING_EPOCHS)
+            {
+                locals.inactiveStaker = state.get().staker.get(locals._t);
+                if (qpi.transferShareOwnershipAndPossession(QVAULT_QCAP_ASSETNAME, state.get().QCAP_ISSUER, SELF, SELF, locals.inactiveStaker.amount, locals.inactiveStaker.stakerAddress) >= 0)
+                {
+                    state.mut().totalStakedQcapAmount -= locals.inactiveStaker.amount;
+                    state.mut().numberOfStaker--;
+                    state.mut().staker.set(locals._t, state.get().staker.get(state.get().numberOfStaker));
+                    state.mut().stakerVotingActivity.set(locals._t, state.get().stakerVotingActivity.get(state.get().numberOfStaker));
+                    state.mut().stakerVotingActivity.set(state.get().numberOfStaker, 0);
+                    continue;
+                }
+            }
+            state.mut().stakerVotingActivity.set(locals._t, locals.votingActivity);
         }
 
         state.mut().totalVotingPower = 0;
