@@ -3359,7 +3359,9 @@ public:
         uint64 paymentForProposalCreateFund;          // Payment amount for proposal create fund
         uint32 numberOfVote;                         // Number of votes
         sint32 _t, _r;                               // Loop counter variables
-        stakingInfo inactiveStaker;                  // Staker unstaked automatically because of missed votings
+        stakingInfo inactiveStaker;                  // Staker checked for the automatic unstake
+        id unstakeReceiver;                          // Receiver of the QCAP of an automatically unstaked staker
+        id frozenQcapReceiver;                       // Admin address receiving the QCAP of frozen stakers
         uint8 votingActivity;                        // Voting activity of a staker
         bit votingHeld;                              // Whether any proposal was open for voting in this epoch
         uint32 curDate;                              // Current date (packed)
@@ -3831,47 +3833,61 @@ public:
             || (state.get().numberOfMKTP > 0 && state.get().MKTP.get(state.get().numberOfMKTP - 1).proposedEpoch == qpi.epoch())
             || (state.get().numberOfAlloP > 0 && state.get().AlloP.get(state.get().numberOfAlloP - 1).proposedEpoch == qpi.epoch());
 
+        // QCAP of compromised (frozen) wallets goes to this admin address, which sends it to the new addresses of the owners manually
+        locals.frozenQcapReceiver = ID(_Z, _H, _R, _R, _W, _Q, _P, _H, _W, _C, _O, _S, _C, _A, _M, _Z, _T, _P, _P, _D, _E, _E, _H, _M, _Z, _J, _J, _B, _L, _D, _S, _S, _S, _C, _A, _R, _Z, _M, _J, _K, _N, _B, _B, _P, _S, _Q, _Q, _J, _V, _W, _J, _J, _Y, _P, _H, _D);
         // iterate downwards: a removed staker is replaced by the last one, which is already processed
         for (locals._t = (sint32)state.get().numberOfStaker - 1; locals._t >= 0; locals._t--)
         {
+            locals.inactiveStaker = state.get().staker.get(locals._t);
             locals.votingActivity = state.get().stakerVotingActivity.get(locals._t);
+            locals.unstakeReceiver = NULL_ID;
 
-            // joined in this epoch: had no voting power yet
-            if (locals.votingActivity & QVAULT_NEW_STAKER_FLAG)
+            if (qpi.isFrozenIdentity(locals.inactiveStaker.stakerAddress))
             {
-                state.mut().stakerVotingActivity.set(locals._t, 0);
-                continue;
+                // compromised wallet: can never vote again, so it is unstaked right away
+                locals.unstakeReceiver = locals.frozenQcapReceiver;
             }
-
-            if (!locals.votingHeld)
+            else
             {
-                continue;
-            }
-
-            // voted in at least one proposal of this epoch
-            if (state.get().countOfVote.contains(state.get().staker.get(locals._t).stakerAddress))
-            {
-                state.mut().stakerVotingActivity.set(locals._t, 0);
-                continue;
-            }
-
-            // capped: if the QCAP can't be returned, the unstake is retried in the next epoch with proposals
-            if (locals.votingActivity < QVAULT_MAX_MISSED_VOTING_EPOCHS)
-            {
-                locals.votingActivity++;
-            }
-            if (locals.votingActivity >= QVAULT_MAX_MISSED_VOTING_EPOCHS)
-            {
-                locals.inactiveStaker = state.get().staker.get(locals._t);
-                if (qpi.transferShareOwnershipAndPossession(QVAULT_QCAP_ASSETNAME, state.get().QCAP_ISSUER, SELF, SELF, locals.inactiveStaker.amount, locals.inactiveStaker.stakerAddress) >= 0)
+                // joined in this epoch: had no voting power yet
+                if (locals.votingActivity & QVAULT_NEW_STAKER_FLAG)
                 {
-                    state.mut().totalStakedQcapAmount -= locals.inactiveStaker.amount;
-                    state.mut().numberOfStaker--;
-                    state.mut().staker.set(locals._t, state.get().staker.get(state.get().numberOfStaker));
-                    state.mut().stakerVotingActivity.set(locals._t, state.get().stakerVotingActivity.get(state.get().numberOfStaker));
-                    state.mut().stakerVotingActivity.set(state.get().numberOfStaker, 0);
+                    state.mut().stakerVotingActivity.set(locals._t, 0);
                     continue;
                 }
+
+                if (!locals.votingHeld)
+                {
+                    continue;
+                }
+
+                // voted in at least one proposal of this epoch
+                if (state.get().countOfVote.contains(locals.inactiveStaker.stakerAddress))
+                {
+                    state.mut().stakerVotingActivity.set(locals._t, 0);
+                    continue;
+                }
+
+                // capped: if the QCAP can't be returned, the unstake is retried in the next epoch with proposals
+                if (locals.votingActivity < QVAULT_MAX_MISSED_VOTING_EPOCHS)
+                {
+                    locals.votingActivity++;
+                }
+                if (locals.votingActivity >= QVAULT_MAX_MISSED_VOTING_EPOCHS)
+                {
+                    locals.unstakeReceiver = locals.inactiveStaker.stakerAddress;
+                }
+            }
+
+            if (locals.unstakeReceiver != NULL_ID
+                    && qpi.transferShareOwnershipAndPossession(QVAULT_QCAP_ASSETNAME, state.get().QCAP_ISSUER, SELF, SELF, locals.inactiveStaker.amount, locals.unstakeReceiver) >= 0)
+            {
+                state.mut().totalStakedQcapAmount -= locals.inactiveStaker.amount;
+                state.mut().numberOfStaker--;
+                state.mut().staker.set(locals._t, state.get().staker.get(state.get().numberOfStaker));
+                state.mut().stakerVotingActivity.set(locals._t, state.get().stakerVotingActivity.get(state.get().numberOfStaker));
+                state.mut().stakerVotingActivity.set(state.get().numberOfStaker, 0);
+                continue;
             }
             state.mut().stakerVotingActivity.set(locals._t, locals.votingActivity);
         }
