@@ -463,6 +463,17 @@ public:
         return output;
     }
 
+    QVAULT::getStakerVotingActivity_output getStakerVotingActivity(id address) const
+    {
+        QVAULT::getStakerVotingActivity_input input;
+        QVAULT::getStakerVotingActivity_output output;
+
+        input.address = address;
+
+        callFunction(QVAULT_CONTRACT_INDEX, 23, input, output);
+        return output;
+    }
+
     uint32 stake(const id& address, uint32 amount)
     {
         QVAULT::stake_input input;
@@ -944,4 +955,216 @@ TEST(TestContractQvault, testingAllProceduresAndFunctions)
     uint64 tmpAmount = numberOfPossessedShares(qcapAssetName, QVAULT_QCAP_ISSUER, stakers[3], stakers[3], QVAULT_CONTRACT_INDEX, QVAULT_CONTRACT_INDEX);
     QvaultV2.buyQcap(stakers[3], 100, 10000000);
     EXPECT_EQ(numberOfPossessedShares(qcapAssetName, QVAULT_QCAP_ISSUER, stakers[3], stakers[3], QVAULT_CONTRACT_INDEX, QVAULT_CONTRACT_INDEX), tmpAmount + 100);
+}
+
+// Issue QCAP, move the whole supply to the QVAULT contract (like on mainnet) and return the asset name
+static uint64 qvaultSetupQcap(ContractTestingQvault& qvault)
+{
+    const uint64 qcapAssetName = assetNameFromString("QCAP");
+    increaseEnergy(QVAULT_QCAP_ISSUER, QVAULT_ISSUE_ASSET_FEE + QVAULT_TOKEN_TRANSFER_FEE);
+    EXPECT_EQ(qvault.issueAsset(QVAULT_QCAP_ISSUER, qcapAssetName, QVAULT_QCAP_MAX_SUPPLY, 0, 0), QVAULT_QCAP_MAX_SUPPLY);
+    EXPECT_EQ(qvault.TransferShareOwnershipAndPossession(QVAULT_QCAP_ISSUER, qcapAssetName, QVAULT_QCAP_MAX_SUPPLY, QVAULT_QCAP_ISSUER, QVAULT_CONTRACT_ID), QVAULT_QCAP_MAX_SUPPLY);
+    return qcapAssetName;
+}
+
+// Give QCAP (managed by QVAULT) to the user and stake it
+static void qvaultGiveAndStake(ContractTestingQvault& qvault, uint64 qcapAssetName, const id& user, uint32 amount)
+{
+    increaseEnergy(user, QVAULT_UNSTAKE_FEE);
+    increaseEnergy(QVAULT_CONTRACT_ID, QVAULT_TOKEN_TRANSFER_FEE);
+    EXPECT_EQ(qvault.TransferShareOwnershipAndPossession(QVAULT_QCAP_ISSUER, qcapAssetName, amount, QVAULT_CONTRACT_ID, user), amount);
+    EXPECT_EQ(qvault.QXTransferShareManagementRights(QVAULT_QCAP_ISSUER, qcapAssetName, QVAULT_CONTRACT_INDEX, amount, user), amount);
+    EXPECT_EQ(qvault.stake(user, amount), QVAULT_SUCCESS);
+}
+
+static void qvaultNextEpoch(ContractTestingQvault& qvault)
+{
+    qvault.endEpoch();
+    system.epoch++;
+    qvault.beginEpoch();
+}
+
+// a proposal of this epoch, voted only by the given voters
+static void qvaultVotingEpoch(ContractTestingQvault& qvault, const id& proposer, const std::vector<id>& voters)
+{
+    increaseEnergy(proposer, QVAULT_PROPOSAL_FEE);
+    EXPECT_EQ(qvault.submitGP(proposer), QVAULT_SUCCESS);
+    const uint32 proposalId = qvault.getData().numberOfGP - 1;
+    for (const auto& voter : voters)
+    {
+        EXPECT_EQ(qvault.voteInProposal(voter, 0, 1, proposalId, 1), QVAULT_SUCCESS);
+    }
+}
+
+TEST(TestContractQvault, inactiveStakersAreUnstaked)
+{
+    system.epoch = 138;
+    ContractTestingQvault qvault;
+    const uint64 qcapAssetName = qvaultSetupQcap(qvault);
+
+    const id voter = id(101, 1, 1, 1);
+    const id sleeper = id(102, 1, 1, 1);
+    const id late = id(103, 1, 1, 1);
+    const id newcomer = id(104, 1, 1, 1);
+
+    // epoch 138: two stakers, no voting power yet
+    qvaultGiveAndStake(qvault, qcapAssetName, voter, 10000);
+    qvaultGiveAndStake(qvault, qcapAssetName, sleeper, 5000);
+    EXPECT_TRUE(qvault.getStakerVotingActivity(voter).isNewStaker);
+    EXPECT_EQ(qvault.getStakerVotingActivity(voter).maxMissedVotingEpochs, QVAULT_MAX_MISSED_VOTING_EPOCHS);
+    qvaultNextEpoch(qvault);
+    EXPECT_FALSE(qvault.getStakerVotingActivity(voter).isNewStaker);
+    EXPECT_EQ(qvault.getStakerVotingActivity(sleeper).missedVotingEpochs, 0);
+
+    // epoch 139: voting, the sleeper doesn't vote -> 1 missed
+    qvaultVotingEpoch(qvault, voter, { voter });
+    qvaultNextEpoch(qvault);
+    EXPECT_EQ(qvault.getStakerVotingActivity(voter).missedVotingEpochs, 0);
+    EXPECT_EQ(qvault.getStakerVotingActivity(sleeper).missedVotingEpochs, 1);
+    EXPECT_EQ(qvault.getStakedAmountAndVotingPower(sleeper).stakedAmount, 5000);
+
+    // epoch 140: no voting at all -> nothing changes; a new staker joins
+    qvaultGiveAndStake(qvault, qcapAssetName, late, 1000);
+    qvaultNextEpoch(qvault);
+    EXPECT_EQ(qvault.getStakerVotingActivity(sleeper).missedVotingEpochs, 1);
+    EXPECT_EQ(qvault.getStakerVotingActivity(late).missedVotingEpochs, 0);
+    EXPECT_FALSE(qvault.getStakerVotingActivity(late).isNewStaker);
+
+    // epoch 141: voting again, the sleeper doesn't vote -> 2 missed, still staked;
+    // a staker joining in this epoch has no voting power and isn't counted
+    qvaultVotingEpoch(qvault, voter, { voter });
+    qvaultGiveAndStake(qvault, qcapAssetName, newcomer, 2000);
+    qvaultNextEpoch(qvault);
+    EXPECT_EQ(qvault.getStakerVotingActivity(sleeper).missedVotingEpochs, 2);
+    EXPECT_EQ(qvault.getStakedAmountAndVotingPower(sleeper).stakedAmount, 5000);
+    EXPECT_EQ(qvault.getStakerVotingActivity(late).missedVotingEpochs, 1);
+    EXPECT_EQ(qvault.getStakerVotingActivity(newcomer).missedVotingEpochs, 0);
+    EXPECT_FALSE(qvault.getStakerVotingActivity(newcomer).isNewStaker);
+
+    // epoch 142: the sleeper misses the 3rd voting epoch in a row -> unstaked at the end of the epoch;
+    // the late staker votes -> counter reset
+    qvaultVotingEpoch(qvault, voter, { voter, late, newcomer });
+    const int64_t sleeperBalance = getBalance(sleeper);
+    qvaultNextEpoch(qvault);
+
+    EXPECT_EQ(qvault.getStakerVotingActivity(sleeper).returnCode, QVAULT_NOT_STAKER);
+    EXPECT_EQ(qvault.getStakedAmountAndVotingPower(sleeper).stakedAmount, 0);
+    EXPECT_EQ(qvault.getStakedAmountAndVotingPower(sleeper).votingPower, 0);
+    EXPECT_EQ(numberOfPossessedShares(qcapAssetName, QVAULT_QCAP_ISSUER, sleeper, sleeper, QVAULT_CONTRACT_INDEX, QVAULT_CONTRACT_INDEX), 5000);
+    EXPECT_EQ(getBalance(sleeper), sleeperBalance);   // no unstake fee
+    EXPECT_EQ(qvault.getStakerVotingActivity(late).missedVotingEpochs, 0);
+    auto data = qvault.getData();
+    EXPECT_EQ(data.totalStakedQcapAmount, 10000 + 1000 + 2000);
+    EXPECT_EQ(data.totalVotingPower, 10000 + 1000 + 2000);
+    EXPECT_EQ(data.numberOfStaker, 3);
+
+    // epochs 143 and 144: the late staker misses two voting epochs (1-2 weeks of absence) -> still staked
+    qvaultVotingEpoch(qvault, voter, { voter, newcomer });
+    qvaultNextEpoch(qvault);
+    qvaultVotingEpoch(qvault, voter, { voter, newcomer });
+    qvaultNextEpoch(qvault);
+    EXPECT_EQ(qvault.getStakerVotingActivity(late).missedVotingEpochs, 2);
+    EXPECT_EQ(qvault.getStakedAmountAndVotingPower(late).stakedAmount, 1000);
+    EXPECT_EQ(qvault.getStakerVotingActivity(voter).missedVotingEpochs, 0);
+    EXPECT_EQ(qvault.getStakerVotingActivity(newcomer).missedVotingEpochs, 0);
+
+    // the unstaked QCAP can be staked again as usual
+    EXPECT_EQ(qvault.stake(sleeper, 5000), QVAULT_SUCCESS);
+    EXPECT_TRUE(qvault.getStakerVotingActivity(sleeper).isNewStaker);
+    EXPECT_EQ(qvault.getData().totalStakedQcapAmount, 10000 + 1000 + 2000 + 5000);
+}
+
+TEST(TestContractQvault, inactivityCounterMovesWithStakerOnUnstake)
+{
+    system.epoch = 138;
+    ContractTestingQvault qvault;
+    const uint64 qcapAssetName = qvaultSetupQcap(qvault);
+
+    const id voter = id(201, 1, 1, 1);
+    const id leaving = id(202, 1, 1, 1);
+    const id last = id(203, 1, 1, 1);
+    qvaultGiveAndStake(qvault, qcapAssetName, voter, 10000);
+    qvaultGiveAndStake(qvault, qcapAssetName, leaving, 3000);
+    qvaultGiveAndStake(qvault, qcapAssetName, last, 4000);
+    qvaultNextEpoch(qvault);
+
+    // epoch 139: only the voter votes
+    qvaultVotingEpoch(qvault, voter, { voter });
+    qvaultNextEpoch(qvault);
+    EXPECT_EQ(qvault.getStakerVotingActivity(leaving).missedVotingEpochs, 1);
+    EXPECT_EQ(qvault.getStakerVotingActivity(last).missedVotingEpochs, 1);
+
+    // epoch 140: "leaving" unstakes everything, the last staker takes its slot and keeps its counter
+    increaseEnergy(leaving, QVAULT_UNSTAKE_FEE);
+    EXPECT_EQ(qvault.unStake(leaving, 3000), QVAULT_SUCCESS);
+    EXPECT_EQ(qvault.getStakerVotingActivity(leaving).returnCode, QVAULT_NOT_STAKER);
+    EXPECT_EQ(qvault.getStakerVotingActivity(last).missedVotingEpochs, 1);
+    EXPECT_EQ(qvault.getState()->stakerVotingActivity.get(2), 0);  // freed slot is cleared
+    qvaultNextEpoch(qvault);
+
+    // epoch 141: the last staker misses again -> 2, still staked
+    qvaultVotingEpoch(qvault, voter, { voter });
+    qvaultNextEpoch(qvault);
+    EXPECT_EQ(qvault.getStakerVotingActivity(last).missedVotingEpochs, 2);
+
+    // epoch 142: 3rd missed voting epoch -> unstaked
+    qvaultVotingEpoch(qvault, voter, { voter });
+    qvaultNextEpoch(qvault);
+    EXPECT_EQ(qvault.getStakerVotingActivity(last).returnCode, QVAULT_NOT_STAKER);
+    EXPECT_EQ(numberOfPossessedShares(qcapAssetName, QVAULT_QCAP_ISSUER, last, last, QVAULT_CONTRACT_INDEX, QVAULT_CONTRACT_INDEX), 4000);
+    EXPECT_EQ(qvault.getData().numberOfStaker, 1);
+    EXPECT_EQ(qvault.getData().totalStakedQcapAmount, 10000);
+    EXPECT_EQ(qvault.getStakerVotingActivity(voter).missedVotingEpochs, 0);
+}
+
+TEST(TestContractQvault, inactiveStakerStaysIfQcapCantBeReturned)
+{
+    system.epoch = 138;
+    ContractTestingQvault qvault;
+    const uint64 qcapAssetName = qvaultSetupQcap(qvault);
+
+    const id voter = id(301, 1, 1, 1);
+    const id sleeper = id(302, 1, 1, 1);
+    qvaultGiveAndStake(qvault, qcapAssetName, voter, 10000);
+    qvaultGiveAndStake(qvault, qcapAssetName, sleeper, 5000);
+    qvaultNextEpoch(qvault);
+
+    // simulate a broken state: the contract holds less QCAP (managed by QVAULT) than the sleeper has staked
+    auto* state = qvault.getState();
+    sint32 sleeperIndex = -1;
+    for (sint32 i = 0; i < (sint32)state->numberOfStaker; i++)
+    {
+        if (state->staker.get(i).stakerAddress == sleeper)
+        {
+            sleeperIndex = i;
+        }
+    }
+    ASSERT_GE(sleeperIndex, 0);
+    QVAULT::stakingInfo broken = state->staker.get(sleeperIndex);
+    broken.amount = 1000000;
+    state->staker.set(sleeperIndex, broken);
+    state->totalStakedQcapAmount += 1000000 - 5000;
+
+    // more voting epochs without a vote than the limit: the transfer fails, the staker stays and the counter stays at the limit
+    for (int i = 0; i < QVAULT_MAX_MISSED_VOTING_EPOCHS + 2; i++)
+    {
+        qvaultVotingEpoch(qvault, voter, { voter });
+        qvaultNextEpoch(qvault);
+    }
+    EXPECT_EQ(qvault.getStakerVotingActivity(sleeper).returnCode, QVAULT_SUCCESS);
+    EXPECT_EQ(qvault.getStakerVotingActivity(sleeper).missedVotingEpochs, QVAULT_MAX_MISSED_VOTING_EPOCHS);
+    EXPECT_FALSE(qvault.getStakerVotingActivity(sleeper).isNewStaker);
+    EXPECT_EQ(qvault.getStakedAmountAndVotingPower(sleeper).stakedAmount, 1000000);
+    EXPECT_EQ(qvault.getData().totalStakedQcapAmount, 10000 + 1000000);
+    EXPECT_EQ(numberOfPossessedShares(qcapAssetName, QVAULT_QCAP_ISSUER, sleeper, sleeper, QVAULT_CONTRACT_INDEX, QVAULT_CONTRACT_INDEX), 0);
+
+    // state repaired: unstaked in the next epoch with proposals
+    broken.amount = 5000;
+    state->staker.set(sleeperIndex, broken);
+    state->totalStakedQcapAmount -= 1000000 - 5000;
+    qvaultVotingEpoch(qvault, voter, { voter });
+    qvaultNextEpoch(qvault);
+    EXPECT_EQ(qvault.getStakerVotingActivity(sleeper).returnCode, QVAULT_NOT_STAKER);
+    EXPECT_EQ(numberOfPossessedShares(qcapAssetName, QVAULT_QCAP_ISSUER, sleeper, sleeper, QVAULT_CONTRACT_INDEX, QVAULT_CONTRACT_INDEX), 5000);
+    EXPECT_EQ(qvault.getData().totalStakedQcapAmount, 10000);
 }
