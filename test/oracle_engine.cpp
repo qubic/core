@@ -231,6 +231,60 @@ struct OracleEngineWithInitAndDeinit : public OracleEngine
 		EXPECT_EQ(expectedContracts.size(), 0);
 	}
 
+	std::vector<uint8_t> getSubscriptionStateBytes() const
+	{
+		std::vector<uint8_t> bytes((const uint8_t*)subscriptions, (const uint8_t*)(subscriptions + usedSubscriptionSlots));
+		bytes.insert(bytes.end(), (const uint8_t*)subscribers, (const uint8_t*)(subscribers + usedSubscriberSlots));
+		return bytes;
+	}
+
+	unsigned int pendingQueryCountBeforeLimit = 0;
+
+	void setPendingQueryLimitReached(bool reached)
+	{
+		if (reached)
+		{
+			pendingQueryCountBeforeLimit = pendingQueryIndices.numValues;
+			while (pendingQueryIndices.add(UINT32_MAX)) {}
+		}
+		else
+		{
+			pendingQueryIndices.numValues = pendingQueryCountBeforeLimit;
+		}
+	}
+
+	bool hasSubscriptionQueryWithoutSubscribers() const
+	{
+		for (uint32_t i = 0; i < oracleQueryCount; ++i)
+			if (queries[i].type == ORACLE_QUERY_TYPE_CONTRACT_SUBSCRIPTION && !queries[i].typeVar.subscription.subscriberCount)
+				return true;
+		return false;
+	}
+
+	void setSubscriberCountOfQuery(uint32_t queryIndex, uint16_t subscriberCount)
+	{
+		queries[queryIndex].typeVar.subscription.subscriberCount = subscriberCount;
+	}
+
+	void delaySubscriber(int32_t subscriberIdx, int minutes)
+	{
+		EXPECT_TRUE(subscribers[subscriberIdx].nextQueryTimestamp.add(0, 0, 0, 0, minutes, 0));
+	}
+
+	void setSubscriberCountOfSubscription(int32_t subscriptionId, uint16_t subscriberCount)
+	{
+		subscriptions[subscriptionId].subscriberCount = subscriberCount;
+	}
+
+	QPI::DateAndTime getSubscriptionNextQueryTimestamp(int32_t subscriptionId) const
+	{
+		return subscriptions[subscriptionId].nextQueryTimestamp;
+	}
+
+	unsigned int getScheduledSubscriptionCount() const
+	{
+		return nextSubscriptionIdQueue.size();
+	}
 };
 
 static void dummyNotificationProc(const QPI::QpiContextProcedureCall&, void* state, void* input, void* output, void* locals)
@@ -1850,6 +1904,134 @@ TEST(OracleEngine, Subscription)
 	EXPECT_EQ(oracleEngine.getFinishedUserQuery(), nullptr);
 
 	oracleEngine.checkStateConsistencyWithAssert();
+}
+
+TEST(OracleEngine, SubscriptionQueryRetriedIfQueryCannotStart)
+{
+	OracleEngineTest test;
+	OracleEngineWithInitAndDeinit oracleEngine(broadcastedComputors.computors.publicKeys, 0, 676);
+
+	QPI::uint16 interfaceIndex = OI::Price::oracleInterfaceIndex;
+	OI::Price::OracleQuery priceQuery;
+	priceQuery.currency1 = QPI::id(QPI::Ch::B, QPI::Ch::T, QPI::Ch::C, 0, 0);
+	priceQuery.currency2 = QPI::id(QPI::Ch::U, QPI::Ch::S, QPI::Ch::D, QPI::Ch::T, 0);
+	priceQuery.oracle = OI::Price::getBinanceOracleId();
+	const QPI::uint32 notificationProcId = 12345;
+
+	// subscription for QX (each minute) and QEARN (each 2 minutes), both due now
+	auto t0 = QPI::DateAndTime::now();
+	int32_t subscriptionId = oracleEngine.startContractSubscription(QX_CONTRACT_INDEX, interfaceIndex, &priceQuery, sizeof(priceQuery),
+		60000, notificationProcId, offsetof(OI::Price::OracleQuery, timestamp));
+	EXPECT_EQ(subscriptionId, 0);
+	EXPECT_EQ(subscriptionId, oracleEngine.startContractSubscription(QEARN_CONTRACT_INDEX, interfaceIndex, &priceQuery, sizeof(priceQuery),
+		2 * 60000, notificationProcId, offsetof(OI::Price::OracleQuery, timestamp)));
+
+	// query cannot be started while the limit of simultaneous queries is reached -> subscription unchanged
+	const std::vector<uint8_t> subscriptionStateBefore = oracleEngine.getSubscriptionStateBytes();
+	oracleEngine.setPendingQueryLimitReached(true);
+	oracleEngine.generateSubscriptionQueries();
+	advanceTimeAndTick(500);
+	oracleEngine.generateSubscriptionQueries();
+	EXPECT_EQ(oracleEngine.getQueryCount(), 0);
+	EXPECT_EQ(oracleEngine.getSubscriptionStateBytes(), subscriptionStateBefore);
+
+	// query for all due subscribers is generated as soon as it can be started
+	oracleEngine.setPendingQueryLimitReached(false);
+	advanceTimeAndTick(500);
+	oracleEngine.generateSubscriptionQueries();
+	EXPECT_EQ(oracleEngine.getQueryCount(), 1);
+	oracleEngine.expectPriceSubscriptionQuery(0, t0, subscriptionId, { QX_CONTRACT_INDEX, QEARN_CONTRACT_INDEX }, priceQuery);
+	oracleEngine.printSubscription(subscriptionId);
+
+	// regular schedule continues
+	advanceTimeAndTick(59000);
+	oracleEngine.generateSubscriptionQueries();
+	EXPECT_EQ(oracleEngine.getQueryCount(), 2);
+	oracleEngine.expectPriceSubscriptionQuery(1, t0 + 1, subscriptionId, { QX_CONTRACT_INDEX }, priceQuery);
+	EXPECT_FALSE(oracleEngine.hasSubscriptionQueryWithoutSubscribers());
+}
+
+TEST(OracleEngine, SubscriptionQueryWithoutSubscribersSkippedInNotifications)
+{
+	OracleEngineTest test;
+	OracleEngineWithInitAndDeinit oracleEngine(broadcastedComputors.computors.publicKeys, 0, 676);
+
+	QPI::uint16 interfaceIndex = OI::Price::oracleInterfaceIndex;
+	OI::Price::OracleQuery priceQuery0;
+	priceQuery0.currency1 = QPI::id(QPI::Ch::B, QPI::Ch::T, QPI::Ch::C, 0, 0);
+	priceQuery0.currency2 = QPI::id(QPI::Ch::U, QPI::Ch::S, QPI::Ch::D, QPI::Ch::T, 0);
+	priceQuery0.oracle = OI::Price::getBinanceOracleId();
+	OI::Price::OracleQuery priceQuery1 = priceQuery0;
+	priceQuery1.oracle = OI::Price::getGateOracleId();
+	const QPI::uint32 notificationProcId = 12345;
+
+	// query 0 of subscription 0
+	int32_t subscriptionId0 = oracleEngine.startContractSubscription(QX_CONTRACT_INDEX, interfaceIndex, &priceQuery0, sizeof(priceQuery0),
+		60000, notificationProcId, offsetof(OI::Price::OracleQuery, timestamp));
+	EXPECT_EQ(subscriptionId0, 0);
+	oracleEngine.generateSubscriptionQueries();
+	EXPECT_EQ(oracleEngine.getQueryCount(), 1);
+
+	// query 1 of subscription 1
+	advanceTimeAndTick(500);
+	int32_t subscriptionId1 = oracleEngine.startContractSubscription(QEARN_CONTRACT_INDEX, interfaceIndex, &priceQuery1, sizeof(priceQuery1),
+		60000, notificationProcId, offsetof(OI::Price::OracleQuery, timestamp));
+	EXPECT_EQ(subscriptionId1, 1);
+	oracleEngine.generateSubscriptionQueries();
+	EXPECT_EQ(oracleEngine.getQueryCount(), 2);
+	const int64_t qid1 = oracleEngine.expectPriceSubscriptionQuery(1, QPI::DateAndTime::now(), subscriptionId1,
+		{ QEARN_CONTRACT_INDEX }, priceQuery1);
+
+	// query 0 without subscribers is dropped, query 1 is notified normally
+	oracleEngine.setSubscriberCountOfQuery(0, 0);
+	advanceTimeAndTick(61000);
+	oracleEngine.processTimeouts();
+	oracleEngine.expectPriceNotifications({ QEARN_CONTRACT_INDEX }, notificationProcId, qid1, ORACLE_QUERY_STATUS_TIMEOUT, subscriptionId1);
+	EXPECT_EQ(oracleEngine.getNotification(), nullptr);
+}
+
+TEST(OracleEngine, SubscriptionScheduleResyncedWithSubscribers)
+{
+	OracleEngineTest test;
+	OracleEngineWithInitAndDeinit oracleEngine(broadcastedComputors.computors.publicKeys, 0, 676);
+
+	QPI::uint16 interfaceIndex = OI::Price::oracleInterfaceIndex;
+	OI::Price::OracleQuery priceQuery0;
+	priceQuery0.currency1 = QPI::id(QPI::Ch::B, QPI::Ch::T, QPI::Ch::C, 0, 0);
+	priceQuery0.currency2 = QPI::id(QPI::Ch::U, QPI::Ch::S, QPI::Ch::D, QPI::Ch::T, 0);
+	priceQuery0.oracle = OI::Price::getBinanceOracleId();
+	OI::Price::OracleQuery priceQuery1 = priceQuery0;
+	priceQuery1.oracle = OI::Price::getGateOracleId();
+	const QPI::uint32 notificationProcId = 12345;
+
+	// subscriber already advanced while the subscription schedule still points to the old time
+	auto t0 = QPI::DateAndTime::now();
+	int32_t subscriptionId0 = oracleEngine.startContractSubscription(QX_CONTRACT_INDEX, interfaceIndex, &priceQuery0, sizeof(priceQuery0),
+		60000, notificationProcId, offsetof(OI::Price::OracleQuery, timestamp));
+	EXPECT_EQ(subscriptionId0, 0);
+	oracleEngine.delaySubscriber(0, 1);
+
+	// no query without subscribers, schedule follows the subscriber
+	oracleEngine.generateSubscriptionQueries();
+	EXPECT_EQ(oracleEngine.getQueryCount(), 0);
+	EXPECT_EQ(oracleEngine.getSubscriptionNextQueryTimestamp(subscriptionId0), t0 + 1);
+	advanceTimeAndTick(60000);
+	oracleEngine.generateSubscriptionQueries();
+	EXPECT_EQ(oracleEngine.getQueryCount(), 1);
+	oracleEngine.expectPriceSubscriptionQuery(0, t0 + 1, subscriptionId0, { QX_CONTRACT_INDEX }, priceQuery0);
+	EXPECT_FALSE(oracleEngine.hasSubscriptionQueryWithoutSubscribers());
+
+	// subscription without subscribers is removed from the schedule
+	int32_t subscriptionId1 = oracleEngine.startContractSubscription(QEARN_CONTRACT_INDEX, interfaceIndex, &priceQuery1, sizeof(priceQuery1),
+		60000, notificationProcId, offsetof(OI::Price::OracleQuery, timestamp));
+	EXPECT_EQ(subscriptionId1, 1);
+	EXPECT_EQ(oracleEngine.getScheduledSubscriptionCount(), 2);
+	oracleEngine.setSubscriberCountOfSubscription(subscriptionId1, 0);
+	oracleEngine.generateSubscriptionQueries();
+	EXPECT_EQ(oracleEngine.getQueryCount(), 1);
+	EXPECT_EQ(oracleEngine.getScheduledSubscriptionCount(), 1);
+	EXPECT_FALSE(oracleEngine.getSubscriptionNextQueryTimestamp(subscriptionId1).isValid());
+	EXPECT_FALSE(oracleEngine.hasSubscriptionQueryWithoutSubscribers());
 }
 
 TEST(OracleEngine, FindFirstQueryIndexOfTick)
