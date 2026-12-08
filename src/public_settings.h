@@ -134,13 +134,14 @@ static constexpr unsigned int BPP9000_ADVANCE_THRESHOLD = 3504;
 static constexpr unsigned int BPP9000_SOLUTION_THRESHOLD_DEFAULT = 4350;
 
 // Prediction phase. Only a solution with at most this many errors in its frame answers; the first one qualifies the identity.
-static constexpr unsigned int BPP9000_PREDICTION_THRESHOLD = 3504;
+// 8760 is the whole frame: every accepted solution answers.
+static constexpr unsigned int BPP9000_PREDICTION_THRESHOLD = 8760;
 // The epoch switches to the prediction ranking when this many computors have qualified ...
 static constexpr unsigned int BPP9000_PREDICTION_SWITCH_COMPUTORS = 1;
 // ... unless fewer than this many hours of the epoch are left.
 static constexpr unsigned int BPP9000_PREDICTION_SWITCH_CLOSE_HOURS = 24;
-// A solution answers an hour if it is executed at least this long before the hour.
-static constexpr unsigned int BPP9000_PREDICTION_DEADLINE_SEC = 51 * 60;
+// A solution answers an hour if it is executed more than this long before the hour.
+static constexpr unsigned int BPP9000_PREDICTION_DEADLINE_SEC = 60 * 60;
 // An identity is ranked by its prediction accuracy once it answered this many hours correctly.
 static constexpr unsigned int BPP9000_PREDICTION_MIN_CORRECT = 50;
 

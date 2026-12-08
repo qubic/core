@@ -26,10 +26,10 @@ enough counted hours the identity is ranked by its **accuracy**.
 
 | Rule | Result | Section |
 |------|--------|---------|
-| Only an accepted solution with `error <= BPP9000_PREDICTION_THRESHOLD` (3504) in its frame, at any shift, **answers**. An identity **qualifies** with its first one. | only a qualified identity takes part in the prediction; a root child or any other solution above the threshold changes no answer | 2.4a |
+| Only an accepted solution with `error <= BPP9000_PREDICTION_THRESHOLD` (8760, the whole frame, so every accepted solution) in its frame, at any shift, **answers**. An identity **qualifies** with its first one. | only a qualified identity takes part in the prediction | 2.4a |
 | The epoch **switches** when `BPP9000_PREDICTION_SWITCH_COMPUTORS` (1) computor has qualified, unless 24 hours or less of the epoch are left. | without a switch the epoch stays in training | 2.4a |
 | After the switch the **last accepted** solution of an identity that is within the threshold gives its answers, also when it is weaker than an earlier one. | the answers of every hour that is still open are replaced | 2.4a |
-| A solution answers hour `H` only if it is executed at least `BPP9000_PREDICTION_DEADLINE_SEC` (3060 s, 51 minutes) before `H`. | a later solution is valid but answers only the hours after `H` | 2.4a |
+| A solution answers hour `H` only if it is executed more than `BPP9000_PREDICTION_DEADLINE_SEC` (3600 s, 60 minutes) before `H`: for 11:00, at 09:59:59.999 at the latest. | a later solution is valid but answers only the hours after `H` | 2.4a |
 | An identity with `BPP9000_PREDICTION_MIN_CORRECT` (50) correct hours is ranked by its **accuracy**: correct hours / counted hours. | it ranks above every identity that is not ranked by accuracy; those stay ranked as in training | 2.4a |
 
 **What a miner or pool has to change**
@@ -395,9 +395,8 @@ An epoch has two phases. It starts in **training**, where an identity is ranked 
 rules of section 2.4 are the same in both phases.
 
 **Qualifying.** An identity qualifies with a solution that is accepted, has a matching claimed score,
-and has `error <= BPP9000_PREDICTION_THRESHOLD` in its own frame. The shift does not matter: a solution
-at `shift >= 1` with more errors than the threshold does not qualify. Computors and candidates can
-qualify.
+and has `error <= BPP9000_PREDICTION_THRESHOLD` in its own frame, at any shift. The threshold is 8760,
+the whole frame, so every such solution qualifies its identity. Computors and candidates can qualify.
 
 **The switch.** The epoch switches in the tick in which the first current computor qualifies
 (`BPP9000_PREDICTION_SWITCH_COMPUTORS` = 1); a candidate that qualifies earlier does not switch it. Every
@@ -419,12 +418,10 @@ frame.
 
 **Which network answers.** Before the switch the node keeps the answers of the identity's best-rated
 network. After the switch every accepted solution of the identity with a matching claimed score
-replaces them, also a weaker one, and also a `ValidNotStored` one. In both phases a solution with
-`error > BPP9000_PREDICTION_THRESHOLD` in its frame never answers: it is ranked and refunded like any
-other accepted solution, and the identity keeps the answers it has. An identity that publishes nothing
+replaces them, also a weaker one, and also a `ValidNotStored` one. An identity that publishes nothing
 keeps the answers it has.
 
-**The deadline.** A solution answers hour `H` only if the tick that executes it has a time not later
+**The deadline.** A solution answers hour `H` only if the tick that executes it has a time earlier
 than `H` minus `BPP9000_PREDICTION_DEADLINE_SEC`. That time is the later of the tick's own time and
 the timestamp in the tick's `TickData`. A solution executed later is still valid; it keeps the answer
 the identity already has for `H` and replaces only the answers of the later hours. After its deadline
@@ -457,16 +454,17 @@ of its identity; it only changes the answers for the hours that are still open. 
 the ranking as before.
 
 ```
-example with the deadline at 51 minutes, predicted hour 16:00 UTC
+example with the deadline at 60 minutes, predicted hour 16:00 UTC
 
-15:00      price that the target of 16:00 is compared with
-~15:05     the 15:00 price is stored (section 2.3a)
-15:09:00   deadline: last time a solution can still answer 16:00
-16:00      the predicted price
-~16:05     the 16:00 price is stored; every identity that takes part gets the hour as correct or wrong
+14:59:59.999   last time a solution can still answer 16:00
+15:00:00.000   deadline: 16:00 is closed; price that the target of 16:00 is compared with
+~15:05         the 15:00 price is stored (section 2.3a)
+16:00          the predicted price
+~16:05         the 16:00 price is stored; every identity that takes part gets the hour as correct or wrong
 ```
 
-A solution is graded on the 15:00 price only if its anchor tick is after the tick that stored it.
+The whole move from 15:00 to 16:00 happens after the deadline. A solution that answers 16:00 is
+executed before the 15:00 price is stored, so it is graded on the prices up to 14:00 at most.
 
 **Consensus.** The prediction state is folded into `resourceTestingDigest` in the switch tick and
 after every counted hour. A node that switches or counts differently differs from the network in its

@@ -62,10 +62,19 @@ static void qualifyComputors(PredictionPhase& phase, unsigned int first, unsigne
 TEST(TestPredictionPhase, DeadlineIsTheLastInstantForTheHour)
 {
     const unsigned int hour = EPOCH_HOUR + 10;
-    EXPECT_EQ(PredictionPhase::deadlineMs(hour), msAt(hour) - PREDICTION_DEADLINE_MS);
+    EXPECT_EQ(PredictionPhase::deadlineMs(hour), msAt(hour) - PREDICTION_DEADLINE_MS - 1);
     EXPECT_EQ(PredictionPhase::firstOpenHourAt(PredictionPhase::deadlineMs(hour)), hour);
     EXPECT_EQ(PredictionPhase::firstOpenHourAt(PredictionPhase::deadlineMs(hour) + 1), hour + 1);
     EXPECT_EQ(PredictionPhase::firstOpenHourAt(PredictionPhase::deadlineMs(hour) - 1), hour);
+}
+
+TEST(TestPredictionPhase, DeadlineAtOneHourClosesAtTheStartOfTheHourBefore)
+{
+    // Predicted hour 11:00: 09:59:59.999 still answers it, 10:00:00.000 is too late.
+    const unsigned int hour = EPOCH_HOUR + 11;
+    EXPECT_EQ(BPP9000_PREDICTION_DEADLINE_SEC, BTC_FEED_PERIOD_SEC);
+    EXPECT_EQ(PredictionPhase::firstOpenHourAt(msAt(hour - 1) - 1), hour);
+    EXPECT_EQ(PredictionPhase::firstOpenHourAt(msAt(hour - 1)), hour + 1);
 }
 
 TEST(TestPredictionPhase, QualifyingNeedsTheThreshold)
@@ -199,7 +208,6 @@ TEST(TestPredictionPhase, ASolutionAboveTheThresholdNeverAnswers)
 
     // After the switch: neither a first-frame solution nor a later-frame one above the threshold answers.
     EXPECT_FALSE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_THRESHOLD + 1, 0)));
-    EXPECT_FALSE(phase->needsAnswers(id, rating(BPP9000_SOLUTION_THRESHOLD_DEFAULT, 0)));
     EXPECT_FALSE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_THRESHOLD + 1, 9)));
     EXPECT_FALSE(phase->needsAnswers(id, rating(score_engine::Rating::INVALID_ERROR, 0)));
     EXPECT_TRUE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_THRESHOLD, 0)));

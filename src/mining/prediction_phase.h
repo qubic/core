@@ -4,7 +4,7 @@
 // answers; an identity qualifies with its first one. Once BPP9000_PREDICTION_SWITCH_COMPUTORS computors have
 // qualified, the hours a qualified identity's network answers right are counted, and with enough counted hours
 // the identity is ranked by its accuracy.
-// A solution executed at least BPP9000_PREDICTION_DEADLINE_SEC before an hour answers that hour and the later ones.
+// A solution executed more than BPP9000_PREDICTION_DEADLINE_SEC before an hour answers that hour and the later ones.
 
 #include "platform/m256.h"
 #include "platform/memory.h"
@@ -105,13 +105,13 @@ struct PredictionPhase
     // Last instant a solution may be executed at to answer the hour.
     static long long deadlineMs(unsigned int hour)
     {
-        return (long long)hour * PREDICTION_MS_PER_HOUR - PREDICTION_DEADLINE_MS;
+        return (long long)hour * PREDICTION_MS_PER_HOUR - PREDICTION_DEADLINE_MS - 1;
     }
 
     // First hour a solution executed at nowMs answers.
     static unsigned int firstOpenHourAt(long long nowMs)
     {
-        return (unsigned int)((nowMs + PREDICTION_DEADLINE_MS + PREDICTION_MS_PER_HOUR - 1) / PREDICTION_MS_PER_HOUR);
+        return (unsigned int)((nowMs + PREDICTION_DEADLINE_MS) / PREDICTION_MS_PER_HOUR + 1);
     }
 
     int find(const m256i& publicKey) const
