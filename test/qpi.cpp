@@ -2387,3 +2387,91 @@ TEST(TestCoreQPI, ProposalVotingV1shareholderWithoutScalarVoteSupport)
 {
     testProposalVotingShareholdersV1<false>();
 }
+
+template <bool supportScalarVotes>
+void testProposalVotingShareholdersMultiVoteCountBound()
+{
+    ContractTesting test;
+    test.initEmptyUniverse();
+
+    system.tick = 123456789;
+    system.epoch = 12345;
+    initComputors(0);
+
+    typedef QPI::ProposalAndVotingByShareholders<6, MSVAULT_ASSET_NAME> ProposerAndVoterHandling;
+
+    QpiContextUserProcedureCall qpi(0, QPI::id(1, 2, 3, 4), 123);
+    auto* pv = new QPI::ProposalVoting<
+        ProposerAndVoterHandling,
+        QPI::ProposalDataV1<supportScalarVotes>>;
+    QPI::setMemory(*pv, 0);
+
+    std::vector<std::pair<id, unsigned int>> shareholderShares{
+        {id(100, 20, 3, 4), 200},
+        {id(0, 0, 0, 3), 100},
+        {id(0, 0, 0, 2), 250},
+        {id(0, 0, 0, 1), 50},
+        {id(10, 20, 3, 4), 10},
+        {id(10, 20, 2, 1), 54},
+        {id(10, 20, 3, 1), 12},
+    };
+    issueContractShares(MSVAULT_CONTRACT_INDEX, shareholderShares);
+
+    QPI::ProposalDataV1<supportScalarVotes> proposal;
+    proposal.url.set(0, 0);
+    proposal.epoch = qpi.epoch();
+    proposal.type = QPI::ProposalTypes::YesNo;
+    setProposalWithSuccessCheck(qpi, pv, shareholderShares[0].first, proposal);
+
+    // all shareholders vote 1
+    for (size_t i = 0; i < shareholderShares.size(); ++i)
+        voteWithValidVoterMultiVote<true>(qpi, *pv, shareholderShares[i].first, 0, QPI::ProposalTypes::YesNo, qpi.tick(), 1);
+
+    // voter owning the first vote slots, so that its range is followed by other shareholders' slots
+    const id voter = qpi(*pv).voterId(0);
+    const uint32 voterCount = qpi(*pv).voteCount(0);
+    ASSERT_GE(voterCount, 2u);
+    ASSERT_LT(voterCount, pv->maxVotes);
+
+    auto expectOtherVotesUnchanged = [&]()
+    {
+        QPI::ProposalSingleVoteDataV1 singleVote;
+        for (QPI::uint32 i = voterCount; i < pv->maxVotes; ++i)
+        {
+            EXPECT_TRUE(qpi(*pv).getVote(0, i, singleVote));
+            EXPECT_EQ(singleVote.voteValue, 1);
+        }
+    };
+
+    // fail: counts whose uint32 sum wraps around to a value <= voterCount
+    voteWithValidVoterMultiVote<false>(qpi, *pv, voter, 0, QPI::ProposalTypes::YesNo, qpi.tick(),
+        0, pv->maxVotes, 0, 0xffffffffu - pv->maxVotes + 2);
+    expectOtherVotesUnchanged();
+    voteWithValidVoterMultiVote<false>(qpi, *pv, voter, 0, QPI::ProposalTypes::YesNo, qpi.tick(),
+        0, voterCount + 1, 1, 0xffffffffu, 0, 0xffffffffu);
+    expectOtherVotesUnchanged();
+
+    // fail: one vote more than allowed
+    voteWithValidVoterMultiVote<false>(qpi, *pv, voter, 0, QPI::ProposalTypes::YesNo, qpi.tick(),
+        0, voterCount, 1, 1);
+    expectOtherVotesUnchanged();
+
+    // okay: counts summing exactly to the voter's vote count
+    voteWithValidVoterMultiVote<true>(qpi, *pv, voter, 0, QPI::ProposalTypes::YesNo, qpi.tick(),
+        0, voterCount - 1, 1, 1);
+    expectOtherVotesUnchanged();
+
+    QPI::ProposalSummarizedVotingDataV1 votingSummaryReturned;
+    EXPECT_TRUE(qpi(*pv).getVotingSummary(0, votingSummaryReturned));
+    EXPECT_EQ(votingSummaryReturned.totalVotesCasted, pv->maxVotes);
+    EXPECT_EQ(votingSummaryReturned.optionVoteCount.get(0), voterCount - 1);
+    EXPECT_EQ(votingSummaryReturned.optionVoteCount.get(1), pv->maxVotes - voterCount + 1);
+
+    delete pv;
+}
+
+TEST(TestCoreQPI, ProposalVotingV1shareholderMultiVoteCountBound)
+{
+    testProposalVotingShareholdersMultiVoteCountBound<true>();
+    testProposalVotingShareholdersMultiVoteCountBound<false>();
+}

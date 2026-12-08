@@ -699,14 +699,15 @@ namespace QPI
 		unsigned int voteCountTotal = pv.proposersAndVoters.getVoteCount(qpi, voteIndexBegin, vote.proposalIndex);
 		ASSERT(voteCountTotal >= 1);
 
-		// Get count of votes sent
+		// Get count of votes sent, rejecting more votes than allowed (checked per summand to avoid wrap-around)
 		unsigned int voteCountSent = 0;
 		for (unsigned int i = 0; i < vote.voteCounts.capacity(); ++i)
-			voteCountSent += vote.voteCounts.get(i);
-
-		// Sent more votes than allowed?
-		if (voteCountSent > voteCountTotal)
-			return false;
+		{
+			const uint32 voteCount = vote.voteCounts.get(i);
+			if (voteCount > voteCountTotal - voteCountSent)
+				return false;
+			voteCountSent += voteCount;
+		}
 
 		// Set all votes up to total vote count (votes not sent are set to invalid)
 		unsigned int voteIndex = voteIndexBegin;
@@ -735,7 +736,7 @@ namespace QPI
 		{
 			sint64 voteValue = vote.voteValues.get(i);
 			uint32 voteCount = vote.voteCounts.get(i);
-			for (unsigned int j = 0; j < voteCount; ++j)
+			for (unsigned int j = 0; j < voteCount && voteIndex < voteIndexEnd; ++j)
 			{
 				// Set vote value (checking that vote index and value are valid)
 				okay = proposal.setVoteValue(voteIndex, voteValue);
