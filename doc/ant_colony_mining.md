@@ -48,6 +48,8 @@ enough counted hours the identity is ranked by its **accuracy**.
   `REQUEST_PREDICTION_IDENTITY` / `RESPOND_PREDICTION_IDENTITY` (84 / 85) (sections 2.7f, 2.7g, 2.8).
 - New operator command `SPECIAL_COMMAND_GET_PREDICTION_RANKING` (21): the prediction state of every
   qualified identity in one reply (sections 2.7h, 2.8).
+- New operator command `SPECIAL_COMMAND_GET_MINING_SCORE_WITH_PREDICTION_RANKING` (22): the mining score
+  ranking with the prediction state of every miner in one reply (sections 2.7i, 2.8).
 - Three event log messages for the switch, the answers and the result of each hour (section 2.4a).
 - No new node file: the prediction state is saved with the node state in the snapshot (Part 3).
 
@@ -601,6 +603,9 @@ verified against the node's configured **operator public key**. This lets a pool
 own miners' reads while keeping untrusted parties from spamming the node. There is no monotonic nonce -
 replaying a read only costs a duplicate answer.
 
+The two rankings (h) and (i) are not request/response pairs but operator special commands, which carry the
+operator nonce of every special command.
+
 ```
 digest    = K12(requestPayload)
 signature = sign(operatorSubseed, operatorPublicKey, digest)   // 64 bytes, appended to the payload
@@ -835,6 +840,43 @@ attempts and correct hours, as the ranking does each time an hour is counted. Wi
 mining score ranking (the computors, then the candidates) an identity with a `predictionKey` other than
 `0xFFFFFFFF` is ranked before every identity without one.
 
+**(i) Mining score ranking with prediction** - special command
+`SPECIAL_COMMAND_GET_MINING_SCORE_WITH_PREDICTION_RANKING` (22). **Operator.**
+
+The request is a `SpecialCommand` (message type 255) signed by the operator, with the command number 22.
+The reply `SpecialCommandGetMiningScoreWithPredictionRanking` holds one entry for every miner of the
+ranking, in ranking order: the first 676 entries are the computors of the epoch, the entries after them the
+candidates, and each of the two groups is ranked on its own.
+
+```
+unsigned long long everIncreasingNonceAndCommandType;
+unsigned int  switchTick;           // 0 = training; else the tick the epoch switched in
+unsigned int  minCorrect;           // correct hours a miner needs to be ranked by its prediction accuracy
+unsigned int  numberOfQualified;    // identities that have qualified, with or without an entry here
+unsigned int  numberOfEntries;
+// numberOfEntries times (52 bytes each):
+m256i         publicKey;
+unsigned int  score;                // best network: ((0xFFFF - shift) << 16) | error; 0xFFFFFFFF = no solution
+unsigned int  predictionKey;        // 0xFFFFFFFF = ranked by its training score; else its prediction key
+unsigned int  firstHour;            // 0 = not qualified; else the first hour its answers can count for
+unsigned int  hours;                // attempts: hours counted for the miner
+unsigned int  correct;              // how many of them were correct
+```
+
+Each entry is a row of the mining score ranking (special command 14) with the prediction state that the
+prediction ranking (special command 21) holds for that identity; both commands stay available. The ranking
+holds at most 8192 rows, 676 of them computors. An identity that has qualified but has no row is counted in
+`numberOfQualified` and appears only in command 21. No hour before the switch is counted, so `firstHour`
+of an identity that qualified earlier lies before its first counted hour.
+
+`predictionKey` is the key the ranking holds for the miner. The order, the score and the key are read
+together, the prediction state of all identities right after in one read, which also gives
+`numberOfQualified`. A row without a solution (`score` 0xFFFFFFFF) has no prediction state: its
+`firstHour`, `hours` and `correct` are 0. The prediction fields are never older than the row but can be
+newer: in the tick of a counted hour `hours` and `correct` can be one hour ahead of `predictionKey`, and in
+the tick of an identity's first answering solution `firstHour` can be set while `score` is still that of an
+earlier solution.
+
 ### 2.8 Network message + transaction types
 
 | Type | Value | Signed | Direction |
@@ -849,6 +891,7 @@ mining score ranking (the computors, then the candidates) an identity with a `pr
 | `REQUEST_PREDICTION_PHASE` / `RESPOND_PREDICTION_PHASE` | `82` / `83` | public | read the phase of the epoch |
 | `REQUEST_PREDICTION_IDENTITY` / `RESPOND_PREDICTION_IDENTITY` | `84` / `85` | public | read the prediction state of one identity |
 | `SPECIAL_COMMAND` with command `SPECIAL_COMMAND_GET_PREDICTION_RANKING` | `255`, command `21` | operator | read the prediction state of every qualified identity |
+| `SPECIAL_COMMAND` with command `SPECIAL_COMMAND_GET_MINING_SCORE_WITH_PREDICTION_RANKING` | `255`, command `22` | operator | read the mining score ranking with the prediction state of every miner |
 
 ## Part 3 - Node files
 
