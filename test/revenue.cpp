@@ -473,4 +473,174 @@ TEST(TestCoreRevenue, MultiDimSerializeDeserialize)
     EXPECT_EQ((unsigned int)gMultiDimRevenue.revenueHead[2 * REVENUE_HALF_WINDOW * REVENUE_TX_DIM - 1], 44u);
 }
 
+// 100 computors empty in period 0, 230 others in period 1: the epoch-sum factor forgives both, the per-period factor keeps 50%.
+TEST(TestCoreRevenue, PeriodTxFactorNoOffsetAcrossPeriods)
+{
+    constexpr unsigned int GROUP_A = 100;
+    constexpr unsigned int GROUP_B = 230;
+    constexpr unsigned int TICKS = 64;
+    const unsigned int fullPeriodScore = TICKS * (unsigned int)REVENUE_SCALE;
+
+    PeriodTxFactor& periodData = gEpochRevenueData.periodTxFactor;
+    setMem(&periodData, sizeof(periodData), 0);
+    unsigned long long epochSum[NUMBER_OF_COMPUTORS];
+    for (unsigned int i = 0; i < NUMBER_OF_COMPUTORS; i++)
+    {
+        const bool inA = i < GROUP_A;
+        const bool inB = i >= GROUP_A && i < GROUP_A + GROUP_B;
+        periodData.periodTicks[0][i] = TICKS;
+        periodData.periodTicks[1][i] = TICKS;
+        periodData.periodScore[0][i] = inA ? 0 : fullPeriodScore;
+        periodData.periodScore[1][i] = inB ? 0 : fullPeriodScore;
+        epochSum[i] = (unsigned long long)periodData.periodScore[0][i] + periodData.periodScore[1][i];
+    }
+
+    unsigned long long epochFactor[NUMBER_OF_COMPUTORS];
+    computeRevFactor(epochSum, REVENUE_SCALE, epochFactor);
+    computePeriodTxFactor();
+
+    for (unsigned int i = 0; i < NUMBER_OF_COMPUTORS; i++)
+    {
+        EXPECT_EQ(epochFactor[i], REVENUE_SCALE);
+        const bool rest = i >= GROUP_A + GROUP_B;
+        EXPECT_EQ(periodData.txFactor[i], rest ? REVENUE_SCALE : REVENUE_SCALE / 2);
+    }
+}
+
+// finalizeTickScore files each tick under its period, counted from the epoch's first tick; an excluded tick only counts for txScore.
+TEST(TestCoreRevenue, PeriodTxFactorAccumulatesPerPeriod)
+{
+    unsigned short observed[REVENUE_TX_DIM];
+    unsigned long long windowSum[REVENUE_TX_DIM];
+    setMem(observed, sizeof(observed), 0);
+    setMem(windowSum, sizeof(windowSum), 0);
+    setMem(&gMultiDimRevenue, sizeof(gMultiDimRevenue), 0);
+    PeriodTxFactor& periodData = gEpochRevenueData.periodTxFactor;
+    setMem(&periodData, sizeof(periodData), 0);
+
+    gMultiDimRevenue.initialTick = 1000;
+    const unsigned int leaderLast = (gMultiDimRevenue.initialTick + REVENUE_PERIOD_TICKS - 1) % NUMBER_OF_COMPUTORS;
+    const unsigned int leaderNext = (gMultiDimRevenue.initialTick + REVENUE_PERIOD_TICKS) % NUMBER_OF_COMPUTORS;
+    const unsigned int leaderExcluded = (leaderNext + 1) % NUMBER_OF_COMPUTORS;
+    finalizeTickScore(REVENUE_PERIOD_TICKS - 1, observed, windowSum);
+    finalizeTickScore(REVENUE_PERIOD_TICKS, observed, windowSum);
+    finalizeTickScore(REVENUE_PERIOD_TICKS + 1, observed, windowSum, false);
+
+    EXPECT_EQ(periodData.periodTicks[0][leaderLast], 1U);
+    EXPECT_EQ(periodData.periodScore[0][leaderLast], (unsigned int)REVENUE_SCALE);
+    EXPECT_EQ(periodData.periodTicks[1][leaderNext], 1U);
+    EXPECT_EQ(periodData.periodScore[1][leaderNext], (unsigned int)REVENUE_SCALE);
+    EXPECT_EQ(periodData.periodTicks[0][leaderNext], 0U);
+    EXPECT_EQ(periodData.periodTicks[1][leaderExcluded], 0U);
+    EXPECT_EQ(gMultiDimRevenue.txScore[leaderExcluded], REVENUE_SCALE);
+}
+
+// Epoch of 3 rounds + 100 ticks starting mid-round: the per-period factor counts 3 ticks for every leader, txScore all ticks.
+TEST(TestCoreRevenue, PeriodTxFactorLeavesOutLastIncompleteRound)
+{
+    constexpr unsigned int N = 3 * NUMBER_OF_COMPUTORS + 100;
+    setMem(&gMultiDimRevenue, sizeof(gMultiDimRevenue), 0);
+    PeriodTxFactor& periodData = gEpochRevenueData.periodTxFactor;
+    setMem(&periodData, sizeof(periodData), 0);
+    gMultiDimRevenue.initialTick = 1000;
+    unsigned int obs[REVENUE_TX_DIM];
+    setMem(obs, sizeof(obs), 0);
+    for (unsigned int t = 0; t < N; t++)
+    {
+        revenueOnTick(t, obs);
+    }
+    scoreEpochEdgeTicks(N);
+
+    unsigned int extraTickLeaders = 0;
+    for (unsigned int i = 0; i < NUMBER_OF_COMPUTORS; i++)
+    {
+        EXPECT_EQ(periodData.periodTicks[0][i], 3U);
+        EXPECT_EQ(periodData.periodScore[0][i], 3 * (unsigned int)REVENUE_SCALE);
+        if (gMultiDimRevenue.txScore[i] == 4 * REVENUE_SCALE)
+        {
+            extraTickLeaders++;
+        }
+    }
+    EXPECT_EQ(extraTickLeaders, 100U);
+}
+
+// A partial period ranks only its own leaders: bar = (10 * 451 / 676) = 6th highest; no ticks gives 0.
+TEST(TestCoreRevenue, PeriodTxFactorPartialPeriod)
+{
+    PeriodTxFactor& periodData = gEpochRevenueData.periodTxFactor;
+    setMem(&periodData, sizeof(periodData), 0);
+    for (unsigned int i = 0; i < 10; i++)
+    {
+        periodData.periodTicks[0][i] = 1;
+        periodData.periodScore[0][i] = (10 - i) * 100;
+    }
+    computePeriodTxFactor();
+
+    for (unsigned int i = 0; i < 6; i++)
+    {
+        EXPECT_EQ(periodData.txFactor[i], REVENUE_SCALE);
+    }
+    EXPECT_EQ(periodData.txFactor[6], REVENUE_SCALE * 400 / 500);
+    EXPECT_EQ(periodData.txFactor[9], REVENUE_SCALE * 100 / 500);
+    EXPECT_EQ(periodData.txFactor[10], 0ULL);
+}
+
+// A partial period of 676 + 500 ticks: 500 leaders lead 2 ticks, 176 lead 1; all perfect leaders get full.
+TEST(TestCoreRevenue, PeriodTxFactorUnequalLedTicks)
+{
+    constexpr unsigned int TWO_TICK_LEADERS = 500;
+    PeriodTxFactor& periodData = gEpochRevenueData.periodTxFactor;
+    setMem(&periodData, sizeof(periodData), 0);
+    for (unsigned int i = 0; i < NUMBER_OF_COMPUTORS; i++)
+    {
+        const unsigned int ticks = (i < TWO_TICK_LEADERS) ? 2 : 1;
+        periodData.periodTicks[0][i] = ticks;
+        periodData.periodScore[0][i] = ticks * (unsigned int)REVENUE_SCALE;
+    }
+    periodData.periodScore[0][NUMBER_OF_COMPUTORS - 1] = (unsigned int)REVENUE_SCALE / 2;
+    computePeriodTxFactor();
+
+    for (unsigned int i = 0; i < NUMBER_OF_COMPUTORS - 1; i++)
+    {
+        EXPECT_EQ(periodData.txFactor[i], REVENUE_SCALE);
+    }
+    EXPECT_EQ(periodData.txFactor[NUMBER_OF_COMPUTORS - 1], REVENUE_SCALE / 2);
+}
+
+// A full-size revenue data file without the PeriodTxFactor block is rejected, not read with shifted arrays.
+TEST(TestCoreRevenue, RevenueDataRemapRejectsFileWithoutPeriodTxFactor)
+{
+    constexpr unsigned long long fixedSizeWithoutPeriodTxFactor = 8 + 2ULL * NUMBER_OF_COMPUTORS * sizeof(unsigned long long);
+    constexpr unsigned long long fileSize = fixedSizeWithoutPeriodTxFactor
+        + revenueDataPerTickArrays * MAX_NUMBER_OF_TICKS_PER_EPOCH * sizeof(unsigned short);
+    auto file = std::make_unique<unsigned char[]>(fileSize);
+    EXPECT_FALSE(remapEpochRevenueData(file.get(), fileSize, gEpochRevenueData));
+}
+
+// A file with fewer ticks keeps the header, the PeriodTxFactor block and the per-tick counts.
+TEST(TestCoreRevenue, RevenueDataRemapKeepsPeriodTxFactor)
+{
+    constexpr unsigned long long savedTicks = NUMBER_OF_COMPUTORS;
+    constexpr unsigned long long fileSize = revenueDataFixedSize + revenueDataPerTickArrays * savedTicks * sizeof(unsigned short);
+    auto file = std::make_unique<unsigned char[]>(fileSize);
+
+    setMem(&gEpochRevenueData, sizeof(gEpochRevenueData), 0);
+    gEpochRevenueData.initialTick = 1000;
+    gEpochRevenueData.periodTxFactor.periodScore[3][5] = 77;
+    gEpochRevenueData.periodTxFactor.periodTicks[REVENUE_MAX_PERIODS - 1][NUMBER_OF_COMPUTORS - 1] = 64;
+    copyMem(file.get(), &gEpochRevenueData, revenueDataFixedSize);
+    unsigned short* perTick = (unsigned short*)(file.get() + revenueDataFixedSize);
+    perTick[10] = 9;                                                // perTickTxCount[10]
+    perTick[4 * savedTicks + savedTicks - 1] = 4;                   // perTickTxTickLeaderCount[savedTicks - 1]
+
+    setMem(&gEpochRevenueData, sizeof(gEpochRevenueData), 0);
+    EXPECT_TRUE(remapEpochRevenueData(file.get(), fileSize, gEpochRevenueData));
+    EXPECT_EQ(gEpochRevenueData.initialTick, 1000U);
+    EXPECT_EQ(gEpochRevenueData.periodTxFactor.periodScore[3][5], 77U);
+    EXPECT_EQ(gEpochRevenueData.periodTxFactor.periodTicks[REVENUE_MAX_PERIODS - 1][NUMBER_OF_COMPUTORS - 1], 64U);
+    EXPECT_EQ(gEpochRevenueData.perTickTxCount[10], 9);
+    EXPECT_EQ(gEpochRevenueData.perTickTxTickLeaderCount[savedTicks - 1], 4);
+    EXPECT_EQ(gEpochRevenueData.perTickTxCount[savedTicks + 10], 0);
+}
+
 
