@@ -106,6 +106,20 @@ static_assert((unsigned long long)REVENUE_IPC* REVENUE_SCALE* REVENUE_SCALE* REV
 static_assert((unsigned long long)REVENUE_TX_DIM* REVENUE_M_MAX* REVENUE_M_MAX
     <= 0xFFFFFFFFFFFFFFFFULL / (REVENUE_TX_WINDOWSUM_MAX * REVENUE_TX_WINDOWSUM_MAX), "L2 sumsq overflow");
 
+// Per-period TX factor: tick scores normalized per 64-round period, then averaged over the epoch
+static constexpr unsigned int REVENUE_PERIOD_TICKS = 64 * NUMBER_OF_COMPUTORS;
+// Fixed instead of derived from MAX_NUMBER_OF_TICKS_PER_EPOCH: the revenue data remap needs a fixed part of constant size
+static constexpr unsigned int REVENUE_MAX_PERIODS = 64;
+static_assert((MAX_NUMBER_OF_TICKS_PER_EPOCH - 1) / REVENUE_PERIOD_TICKS + 1 <= REVENUE_MAX_PERIODS,
+    "An epoch must fit in REVENUE_MAX_PERIODS periods");
+struct PeriodTxFactor
+{
+    unsigned long long txFactor[NUMBER_OF_COMPUTORS];
+    long long revenue[NUMBER_OF_COMPUTORS];                         // revenue with txFactor
+    unsigned int periodScore[REVENUE_MAX_PERIODS][NUMBER_OF_COMPUTORS];
+    unsigned int periodTicks[REVENUE_MAX_PERIODS][NUMBER_OF_COMPUTORS];
+};
+
 // Struct record all data so that we can do the offline analysis
 struct EpochRevenueData
 {
@@ -116,6 +130,8 @@ struct EpochRevenueData
     // Per-computor arrays (NUMBER_OF_COMPUTORS entries each)
     unsigned long long oracleScore[NUMBER_OF_COMPUTORS];            // oracle commit/reveal revenue points
     unsigned long long dogeMiningScore[NUMBER_OF_COMPUTORS];        // DOGE merged-mining shares (raw)
+
+    PeriodTxFactor periodTxFactor;
 
     // Per-tick TX counts: total, 3 categories and tick leader
     unsigned short perTickTxCount[MAX_NUMBER_OF_TICKS_PER_EPOCH];           // total of txs exclude the tx of tick leader
@@ -130,8 +146,11 @@ static EpochRevenueData gEpochRevenueData;
 static constexpr unsigned long long revenueDataPerTickArrays = 5;
 static constexpr unsigned long long revenueDataFixedSize =
     sizeof(EpochRevenueData) - revenueDataPerTickArrays * MAX_NUMBER_OF_TICKS_PER_EPOCH * sizeof(unsigned short);
-static_assert(revenueDataFixedSize == 8 + 2ULL * NUMBER_OF_COMPUTORS * sizeof(unsigned long long),
+static_assert(revenueDataFixedSize == 8 + 2ULL * NUMBER_OF_COMPUTORS * sizeof(unsigned long long) + sizeof(PeriodTxFactor),
     "EpochRevenueData has unexpected padding; the snapshot re-layout below relies on its exact layout");
+// Files with and without the PeriodTxFactor block must differ in size modulo the per-tick stride, so the remap never misreads one as the other
+static_assert(sizeof(PeriodTxFactor) % (revenueDataPerTickArrays * sizeof(unsigned short)) != 0,
+    "PeriodTxFactor size must not be a multiple of the per-tick stride");
 
 // Restore a revenue snapshot saved with a different MAX_NUMBER_OF_TICKS_PER_EPOCH.
 static bool remapEpochRevenueData(const unsigned char* saved, unsigned long long savedSize, EpochRevenueData& out)
@@ -206,7 +225,8 @@ static unsigned int revenueMul(unsigned int d)
 
 // Compute the score at tickOffset and accumulate it into gMultiDimRevenue.txScore
 // windowSum is accumulated windows around tickOffset
-static void finalizeTickScore(unsigned int tickOffset, const unsigned short* observed, const unsigned long long* windowSum)
+static void finalizeTickScore(unsigned int tickOffset, const unsigned short* observed, const unsigned long long* windowSum,
+    const bool countInPeriods = true)
 {
     unsigned long long sumDef = 0;
     unsigned long long sumCap = 0;
@@ -234,6 +254,73 @@ static void finalizeTickScore(unsigned int tickOffset, const unsigned short* obs
     }
     const unsigned int leader = (gMultiDimRevenue.initialTick + tickOffset) % NUMBER_OF_COMPUTORS;
     gMultiDimRevenue.txScore[leader] += tickScore;
+
+    // Periods start at the epoch's first tick, so each holds whole rounds and every leader the same number of ticks
+    const unsigned int period = tickOffset / REVENUE_PERIOD_TICKS;
+    ASSERT(period < REVENUE_MAX_PERIODS);
+    if (countInPeriods && period < REVENUE_MAX_PERIODS)
+    {
+        gEpochRevenueData.periodTxFactor.periodScore[period][leader] += (unsigned int)tickScore;
+        gEpochRevenueData.periodTxFactor.periodTicks[period][leader]++;
+    }
+}
+
+// Each leader's mean tick score in a period against that period's 451st-highest mean (scaled to the leaders with ticks in it),
+// then the period factors averaged over the epoch, weighted by ticks led
+static void computePeriodTxFactor()
+{
+    static unsigned long long meanScore[NUMBER_OF_COMPUTORS];
+    static unsigned long long activeScore[NUMBER_OF_COMPUTORS];
+    static unsigned long long weightedFactor[NUMBER_OF_COMPUTORS];
+    static unsigned long long ledTicks[NUMBER_OF_COMPUTORS];
+    setMem(weightedFactor, sizeof(weightedFactor), 0);
+    setMem(ledTicks, sizeof(ledTicks), 0);
+    PeriodTxFactor& periodData = gEpochRevenueData.periodTxFactor;
+
+    for (unsigned int p = 0; p < REVENUE_MAX_PERIODS; p++)
+    {
+        const unsigned int* periodScore = periodData.periodScore[p];
+        const unsigned int* periodTicks = periodData.periodTicks[p];
+        unsigned int activeCount = 0;
+        for (unsigned int i = 0; i < NUMBER_OF_COMPUTORS; i++)
+        {
+            meanScore[i] = 0;
+            if (periodTicks[i])
+            {
+                // Mean per led tick: the ranking stays fair even if leaders' tick counts in a period differ
+                meanScore[i] = (unsigned long long)periodScore[i] * REVENUE_SCALE / periodTicks[i];
+                activeScore[activeCount] = meanScore[i];
+                activeCount++;
+            }
+        }
+        if (!activeCount)
+        {
+            continue;
+        }
+
+        unsigned int quorum = activeCount * QUORUM / NUMBER_OF_COMPUTORS;
+        if (!quorum)
+        {
+            quorum = 1;
+        }
+        const unsigned long long bar = getQuorumScore(activeScore, activeCount, quorum);
+        for (unsigned int i = 0; i < NUMBER_OF_COMPUTORS; i++)
+        {
+            if (!periodTicks[i])
+            {
+                continue;
+            }
+            const unsigned long long score = meanScore[i];
+            const unsigned long long factor = (score >= bar) ? REVENUE_SCALE : REVENUE_SCALE * score / bar;
+            weightedFactor[i] += periodTicks[i] * factor;
+            ledTicks[i] += periodTicks[i];
+        }
+    }
+
+    for (unsigned int i = 0; i < NUMBER_OF_COMPUTORS; i++)
+    {
+        periodData.txFactor[i] = ledTicks[i] ? weightedFactor[i] / ledTicks[i] : 0;
+    }
 }
 
 static void revenueOnTick(unsigned int tickOffset, unsigned int* obs)
@@ -306,11 +393,14 @@ static void scoreEpochEdgeTicks(unsigned int tickEdge)
         edgeWindowSum[d] += row[d];
     }
 
+    // The per-period TX factor leaves out the ticks after the last whole round; those ticks are all edge ticks
+    const unsigned int wholeRoundTicks = tickEdge - tickEdge % NUMBER_OF_COMPUTORS;
+
     // Slide the windows start at tick = N - REVENUE_HALF_WINDOW
     unsigned int c = tickEdge - H;
     for (unsigned int step = 0; step < 2u * H; step++)
     {
-        finalizeTickScore(c, obsAt(c), edgeWindowSum);
+        finalizeTickScore(c, obsAt(c), edgeWindowSum, c < wholeRoundTicks);
         // Last tick. Everything is done, sliding window don't need to be updated
         if (step + 1u == 2u * H) 
         { 
@@ -339,6 +429,7 @@ static void computeMultiDimRevenue()
     // finish boundary ticks
     scoreEpochEdgeTicks(gEpochRevenueData.totalTicks);
     computeRevFactor(gMultiDimRevenue.txScore, REVENUE_SCALE, txFactor);
+    computePeriodTxFactor();
 
     // oracle factor (READ-ONLY shared input) + epoch-GLOBAL no-activity valve (an idle factor must
     // NOT zero all 676 -> arbitrator)
@@ -391,6 +482,10 @@ static void computeMultiDimRevenue()
         const unsigned long long dogeRootScaled = math_lib::irootK64<REVENUE_DOGE_K>(dogeFactor[i] * sPowKm1); // [0,S]
         const unsigned long long num = (unsigned long long)REVENUE_IPC * txFactor[i] * oracleFactor[i] * dogeRootScaled;
         gMultiDimRevenue.revenue[i] = (long long)(num / (REVENUE_SCALE * REVENUE_SCALE * REVENUE_SCALE));
+        // Revenue with the per-period TX factor: computed and saved, not paid
+        const unsigned long long periodRevenueNum = (unsigned long long)REVENUE_IPC * gEpochRevenueData.periodTxFactor.txFactor[i]
+            * oracleFactor[i] * dogeRootScaled;
+        gEpochRevenueData.periodTxFactor.revenue[i] = (long long)(periodRevenueNum / (REVENUE_SCALE * REVENUE_SCALE * REVENUE_SCALE));
     }
 }
 

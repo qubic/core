@@ -25,7 +25,7 @@ struct RespondPredictionPhase
     unsigned int computorsQualified;
     // Only a solution with at most this many errors in its frame answers; the first one qualifies the identity
     unsigned int threshold;
-    // A solution answers an hour if it is executed at least this long before the hour
+    // A solution answers an hour if it is executed more than this long before the hour
     unsigned int deadlineSeconds;
     // Digest of the prediction state at its last fold into the mining digest, 0 in training
     unsigned int foldedDigest;
