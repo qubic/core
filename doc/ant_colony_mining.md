@@ -104,19 +104,18 @@ separate things: the structure, and the algorithm currently running in it.
 
 With that split in mind: mining is a search for a **solution** that does well on a task, and the
 algorithm defines what a solution is and how it scores. Under **bpp9000** a solution is a neural network
-(an "ANN") that runs on its own from a fixed start state, emitting an output sequence graded against the
+(an "ANN") that runs on its own with every neuron starting at UNKNOWN, emitting an output sequence graded against the
 task's target - an **error count** inside one `WINDOW_WIDTH`-wide frame of that target, range
 `[0, WINDOW_WIDTH]`, **lower is better** (a flawless network makes
 zero mistakes). The rest of this overview uses bpp9000's terms, but the tree structure around them is
 identical for any algorithm.
 
-Under bpp9000 a solution has three parts: the **start state** (each neuron's initial trit), the network's
-**wiring** (which neuron reads which), and each neuron's **lookup table (LUT)**, the ternary function it
-computes. All three start from the identity's own root, drawn in one go from the identity's public key
-(the epoch's spectrum digest seeds the random pool the draw reads). The target output sequence the
-network is graded against is built from hourly BTC/USDT prices (section 2.3a). Mining mutates
-only the **wiring** (mode 2, declared in the nonce); the start state and the LUTs stay as the identity's
-root drew them. A solution inherits all three parts from the parent it extends.
+Under bpp9000 a solution has two parts: the network's **wiring** (which two neurons each neuron reads)
+and each neuron's **lookup table (LUT)**, the ternary function it computes. Both start from the
+identity's own root, drawn in one go from the identity's public key (the epoch's spectrum digest seeds
+the random pool the draw reads). The target output sequence the network is graded against is built
+from hourly BTC/USDT prices (section 2.3a). Mining mutates only the **wiring**; the LUTs stay as the
+identity's root drew them. A solution inherits both parts from the parent it extends.
 
 Standalone mining searches alone: every attempt starts from scratch. Ant-colony mining searches
 **together, as a tree**:
@@ -215,7 +214,7 @@ scorer** - the tree, gates, deposit, and queries are the wrapper around it.
    fetch an existing node you want to extend (`REQUEST_ANT_PARENT_ANN`).
 3. **Pick a parent** - the root, or any node in your own tree.
 4. **Search** - choose an anchor tick and fetch its task data (`REQUEST_BPP9000_TASK_DATA`, sections
-   2.3a and 2.7d), choose a nonce (section 2.2), inherit the parent's start state, wiring, and LUTs,
+   2.3a and 2.7d), choose a nonce (section 2.2), inherit the parent's wiring and LUTs,
    run the mutation walk, score (section 2.3).
 5. **Submit** - if it passes the local rules (section 2.4), send `AntSolutionBroadcastPayload` to the
    computor you mine for (section 2.6, stage 1).
@@ -230,7 +229,7 @@ scorer** - the tree, gates, deposit, and queries are the wrapper around it.
 |-------------|---------|-------------|
 | `nonce[0]`  | algorithm selector (must select bpp9000) | - |
 | `nonce[1]` bits 0-3 | `L` = changes per mutation step | `[1, MAX_CHANGES_PER_STEP]` |
-| `nonce[1]` bits 4-5 | mutation mode: 2 = wiring (bits 6-7 = 0); 1 = start state and 3 = LUTs are not canonical | `2` |
+| `nonce[1]` bits 4-5 | must be 2; rewiring is the only mutation (bits 6-7 = 0) | `2` |
 | `nonce[2]`  | `K` = number of **explore** steps | `<= NUMBER_OF_MUTATIONS` (a byte, so any value) |
 | `nonce[3..31]` | the walk seed (the actual search space) | any |
 
@@ -238,12 +237,12 @@ scorer** - the tree, gates, deposit, and queries are the wrapper around it.
 node rejects the submission with `RejectNonCanonicalNonce`. For an ant solution the rule is:
 
 ```
-algo == bpp9000  &&  L in [1, MAX_CHANGES_PER_STEP]  &&  mode == 2
+algo == bpp9000  &&  L in [1, MAX_CHANGES_PER_STEP]  &&  nonce[1] bits 4-5 == 2
                  &&  nonce[1] bits 6-7 == 0  &&  K <= NUMBER_OF_MUTATIONS
 ```
 
-`nonce[0..2]` (the algo / `L` / mode / `K` knobs) are **excluded from the RNG seed** - zeroed before
-hashing - so `L`, the mode, and `K` can be chosen without changing the walk seed. This makes the
+`nonce[0..2]` (the algo / `L` / bits 4-5 / `K` knobs) are **excluded from the RNG seed** - zeroed before
+hashing - so `L` and `K` can be chosen without changing the walk seed. This makes the
 score-relevant bytes equal to the identity/dedup bytes: there is no malleability room, and two nonces
 that differ only in these knobs are not two solutions.
 
@@ -254,8 +253,9 @@ becomes the transaction's `sourcePublicKey`. The **mutation seed** derives from 
 worker key, or the node's recompute will not match yours. The **root** derives from that same key -
 see below.
 
-**Root.** `deriveRootANN(publicKey, epochPool)`: the root **wiring**, **start state** and **LUTs** all
-come from `K12(publicKey)`, drawn from the epoch's random pool. The pool itself is seeded from the
+**Root.** `deriveRootANN(publicKey, epochPool)`: the root **LUTs** and **wiring** come from
+`K12(publicKey)` in one `random2` draw from the epoch's random pool: first the LUTs (`P * 9` bytes, each
+taken `% 3`), then the wiring (`P * 2` eight-byte values, each taken `% P`). The pool itself is seeded from the
 epoch-start spectrum digest in the epoch context, so every identity draws from the same pool but at its
 own position. No mutation walk. Never stored.
 **One root per identity per epoch**, so two identities start from different networks.
@@ -263,12 +263,12 @@ own position. No mutation walk. Never stored.
 **Child.** `loadTaskTargets(targets, count)`, then `computeScoreFromParent(parentANN, parentShift,
 publicKey, nonce, anchorTickDigest, epochPool, shiftLimit)`:
 
-1. Inherit the parent's start state, wiring, and LUTs.
+1. Inherit the parent's wiring and LUTs.
 2. `mutationSeed = K12(publicKey || nonce || anchorTickDigest)` with `nonce[0..2]` zeroed in place
    (the full 32-byte nonce is hashed, its first 3 bytes set to 0, not dropped) - still keyed by the
    mining identity, so different identities walk differently and from different roots.
-3. Walk `numberOfMutations` steps. Each step applies `L` mutations of the mode declared in the
-   nonce - `L` start-state trits, `L` links, or `L` LUT entries. For the first `K` steps accept a
+3. Walk `numberOfMutations` steps. Each step rewires `L` links, each to a different neuron than it
+   read before. For the first `K` steps accept a
    worse-or-equal result (**explore**); after that accept only better-or-equal (**exploit**); one-step
    rollback on reject. Keep and return the **best** score seen. The best is seeded with the inherited
    network's own score, so a child of a stored parent that fails to improve on it gets no score
@@ -411,8 +411,8 @@ t = WINDOW_WIDTH - 1 + (H - baseHour)          // H = baseHour + 1 .. baseHour +
 ```
 
 This is the output that is graded against the target of hour `H` once that hour is stored
-(section 2.3a). `1` = up, `0` = down. An UNKNOWN output, or no output within the tick budget, is no
-answer and never counts as correct. The network has no inputs, so all its answers are fixed when it is
+(section 2.3a). `1` = up, `0` = down. No output within the tick budget is no answer and never counts
+as correct. The network has no inputs, so all its answers are fixed when it is
 created: a miner gets them by running the network on for `SHIFT_CAP` more outputs after the first
 frame.
 
@@ -574,8 +574,8 @@ from extending an existing node only in how the parent is named and scored.
    **not** call `REQUEST_ANT_PARENT_ANN` for the root; it answers `status = IS_ROOT` with no ANN
    payload precisely so you derive it locally. Each identity has its own root, so deriving it from
    the spectrum digest instead of the public key yields a parent the node will not agree with.
-3. **Search.** Pick a canonical nonce (section 2.2), inherit the derived root start state, wiring, and
-   LUTs, run the walk, and take the best score - exactly as for any parent.
+3. **Search.** Pick a canonical nonce (section 2.2), inherit the derived root wiring and LUTs, run the
+   walk, and take the best score - exactly as for any parent.
 4. **The only score gate is the threshold.** The root's record score is the worst possible value, so
    the "strictly beats the parent" rule passes trivially; a root child is accepted on score iff its
    score is `<=` the epoch threshold. A root scores far above the threshold, so a valid start still
@@ -681,25 +681,26 @@ unsigned char status;         // 0 = OK, 1 = NOT_FOUND, 2 = IS_ROOT (derive your
 unsigned char padding[3];
 ```
 
-**ANN layout.** The same byte form is used everywhere ANN bytes leave the node: this response, the snapshot pool, and the epoch export. Its size follows the parameters: `P*K*2` wiring + `P` start state + `P*lutSize` LUT, contiguous in that
-order, where `P` = POPULATION_THRESHOLD, `K` = NUMBER_OF_NEIGHBORS (3) and `lutSize` = 27.
+**ANN layout.** The same byte form is used everywhere ANN bytes leave the node: this response, the snapshot pool, and the epoch export. Its size follows the parameters: `P*K*2` wiring + `P*lutSize` LUT, contiguous in that
+order, where `P` = POPULATION_THRESHOLD, `K` = NUMBER_OF_NEIGHBORS (2) and `lutSize` = 9, so `13*P` bytes.
 
 ```
 wiring: neighbor[P*K]  P*K uint16 link targets = P neurons x K neighbours; neighbor[n*K + k]
                        is neuron n's k-th neighbour (any neuron index in [0, P))
 
-start state: P bytes   initialNeuronValues[n] is neuron n's initial trit {0,1,2}; every neuron
-                       starts the rollout from this value
-
 lut: P*lutSize bytes = P rows of lutSize:
 row n, n = 0..P-1      neuron n's LUT, at its absolute neuron index (every neuron computes;
                        bpp9000 has no input neurons)
 
-byte[line] of a row, line = t0 + 3*t1 + 9*t2
-                       the neuron's next trit for that neighbor state; t0, t1, t2 are the
-                       current trits {0,1,2} of its three wired neighbors (2 = UNKNOWN is
-                       an ordinary value)
+byte[line] of a row, line = t0 + 3*t1
+                       the neuron's next trit for that neighbor state; t0 and t1 are the
+                       current trits {0,1,2} of its neighbours in slots 0 and 1 (2 = UNKNOWN
+                       is an ordinary value)
 ```
+
+Every neuron starts the rollout at UNKNOWN (2). Neuron 0 is the output: a tick on which it is not
+UNKNOWN is an emit, graded against the next target; on a tick on which it is UNKNOWN the network
+ticks again without grading.
 
 Each neuron's LUT sits at its absolute index, so a miner or tool that keeps the ANN by absolute neuron number uses these bytes directly.
 

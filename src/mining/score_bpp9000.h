@@ -12,9 +12,8 @@ namespace score_engine
 
 static constexpr unsigned int BPP9000_MAX_CHANGES_PER_STEP = 10;
 
-static constexpr unsigned char BPP9000_MODE_START = 1;
+// Rewiring is the only mutation. nonce[1] bits 4-5 must be 2.
 static constexpr unsigned char BPP9000_MODE_WIRING = 2;
-static constexpr unsigned char BPP9000_MODE_LUT = 3;
 
 template<typename Params>
 struct ScoreBpp9000
@@ -36,15 +35,17 @@ struct ScoreBpp9000
     static constexpr unsigned char TRIT_UNKNOWN = 2;
     static constexpr unsigned int INFINITE_ERROR = 0xFFFFFFFFU;
     static constexpr unsigned int INVALID_SCORE_VALUE = 0xFFFFFFFFU;
-    static constexpr unsigned long long lutSize = 27;
+    static constexpr unsigned long long lutSize = 9;   // 3^numberOfNeighbors, base-3 index t0 + 3*t1
+    // The graded neuron. A tick on which it is not UNKNOWN is an emit.
+    static constexpr unsigned int outputNeuron = 0;
 
     // The shift advances while the frame error stays <= advanceThreshold.
     static constexpr unsigned int advanceThreshold = BPP9000_ADVANCE_THRESHOLD;
 
     static constexpr unsigned long long numberOfLinks = populationThreshold * numberOfNeighbors;
 
-    static_assert(numberOfNeighbors == 3, "the LUT index is hardcoded for 3 neighbors");
-    static_assert(populationThreshold % 16 == 0, "populationThreshold must be a multiple of 16 so sizeof(RootMaterial) stays a multiple of 64 for the random2 draw");
+    static_assert(numberOfNeighbors == 2, "the LUT index is hardcoded for 2 neighbors");
+    static_assert(populationThreshold % 64 == 0, "populationThreshold must be a multiple of 64 so sizeof(RootMaterial) stays a multiple of 64 for the random2 draw");
     static_assert(numberOfOutputNeurons == 1, "score() grades only output neuron 0");
     static_assert(numberOfWindows >= 1 && numberOfWindows < sequenceLength, "the frame must leave targets after it");
     static_assert(shiftCap >= 1 && shiftCap <= numberOfWindows, "shiftCap must be positive and keep the last frame inside the data");
@@ -58,12 +59,8 @@ struct ScoreBpp9000
     {
         return nonce[1] & 0x0F;
     }
-    static unsigned char modeOf(const unsigned char* nonce)
-    {
-        return (unsigned char)((nonce[1] >> 4) & 0x03);
-    }
 
-    // Only the wiring mode is accepted: the start state and the LUTs stay as the identity's root derived them.
+    // nonce[1]: bits 0-3 = L in [1, BPP9000_MAX_CHANGES_PER_STEP], bits 4-5 = BPP9000_MODE_WIRING, bits 6-7 = 0.
     static bool isCanonicalNonceCommon(const unsigned char* nonce)
     {
         const unsigned int L = nonce[1] & 0x0F;
@@ -88,35 +85,32 @@ struct ScoreBpp9000
     struct RootMaterial
     {
         unsigned char lut[maxNumberOfNeurons * lutSize];
-        unsigned char start[maxNumberOfNeurons];
         unsigned long long wire[numberOfLinks];
     };
     static_assert(sizeof(RootMaterial)
-            == maxNumberOfNeurons * lutSize + maxNumberOfNeurons + numberOfLinks * sizeof(unsigned long long),
+            == maxNumberOfNeurons * lutSize + numberOfLinks * sizeof(unsigned long long),
         "RootMaterial must be padding-free");
     static_assert(sizeof(RootMaterial) % 64 == 0, "root-material draw must be 64-byte aligned for random2");
     static constexpr unsigned long long mutationSeedCount = numberOfMutations * BPP9000_MAX_CHANGES_PER_STEP;
     static constexpr unsigned long long mutationSeedPaddedCount =
         ((mutationSeedCount * sizeof(unsigned long long) + 63) / 64) * 64 / sizeof(unsigned long long);
 
+    // Every neuron starts at UNKNOWN, so a network is its wiring and its LUTs.
     struct ANN
     {
         unsigned short neighbor[numberOfLinks];
-        unsigned char initialNeuronValues[maxNumberOfNeurons];
         unsigned char lut[maxNumberOfNeurons * lutSize];
     };
-    static_assert(sizeof(ANN) == numberOfLinks * sizeof(unsigned short) + maxNumberOfNeurons + maxNumberOfNeurons * lutSize,
+    static_assert(sizeof(ANN) == numberOfLinks * sizeof(unsigned short) + maxNumberOfNeurons * lutSize,
         "ANN must be padding-free");
 
     // Stored wiring indices use only the bits the population needs.
     static constexpr unsigned int neighborIndexBits = bitsToIndex(populationThreshold);
 
     using StoredNeighbors = PackedIndices<numberOfLinks, neighborIndexBits>;
-    using StoredStartState = PackedBase3<maxNumberOfNeurons>;
     using StoredLut = PackedBase3<maxNumberOfNeurons * lutSize>;
 
-    static constexpr unsigned long long storedAnnDataBytes =
-        sizeof(StoredNeighbors) + sizeof(StoredStartState) + sizeof(StoredLut);
+    static constexpr unsigned long long storedAnnDataBytes = sizeof(StoredNeighbors) + sizeof(StoredLut);
     // Pads StoredAnn to a multiple of 8 bytes (at least 1) so a struct holding it has no implicit gap.
     static constexpr unsigned long long storedAnnPadBytes = 8 - (storedAnnDataBytes % 8);
 
@@ -124,7 +118,6 @@ struct ScoreBpp9000
     struct StoredAnn
     {
         StoredNeighbors neighbor;
-        StoredStartState initialNeuronValues;
         StoredLut lut;
         unsigned char padding[storedAnnPadBytes];
     };
@@ -136,7 +129,6 @@ struct ScoreBpp9000
     static void store(const ANN& a, StoredAnn& out)
     {
         out.neighbor.pack(a.neighbor);
-        out.initialNeuronValues.pack(a.initialNeuronValues);
         out.lut.pack(a.lut);
         for (unsigned long long i = 0; i < storedAnnPadBytes; ++i)
         {
@@ -147,22 +139,16 @@ struct ScoreBpp9000
     static void load(const StoredAnn& s, ANN& out)
     {
         s.neighbor.unpack(out.neighbor);
-        s.initialNeuronValues.unpack(out.initialNeuronValues);
         s.lut.unpack(out.lut);
     }
 
-    unsigned int controlIndex;
-    unsigned int outputIndex;
     unsigned char targetOutputs[sequenceLength];
 
-    unsigned char curInitial[maxNumberOfNeurons];
     unsigned int neighborIndices[numberOfLinks];
     unsigned char curLut[maxNumberOfNeurons * lutSize];
 
-    unsigned char prevInitial[maxNumberOfNeurons];
     unsigned int prevNeighborIndices[numberOfLinks];
     unsigned char prevLut[maxNumberOfNeurons * lutSize];
-    unsigned char bestInitial[maxNumberOfNeurons];
     unsigned int bestNeighborIndices[numberOfLinks];
     unsigned char bestLut[maxNumberOfNeurons * lutSize];
 
@@ -222,38 +208,12 @@ struct ScoreBpp9000
         return true;
     }
 
-    void deriveControlOutput(const unsigned char* seed, const unsigned char* pRandom2Pool)
-    {
-        unsigned char seedHash[32];
-        KangarooTwelve(seed, 32, seedHash, 32);
-        unsigned long long material[8];
-        random2(seedHash, pRandom2Pool, (unsigned char*)material, sizeof(material));
-        controlIndex = (unsigned int)(material[0] % populationThreshold);
-        unsigned int output = (unsigned int)(material[1] % populationThreshold);
-        if (output == controlIndex)
-        {
-            output = (unsigned int)((output + 1) % populationThreshold);
-        }
-        outputIndex = output;
-    }
-
-    // Rejects out-of-range wiring and non-trit start/LUT bytes: the tick indexes LUTs with them.
+    // Rejects out-of-range wiring and non-trit LUT bytes: the tick indexes LUTs with them.
     bool validateTopology()
     {
-        if (controlIndex >= populationThreshold || outputIndex >= populationThreshold || controlIndex == outputIndex)
-        {
-            return false;
-        }
         for (unsigned long long i = 0; i < numberOfLinks; ++i)
         {
             if (neighborIndices[i] >= populationThreshold)
-            {
-                return false;
-            }
-        }
-        for (unsigned long long n = 0; n < populationThreshold; ++n)
-        {
-            if (curInitial[n] > TRIT_UNKNOWN)
             {
                 return false;
             }
@@ -268,13 +228,7 @@ struct ScoreBpp9000
         return true;
     }
 
-    void mutateStartState(unsigned long long mutationSeed)
-    {
-        const unsigned long long delta = mutationSeed & 1ULL;
-        const unsigned long long n = (mutationSeed >> 1) % populationThreshold;
-        curInitial[n] = (unsigned char)((curInitial[n] + 1 + delta) % 3);
-    }
-
+    // One rewiring per seed: the link moves to a different neuron.
     void mutateWiring(unsigned long long mutationSeed)
     {
         const unsigned long long flatSlot = mutationSeed % numberOfLinks;
@@ -285,29 +239,6 @@ struct ScoreBpp9000
             target = (unsigned int)((target + 1) % populationThreshold);
         }
         neighborIndices[flatSlot] = target;
-    }
-
-    void mutateLut(unsigned long long mutationSeed)
-    {
-        const unsigned long long delta = mutationSeed & 1ULL;
-        const unsigned long long flatIdx = (mutationSeed >> 1) % (maxNumberOfNeurons * lutSize);
-        curLut[flatIdx] = (unsigned char)((curLut[flatIdx] + 1 + delta) % 3);
-    }
-
-    void mutate(unsigned char mode, unsigned long long mutationSeed)
-    {
-        if (mode == BPP9000_MODE_START)
-        {
-            mutateStartState(mutationSeed);
-        }
-        else if (mode == BPP9000_MODE_WIRING)
-        {
-            mutateWiring(mutationSeed);
-        }
-        else if (mode == BPP9000_MODE_LUT)
-        {
-            mutateLut(mutationSeed);
-        }
     }
 
     void deriveRootMaterial(const unsigned char* seed, const unsigned char* pRandom2Pool)
@@ -346,10 +277,6 @@ struct ScoreBpp9000
         {
             curLut[i] = (unsigned char)(rootMaterial.lut[i] % 3);
         }
-        for (unsigned long long n = 0; n < populationThreshold; ++n)
-        {
-            curInitial[n] = (unsigned char)(rootMaterial.start[n] % 3);
-        }
         for (unsigned long long i = 0; i < numberOfLinks; ++i)
         {
             neighborIndices[i] = (unsigned int)(rootMaterial.wire[i] % populationThreshold);
@@ -358,7 +285,6 @@ struct ScoreBpp9000
 
     void compact(ANN& out) const
     {
-        copyMem(out.initialNeuronValues, curInitial, sizeof(out.initialNeuronValues));
         for (unsigned long long i = 0; i < numberOfLinks; ++i)
         {
             out.neighbor[i] = (unsigned short)neighborIndices[i];
@@ -368,7 +294,6 @@ struct ScoreBpp9000
 
     void expand(const ANN& src)
     {
-        copyMem(curInitial, src.initialNeuronValues, sizeof(curInitial));
         for (unsigned long long i = 0; i < numberOfLinks; ++i)
         {
             neighborIndices[i] = src.neighbor[i];
@@ -378,7 +303,6 @@ struct ScoreBpp9000
 
     void getBestANN(ANN& out) const
     {
-        copyMem(out.initialNeuronValues, bestInitial, sizeof(out.initialNeuronValues));
         for (unsigned long long i = 0; i < numberOfLinks; ++i)
         {
             out.neighbor[i] = (unsigned short)bestNeighborIndices[i];
@@ -388,28 +312,25 @@ struct ScoreBpp9000
 
     void snapshotPrev()
     {
-        copyMem(prevInitial, curInitial, sizeof(prevInitial));
         copyMem(prevNeighborIndices, neighborIndices, sizeof(prevNeighborIndices));
         copyMem(prevLut, curLut, sizeof(prevLut));
     }
 
     void rollbackPrev()
     {
-        copyMem(curInitial, prevInitial, sizeof(curInitial));
         copyMem(neighborIndices, prevNeighborIndices, sizeof(neighborIndices));
         copyMem(curLut, prevLut, sizeof(curLut));
     }
 
     void snapshotBest()
     {
-        copyMem(bestInitial, curInitial, sizeof(bestInitial));
         copyMem(bestNeighborIndices, neighborIndices, sizeof(bestNeighborIndices));
         copyMem(bestLut, curLut, sizeof(bestLut));
     }
 
     // L mutations/step, explore for K steps then exploit, one-step rollback of the network and shift.
     // Returns the best rating, leaving that network in best*.
-    Rating rollingStepsFrom(unsigned long long sStart, unsigned int L, unsigned long long K, unsigned char mode, Rating cur, Rating best)
+    Rating rollingStepsFrom(unsigned long long sStart, unsigned int L, unsigned long long K, Rating cur, Rating best)
     {
         for (unsigned long long s = sStart; s < numberOfMutations; ++s)
         {
@@ -418,7 +339,7 @@ struct ScoreBpp9000
 
             for (unsigned int i = 0; i < L; ++i)
             {
-                mutate(mode, mutationSeed[s * BPP9000_MAX_CHANGES_PER_STEP + i]);
+                mutateWiring(mutationSeed[s * BPP9000_MAX_CHANGES_PER_STEP + i]);
             }
 
             const Rating r = advanceShift();
@@ -2719,7 +2640,7 @@ struct ScoreBpp9000
     }
 #else
     // AVX2: one step at a time; score() replays from tick 0 for every frame, like the reference.
-    static_assert(numberOfNeighbors == 3 && lutSize == 27, "the AVX2 ticks assume 3 neighbors");
+    static_assert(numberOfNeighbors == 2 && lutSize == 9, "the AVX2 ticks assume 2 neighbors");
     static_assert(populationThreshold % 16 == 0, "the gather tick walks 16 neurons per iteration");
 
     static constexpr bool useBitSlicedTick = (populationThreshold % 256 == 0) && (populationThreshold <= 2048);
@@ -2739,7 +2660,7 @@ struct ScoreBpp9000
     unsigned int slotIndex[numberOfNeighbors][gatherNeurons];
     unsigned long long packedLut[gatherNeurons];
 
-    // vpshufb controls per slot and 32-neuron group, and the LUT as 27 x 2 bit-planes.
+    // vpshufb controls per slot and 32-neuron group, and the LUT as 9 x 2 bit-planes.
     void buildBitSlicedCaches()
     {
         setMem(avxCtrl, sizeof(avxCtrl), 0x80);
@@ -2771,22 +2692,6 @@ struct ScoreBpp9000
         }
     }
 
-    void loadStatePlanes(const unsigned char* trits)
-    {
-        setMem(avxState, sizeof(avxState), 0);
-        for (unsigned long long n = 0; n < populationThreshold; ++n)
-        {
-            if (trits[n] == 1)
-            {
-                avxState[0][n >> 6] |= 1ULL << (n & 63);
-            }
-            else if (trits[n] == 2)
-            {
-                avxState[1][n >> 6] |= 1ULL << (n & 63);
-            }
-        }
-    }
-
     unsigned int stateTrit(unsigned int n) const
     {
         return (unsigned int)((avxState[0][n >> 6] >> (n & 63)) & 1) | ((unsigned int)((avxState[1][n >> 6] >> (n & 63)) & 1) << 1);
@@ -2798,7 +2703,7 @@ struct ScoreBpp9000
             _mm256_or_si256(_mm256_and_si256(lo, y), _mm256_and_si256(hi, z)));
     }
 
-    // Pass 1 fetches every neuron's three source trits; pass 2 runs the LUT mux tree, 256 neurons per vector.
+    // Pass 1 fetches every neuron's two source trits; pass 2 runs the LUT mux tree, 256 neurons per vector.
     void tickBitSliced()
     {
         const unsigned char* plane0 = (const unsigned char*)(const void*)avxState[0];
@@ -2838,10 +2743,8 @@ struct ScoreBpp9000
             const __m256i a1 = _mm256_loadu_si256((const __m256i*)(const void*)(avxIn[0][1] + w));
             const __m256i b0 = _mm256_loadu_si256((const __m256i*)(const void*)(avxIn[1][0] + w));
             const __m256i b1 = _mm256_loadu_si256((const __m256i*)(const void*)(avxIn[1][1] + w));
-            const __m256i c0 = _mm256_loadu_si256((const __m256i*)(const void*)(avxIn[2][0] + w));
-            const __m256i c1 = _mm256_loadu_si256((const __m256i*)(const void*)(avxIn[2][1] + w));
-            const __m256i out0 = lutTree(avxLut[0][0] + w, a0, a1, b0, b1, c0, c1);
-            const __m256i out1 = lutTree(avxLut[0][1] + w, a0, a1, b0, b1, c0, c1);
+            const __m256i out0 = lutTree(avxLut[0][0] + w, a0, a1, b0, b1);
+            const __m256i out1 = lutTree(avxLut[0][1] + w, a0, a1, b0, b1);
             _mm256_storeu_si256((__m256i*)(void*)(avxState[0] + w), out0);
             _mm256_storeu_si256((__m256i*)(void*)(avxState[1] + w), out1);
         }
@@ -2852,25 +2755,14 @@ struct ScoreBpp9000
         return _mm256_loadu_si256((const __m256i*)(const void*)(lut + (unsigned long long)e * 2 * avxWords));
     }
 
-    // The 27-entry ternary mux tree for one output plane, written out so it stays in registers.
-    static inline __m256i lutTree(const unsigned long long* lut,
-        __m256i a0, __m256i a1, __m256i b0, __m256i b1, __m256i c0, __m256i c1)
+    // The 9-entry ternary mux tree for one output plane, written out so it stays in registers.
+    static inline __m256i lutTree(const unsigned long long* lut, __m256i a0, __m256i a1, __m256i b0, __m256i b1)
     {
         const __m256i ak = _mm256_or_si256(a0, a1);
-        const __m256i bk = _mm256_or_si256(b0, b1);
-        const __m256i n0 = mux3(
+        return mux3(
             mux3(lutPlane(lut, 0), lutPlane(lut, 1), lutPlane(lut, 2), a0, a1, ak),
             mux3(lutPlane(lut, 3), lutPlane(lut, 4), lutPlane(lut, 5), a0, a1, ak),
-            mux3(lutPlane(lut, 6), lutPlane(lut, 7), lutPlane(lut, 8), a0, a1, ak), b0, b1, bk);
-        const __m256i n1 = mux3(
-            mux3(lutPlane(lut, 9), lutPlane(lut, 10), lutPlane(lut, 11), a0, a1, ak),
-            mux3(lutPlane(lut, 12), lutPlane(lut, 13), lutPlane(lut, 14), a0, a1, ak),
-            mux3(lutPlane(lut, 15), lutPlane(lut, 16), lutPlane(lut, 17), a0, a1, ak), b0, b1, bk);
-        const __m256i n2 = mux3(
-            mux3(lutPlane(lut, 18), lutPlane(lut, 19), lutPlane(lut, 20), a0, a1, ak),
-            mux3(lutPlane(lut, 21), lutPlane(lut, 22), lutPlane(lut, 23), a0, a1, ak),
-            mux3(lutPlane(lut, 24), lutPlane(lut, 25), lutPlane(lut, 26), a0, a1, ak), b0, b1, bk);
-        return mux3(n0, n1, n2, c0, c1, _mm256_or_si256(c0, c1));
+            mux3(lutPlane(lut, 6), lutPlane(lut, 7), lutPlane(lut, 8), a0, a1, ak), b0, b1, _mm256_or_si256(b0, b1));
     }
 
     void buildGatherCaches()
@@ -2899,12 +2791,11 @@ struct ScoreBpp9000
         return _mm256_and_si256(raw, _mm256_set1_epi32(0xFF));
     }
 
-    // 2 * (t0 + 3 * t1 + 9 * t2): the entry's bit offset inside the neuron's packed word.
-    static __m256i lutBitOffset(__m256i t0, __m256i t1, __m256i t2)
+    // 2 * (t0 + 3 * t1): the entry's bit offset inside the neuron's packed word.
+    static __m256i lutBitOffset(__m256i t0, __m256i t1)
     {
         const __m256i a = _mm256_add_epi32(t1, _mm256_slli_epi32(t1, 1));
-        const __m256i b = _mm256_add_epi32(t2, _mm256_slli_epi32(t2, 3));
-        return _mm256_slli_epi32(_mm256_add_epi32(t0, _mm256_add_epi32(a, b)), 1);
+        return _mm256_slli_epi32(_mm256_add_epi32(t0, a), 1);
     }
 
     // Eight trits, one in the low byte of each 32-bit lane.
@@ -2941,12 +2832,10 @@ struct ScoreBpp9000
         {
             const __m256i a0 = gatherSlot(neuronPrev, slotIndex[0] + n);
             const __m256i a1 = gatherSlot(neuronPrev, slotIndex[1] + n);
-            const __m256i a2 = gatherSlot(neuronPrev, slotIndex[2] + n);
             const __m256i b0 = gatherSlot(neuronPrev, slotIndex[0] + n + 8);
             const __m256i b1 = gatherSlot(neuronPrev, slotIndex[1] + n + 8);
-            const __m256i b2 = gatherSlot(neuronPrev, slotIndex[2] + n + 8);
-            storeEight(neuronOut + n, readPackedLut(n, lutBitOffset(a0, a1, a2)));
-            storeEight(neuronOut + n + 8, readPackedLut(n + 8, lutBitOffset(b0, b1, b2)));
+            storeEight(neuronOut + n, readPackedLut(n, lutBitOffset(a0, a1)));
+            storeEight(neuronOut + n + 8, readPackedLut(n + 8, lutBitOffset(b0, b1)));
         }
     }
 
@@ -2955,12 +2844,13 @@ struct ScoreBpp9000
         if constexpr (useBitSlicedTick)
         {
             buildBitSlicedCaches();
-            loadStatePlanes(curInitial);
+            setMem(avxState[0], sizeof(avxState[0]), 0);
+            setMem(avxState[1], sizeof(avxState[1]), 0xFF);
         }
         else
         {
             buildGatherCaches();
-            copyMem(neuronOut, curInitial, maxNumberOfNeurons);
+            setMem(neuronOut, maxNumberOfNeurons, TRIT_UNKNOWN);
         }
     }
 
@@ -3006,9 +2896,9 @@ struct ScoreBpp9000
 
             tick();
 
-            if (tritOf(controlIndex) != TRIT_UNKNOWN)
+            if (tritOf(outputNeuron) != TRIT_UNKNOWN)
             {
-                if (counter >= shift && tritOf(outputIndex) != targetOutputs[counter])
+                if (counter >= shift && tritOf(outputNeuron) != targetOutputs[counter])
                 {
                     failures++;
                 }
@@ -3037,14 +2927,13 @@ struct ScoreBpp9000
         }
     }
 
-    Rating computeScoreFromCurrent(unsigned int L, unsigned long long K, unsigned char mode)
+    Rating computeScoreFromCurrent(unsigned int L, unsigned long long K)
     {
-        activeMode = mode;
         Rating cur = advanceShift();
         Rating best = cur;
         parentRating = cur;
         snapshotBest();
-        return rollingStepsFrom(0, L, K, mode, cur, best);
+        return rollingStepsFrom(0, L, K, cur, best);
     }
 #endif
 
@@ -3068,25 +2957,24 @@ struct ScoreBpp9000
 
             tick();
 
-            if (tritOf(controlIndex) != TRIT_UNKNOWN)
+            if (tritOf(outputNeuron) != TRIT_UNKNOWN)
             {
                 if (counter >= first)
                 {
-                    outputs[counter - first] = (unsigned char)tritOf(outputIndex);
+                    outputs[counter - first] = (unsigned char)tritOf(outputNeuron);
                 }
                 counter++;
             }
         }
     }
 
-    // Standalone: root from the pubkey, walk with K = 0. Control/output must be set; the caller checks the nonce.
+    // Standalone: root from the pubkey, walk with K = 0. The caller checks the nonce.
     Rating computeScore(
         const unsigned char* publicKey,
         const unsigned char* nonce,
         const unsigned char* pRandom2Pool)
     {
         const unsigned int L = changesPerStep(nonce);
-        const unsigned char mode = modeOf(nonce);
 
         deriveRootMaterial(publicKey, pRandom2Pool);
         deriveMutationSeeds(publicKey, nonce, nullptr, pRandom2Pool);
@@ -3094,7 +2982,7 @@ struct ScoreBpp9000
 
         shift = 0;
         shiftLimit = shiftCap;
-        return computeScoreFromCurrent(L, 0, mode);
+        return computeScoreFromCurrent(L, 0);
     }
 
     void deriveRootANN(const unsigned char* rootSeed, const unsigned char* pRandom2Pool, ANN& out)
@@ -3131,10 +3019,9 @@ struct ScoreBpp9000
 
         const unsigned int L = changesPerStep(nonce);
         const unsigned long long K = nonce[2];
-        const unsigned char mode = modeOf(nonce);
 
         shift = parentShift;
-        return computeScoreFromCurrent(L, K, mode);
+        return computeScoreFromCurrent(L, K);
     }
 
     int getLastOutput(unsigned char* requestedOutput, int requestedSizeInBytes)
