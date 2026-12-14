@@ -37,6 +37,7 @@ struct Miner
     // The graded neuron. A tick on which it is not UNKNOWN is an emit.
     static constexpr unsigned long long outputNeuron = 0;
     static constexpr unsigned int MAX_CHANGES_PER_STEP = 10;
+    static constexpr unsigned char BPP9000_MODE_WIRING = 2;
     static constexpr unsigned long long numberOfLinks = populationThreshold * numberOfNeighbors;
     // shift advances while the frame error stays <= this value.
     static constexpr unsigned int advanceThreshold = BPP9000_ADVANCE_THRESHOLD;
@@ -224,9 +225,26 @@ struct Miner
         memcpy(bestLut, curLut, sizeof(bestLut));
     }
 
+    // nonce[1] layout: bits 0-3 = L in [1, MAX_CHANGES_PER_STEP], bits 4-5 = BPP9000_MODE_WIRING, bits 6-7 = 0.
     static unsigned int changesPerStep(const unsigned char* nonce)
     {
         return nonce[1] & 0x0F;
+    }
+
+    static bool isCanonicalNonceCommon(const unsigned char* nonce)
+    {
+        const unsigned int L = nonce[1] & 0x0F;
+        const unsigned char mode = (unsigned char)((nonce[1] >> 4) & 0x03);
+        return (nonce[0] == score_engine::AlgoType::Bpp9000)
+            && (L >= 1)
+            && (L <= MAX_CHANGES_PER_STEP)
+            && (mode == BPP9000_MODE_WIRING)
+            && ((nonce[1] & 0xC0) == 0);
+    }
+
+    static bool isCanonicalStandaloneNonce(const unsigned char* nonce)
+    {
+        return isCanonicalNonceCommon(nonce) && (nonce[2] == 0);
     }
 
     // Slides the frame while this fixed network holds it; stops when it cannot, or at shiftLimit.
@@ -323,9 +341,14 @@ struct Miner
         return computeScoreFromCurrent(L, K);
     }
 
-    // Standalone: root from the pubkey, walk with K = 0 (no explore).
+    // Standalone: root from the pubkey, walk with K = 0 (no explore). A non-canonical nonce rates worst.
     score_engine::Rating computeScore(const unsigned char* publicKey, const unsigned char* nonce)
     {
+        if (!isCanonicalStandaloneNonce(nonce))
+        {
+            parentRating = score_engine::Rating::worst();
+            return score_engine::Rating::worst();
+        }
         const unsigned int L = changesPerStep(nonce);
 
         deriveRootMaterial(publicKey);
