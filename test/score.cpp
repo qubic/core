@@ -2108,11 +2108,11 @@ TEST(TestQubicScoreFunction, Bpp9000PositiveSampleRegression)
 }
 
 // Walks from small-cone parents: neuron 0 depends on only c neurons, so most rewires miss its cone and the batches
-// fold many neutral steps, running the fix-up list close to SIMD_MAX_FIXUPS. The 11 fixupWalks wrote past
+// fold many neutral steps, running the fix-up list close to SIMD_MAX_FIXUPS. The 48 fixupWalks wrote past
 // wireFixups before the reserve was carried to the next lane. No walk here slides a frame. The path counts on the
 // cone rows are a record, not a check, and are re-measured out of tree when the batch code changes.
 
-static_assert(AntEngine::populationThreshold == 1024, "the tables below are for 1024 neurons");
+static_assert(AntEngine::populationThreshold == 128, "the tables below are for 128 neurons");
 static_assert(AntEngine::numberOfMutations == 1000, "the tables below are for 1000 mutations");
 static_assert(AntEngine::advanceThreshold == 3504, "the tables below are for advance threshold 3504");
 static_assert(AntEngine::sequenceLength == 8928 && AntEngine::windowWidth == 8760,
@@ -2217,17 +2217,54 @@ struct FixupWalk
 };
 
 static const FixupWalk fixupWalks[] = {
-    { 3451, 4,  8,  63,   3, 1, { 4239, 1, 4386, 1, 0x3f992710u } },
-    { 5788, 4,  7,  69, 168, 1, { 4240, 1, 4374, 1, 0x48c66db6u } },
-    {  405, 8, 10, 139,   3, 0, { 4238, 0, 4325, 0, 0x9786e709u } },
-    {  538, 8,  5,  14, 168, 1, { 4230, 1, 4431, 1, 0xc9fd00c6u } },
-    { 1830, 8,  9,  11, 168, 0, { 4260, 0, 4411, 0, 0x916ed5d0u } },
-    { 2786, 8, 10, 107, 168, 2, { 4207, 2, 4368, 2, 0x67d805fdu } },
-    { 3932, 8,  3, 135, 168, 2, { 4234, 2, 4408, 2, 0x30a068edu } },
-    { 6061, 8,  8, 178,   3, 1, { 4245, 1, 4481, 1, 0xd991a2e8u } },
-    { 7094, 8,  5,  80, 168, 2, { 4237, 2, 4344, 2, 0x0dfc25ffu } },
-    { 8287, 8,  7,  33,   3, 1, { 4205, 1, 4372, 1, 0xec94a260u } },
-    { 8431, 8,  9,  27,   3, 1, { 4237, 1, 4342, 1, 0x93a062d8u } }
+    {   862, 1,  7, 118, 168, 1, { 4248, 1, 4417, 1, 0x02c66dbbu } },
+    {   908, 1, 10,  56, 168, 2, { 4227, 2, 4416, 2, 0x3ef062e1u } },
+    {  5447, 1,  4, 217,   3, 2, { 4246, 2, 4416, 2, 0xe4accfcau } },
+    {  6411, 1,  9, 213,   3, 0, { 4229, 0, 4344, 0, 0xc31154b0u } },
+    { 15251, 1,  6, 178,   3, 2, { 4213, 2, 4416, 2, 0xf3f9b888u } },
+    {   431, 2,  6,  43,   3, 2, { 4234, 2, 4416, 2, 0xd6142432u } },
+    {   665, 2,  9, 193,   3, 2, { 4272, 2, 4417, 2, 0x03eef492u } },
+    {   886, 2,  8, 250, 168, 1, { 4220, 1, 4343, 1, 0x3daeb708u } },
+    {   935, 2,  9, 150,   3, 2, { 4232, 2, 4372, 2, 0x1531ba5eu } },
+    {  1058, 2,  9, 150, 168, 2, { 4225, 2, 4344, 2, 0x74f0dc3du } },
+    {  1559, 2,  4,  39,   3, 2, { 4248, 2, 4344, 2, 0x330829e4u } },
+    {  1735, 2,  9, 146,   3, 1, { 4243, 1, 4373, 1, 0x7ca0785cu } },
+    {  2197, 2,  3,   9,   3, 1, { 4262, 1, 4343, 1, 0xa46c6e34u } },
+    {  2457, 2,  2,  91,   3, 0, { 4259, 0, 4310, 0, 0x49315480u } },
+    {    85, 4,  9, 105,   3, 1, { 4248, 1, 4355, 1, 0xffb5160eu } },
+    {   136, 4,  9, 236, 168, 1, { 4242, 1, 4343, 1, 0xf92f0a1fu } },
+    {   300, 4,  5, 237, 168, 0, { 4245, 0, 4416, 0, 0xda343c01u } },
+    {   373, 4, 10,  93,   3, 1, { 4254, 1, 4417, 1, 0xcc9adf84u } },
+    {   772, 4,  6, 232, 168, 1, { 4243, 1, 4343, 1, 0x1a52baefu } },
+    {  1146, 4,  8, 170, 168, 0, { 4236, 0, 4416, 0, 0xc576f641u } },
+    {  1213, 4, 10, 102,   3, 1, { 4241, 1, 4343, 1, 0x8b1ebbc0u } },
+    {  1294, 4, 10, 114, 168, 1, { 4239, 1, 4417, 1, 0x5ef30c93u } },
+    {  2132, 4,  8, 148, 168, 2, { 4239, 2, 4372, 2, 0x7b3c664au } },
+    {  2527, 4, 10,  80,   3, 1, { 4211, 1, 4305, 1, 0x376c81dfu } },
+    {  2812, 4,  3, 106, 168, 1, { 4232, 1, 4416, 1, 0xf01de189u } },
+    {  2954, 4,  3, 125, 168, 2, { 4234, 2, 4342, 2, 0x1f9fb175u } },
+    {  3126, 4,  4,  25, 168, 0, { 4212, 0, 4311, 0, 0x909537acu } },
+    {  3175, 4,  2, 181,   3, 1, { 4217, 1, 4355, 1, 0x65941bbdu } },
+    {  3416, 4,  7, 244, 168, 2, { 4267, 2, 4312, 2, 0xb39b69e8u } },
+    {  3853, 4,  8, 164,   3, 1, { 4215, 1, 4388, 1, 0xe9a4e726u } },
+    {  4048, 4, 10,  34, 168, 1, { 4255, 1, 4388, 1, 0x62249ecbu } },
+    {  4286, 4,  8, 134, 168, 2, { 4236, 2, 4416, 2, 0x04d2404du } },
+    {  4527, 4, 10, 197,   3, 0, { 4246, 0, 4312, 0, 0x592a4dc8u } },
+    {  4669, 4, 10, 216,   3, 1, { 4229, 1, 4478, 1, 0xc251b836u } },
+    {  4801, 4, 10, 104,   3, 1, { 4248, 1, 4393, 1, 0xd452c56fu } },
+    {  4869, 4,  9,  23,   3, 0, { 4242, 0, 4344, 0, 0x01ee13b8u } },
+    {  4928, 4,  7,  54, 168, 2, { 4238, 2, 4344, 2, 0x7bbee65fu } },
+    {  5411, 4,  7, 168,   3, 2, { 4202, 2, 4344, 2, 0x33be51b3u } },
+    {  5549, 4,  7, 237,   3, 2, { 4254, 2, 4388, 2, 0x33ca6316u } },
+    {  5723, 4,  6, 113,   3, 2, { 4232, 2, 4492, 2, 0x46f0f020u } },
+    {   574, 8,  2,  77, 168, 1, { 4221, 1, 4373, 1, 0xdb6a6c5fu } },
+    {  3686, 8, 10, 134, 168, 2, { 4226, 2, 4327, 2, 0xed4a60beu } },
+    {  4251, 8, 10, 248,   3, 0, { 4216, 0, 4418, 0, 0xeee7d951u } },
+    {  4261, 8,  7, 123,   3, 1, { 4229, 1, 4343, 1, 0x40da0098u } },
+    {  5024, 8,  7,  69, 168, 2, { 4229, 2, 4344, 2, 0x7734060fu } },
+    {  7104, 8,  5, 211, 168, 0, { 4218, 0, 4393, 0, 0x8f572932u } },
+    {  7779, 8,  9, 232,   3, 0, { 4248, 0, 4403, 0, 0x6eb6e1d6u } },
+    {  8880, 8,  9,  53, 168, 0, { 4225, 0, 4371, 0, 0x40fb5892u } }
 };
 
 struct ConeCase
@@ -2242,25 +2279,24 @@ struct ConeCase
 // Row comments: accept batches by lane width, acceptHandoff (timed out), accept-to-steps, npTail lanes (in accept
 // batches), batches ended by the fix-up cap.
 static const ConeCase coneCases[] = {
-    // accept64 29, accept32 3, handoff 1 (1), npTail 384 (363), cap 1
-    { 16,  4, 1,  1, { { 4417, 1, 4417, 1, 0xe11261c9u }, { 4417, 1, 4417, 1, 0x910432e0u } } },
-    // accept64 2, accept32 1, toSteps 1, npTail 335, cap 1
-    { 24,  8, 0,  1, { { 4222, 0, 4382, 0, 0x61deb43bu }, { 4222, 0, 4222, 0, 0x61deb43bu } } },
-    // accept64 12, accept32 2, toSteps 1, npTail 263, cap 18
-    { 27,  8, 0, 10, { { 4261, 0, 4344, 0, 0x40ce84a0u }, { 4212, 0, 4261, 0, 0x1fa4563fu } } },
-    // accept64 6, accept32 1, npTail 96 (82), cap 2
-    { 28,  8, 1,  1, { { CONE_INVALID, 1, CONE_INVALID, 1, 0x14d752f4u },
-                       { 4343, 1, CONE_INVALID, 1, 0x21b5f391u } } },
-    // accept64 28, accept32 63, handoff 60 (50), toSteps 6, npTail 401 (376), cap 1
-    { 31,  8, 1, 10, { { 4417, 1, CONE_INVALID, 1, 0x7a49fe04u }, { 4417, 1, 4417, 1, 0x9f93979du } } },
-    // accept64 31, accept32 4, handoff 5 (3), toSteps 1, npTail 365 (347), cap 1
-    { 40, 16, 1,  1, { { 4417, 1, 4417, 1, 0x2b004688u }, { 4417, 1, 4417, 1, 0x21f8a69au } } },
-    // accept64 24, accept32 57, handoff 47 (39), toSteps 5, npTail 402 (372), cap 2
-    { 43, 16, 1, 10, { { 4417, 1, CONE_INVALID, 1, 0x6134a301u }, { 4417, 1, 4417, 1, 0x54359033u } } },
-    // accept64 32, accept32 6, handoff 6 (4), npTail 394 (370)
-    { 52, 64, 1,  1, { { 4417, 1, 4417, 1, 0x10bd9d19u }, { 4417, 1, 4417, 1, 0x07f422eau } } },
-    // accept64 32, accept32 28, handoff 24 (24), toSteps 2, npTail 373 (357), cap 3
-    { 55, 64, 1, 10, { { 4343, 1, CONE_INVALID, 1, 0x12591236u }, { 4343, 1, 4343, 1, 0xeb889455u } } }
+    // accept64 28, accept32 44, handoff 24 (22), toSteps 5, npTail 459 (432), cap 1
+    { 16,  4, 1,  1, { { 4417, 1, 4417, 1, 0xca69d97du }, { 4417, 1, 4417, 1, 0xcda75584u } } },
+    // npTail 446, no accept batch
+    { 24,  8, 0,  1, { { 4221, 0, 4382, 0, 0x8f4220a8u }, { 4221, 0, 4221, 0, 0x8f4220a8u } } },
+    // accept64 3, accept32 2, toSteps 1, npTail 342
+    { 27,  8, 0, 10, { { 4223, 0, 4344, 0, 0x4cf0e45du }, { 4223, 0, 4223, 0, 0x4cf0e45du } } },
+    // accept64 12, accept32 23, handoff 18 (17), toSteps 7, npTail 177 (159)
+    { 28,  8, 1,  1, { { CONE_INVALID, 1, CONE_INVALID, 1, 0xd6b4a419u }, { 4343, 1, CONE_INVALID, 1, 0x4dc58abdu } } },
+    // accept64 8, accept32 233, handoff 177 (175), toSteps 61, npTail 450 (320), cap 1
+    { 31,  8, 1, 10, { { 4417, 1, CONE_INVALID, 1, 0xc08e0429u }, { 4417, 1, 4417, 1, 0xadbc5a90u } } },
+    // accept64 30, accept32 53, handoff 35 (34), toSteps 11, npTail 456 (415)
+    { 40, 16, 1,  1, { { 4417, 1, 4417, 1, 0x99b36c7fu }, { 4417, 1, 4417, 1, 0xd5e4cc16u } } },
+    // accept64 10, accept32 164, handoff 119 (115), toSteps 38, npTail 441 (303)
+    { 43, 16, 1, 10, { { 4417, 1, CONE_INVALID, 1, 0xb969a7f5u }, { 4417, 1, 4417, 1, 0xf7d23f45u } } },
+    // accept64 31, accept32 40, handoff 34 (25), toSteps 2, npTail 417 (393)
+    { 52, 64, 1,  1, { { 4417, 1, 4417, 1, 0xd1ea6a22u }, { 4417, 1, 4417, 1, 0x784450abu } } },
+    // accept64 8, accept32 225, handoff 172 (168), toSteps 54, npTail 442 (277)
+    { 55, 64, 1, 10, { { 4343, 1, CONE_INVALID, 1, 0xf3a83491u }, { 4343, 1, 4343, 1, 0x5228e08fu } } }
 };
 
 static unsigned int coneLcg(unsigned int s)
