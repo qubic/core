@@ -615,7 +615,7 @@ struct ContractStateChangeInfo
 // QBAY: on-chain random drop state appended to StateData (zero-padded, existing data untouched). Set the epoch to the
 // epoch in which the new QBAY code is deployed.
 // QVAULT: voting activity of the stakers appended to StateData (zero-padded, existing data untouched).
-constexpr ContractStateChangeInfo contractStateChangeInfos[] = { { QUSINO_CONTRACT_INDEX, RESET, 234}, { QBAY_CONTRACT_INDEX, PADDING, 242 }, { QVAULT_CONTRACT_INDEX, PADDING, 243 } };
+constexpr ContractStateChangeInfo contractStateChangeInfos[] = { { QUSINO_CONTRACT_INDEX, RESET, 234}, { QBAY_CONTRACT_INDEX, PADDING, 242 }, { QVAULT_CONTRACT_INDEX, PADDING, 244 } };
 constexpr unsigned int contractStateChangeCount = sizeof(contractStateChangeInfos) / sizeof(contractStateChangeInfos[0]);
 
 
