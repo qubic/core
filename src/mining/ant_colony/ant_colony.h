@@ -25,7 +25,8 @@ static constexpr unsigned long long ANT_CHILD_HEAD_BY_PARENT_SIZE =
 static_assert(ANT_CHILD_HEAD_BY_PARENT_SIZE >= 2ULL * ANT_MAX_NODES_PER_EPOCH,
     "child-head-by-parent map must stay at or below 50% load so its set() cannot fail");
 // One entry per identity holding a tree. Unlike the map above, nothing caps how many identities
-// submit, so this one CAN fill - commit() fails closed with RejectMinerIndexFull.
+// submit, so this one CAN fill. commit() fails closed with RejectMinerIndexFull only while
+// ANT_MAX_CHILDREN_PER_PARENT is set, without a cap a new identity is accepted without an entry.
 static constexpr unsigned long long ANT_CHILD_HEAD_BY_MINER_SIZE = 2ULL * MAX_NUMBER_OF_MINERS;
 
 // How many ANN the epoch's harvest keeps. The target is the LUT with the best error, so this is
@@ -146,7 +147,7 @@ enum ValidityResult
     RejectTickOutOfRange,
     RejectReplay,                // (pubkey, parentRef, nonce) already committed this epoch
     RejectDedupFull,
-    RejectMinerIndexFull,        // more than MAX_NUMBER_OF_MINERS identities hold a tree this epoch
+    RejectMinerIndexFull,        // the identity map is full while ANT_MAX_CHILDREN_PER_PARENT is set
     RejectNonCanonicalNonce,     // no score: nonce refused, walk timed out, the child's data does not reach its
                                  // parent's shift, or the child does not beat its parent rated on that data
     SkippedSupersededInTick,     // the sender has another solution at a higher index in the same tick; not looked at, refunded
@@ -1211,11 +1212,12 @@ inline ValidityResult AntColony<ScoreT>::commit(const AntCommitInput& in, const 
             _childHeadByParent->set(in.parentRef, newIdx);   // cannot fail, see the static_assert on its size
         }
     }
-    if (!headClaimed)
+    if (!headClaimed && ANT_MAX_CHILDREN_PER_PARENT != 0)
     {
-        // Fail closed. Degrading instead, accepting the node but leaving the identity without a
-        // chain head, would leave its children uncounted and silently disable its cap. Released
-        // first: this touches _dedup, which must not be reached under the head-map lock.
+        // Fail closed while a child cap is set. Accepting the node without a chain head would leave
+        // the identity's children uncounted and silently disable its cap. With no cap the count is
+        // never read, so the node is accepted without a head. Released first: this touches _dedup,
+        // which must not be reached under the head-map lock.
         _dedup->remove(dedupKey);
         recordReject(ValidityResult::RejectMinerIndexFull);
         return ValidityResult::RejectMinerIndexFull;
@@ -1640,7 +1642,8 @@ inline bool AntColony<ScoreT>::rebuildDerivedState()
         {
             _childHeadByMiner->get(rec.pubkey, prevHead);
             _records[i].nextSiblingIdx = prevHead;
-            if (_childHeadByMiner->set(rec.pubkey, i) == QPI::NULL_INDEX)
+            const bool headClaimed = (_childHeadByMiner->set(rec.pubkey, i) != QPI::NULL_INDEX);
+            if (!headClaimed && ANT_MAX_CHILDREN_PER_PARENT != 0)
             {
                 antSnapshotFailure(L"miner index full, record", i, 0);
                 return false;

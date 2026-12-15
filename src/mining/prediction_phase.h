@@ -25,7 +25,10 @@ static constexpr unsigned char PREDICTION_NO_ANSWER = 2;
 static constexpr unsigned int PREDICTION_NO_RANKING_KEY = 0xFFFFFFFFU;
 // The ranking key holds the accuracy as correct * PREDICTION_ACCURACY_ONE / hours.
 static constexpr unsigned int PREDICTION_ACCURACY_ONE = 0x10000;
+// Entries identities that are not computors can take, the rest is kept for the computors.
+static constexpr unsigned int PREDICTION_MAX_CANDIDATES = MAX_NUMBER_OF_MINERS - NUMBER_OF_COMPUTORS;
 
+static_assert(MAX_NUMBER_OF_MINERS > NUMBER_OF_COMPUTORS, "the prediction table must hold every computor");
 static_assert(PREDICTION_MAX_HOURS <= 0xFF, "the prediction ranking key holds the counted hours in 8 bits");
 static_assert(PREDICTION_MAX_HOURS * PREDICTION_MAX_HOURS < PREDICTION_ACCURACY_ONE,
     "two different accuracies must give two different ranking keys");
@@ -128,7 +131,8 @@ struct PredictionPhase
 
     // True if an accepted solution with this rating changes the identity's state; its answers are needed then.
     // A solution with more than BPP9000_PREDICTION_THRESHOLD errors in its frame never answers, at any shift.
-    bool needsAnswers(const m256i& publicKey, const score_engine::Rating& rating) const
+    // A new identity that is not a computor finds room only while fewer than PREDICTION_MAX_CANDIDATES are in.
+    bool needsAnswers(const m256i& publicKey, const score_engine::Rating& rating, bool isComputor) const
     {
         if (rating.error > BPP9000_PREDICTION_THRESHOLD)
         {
@@ -137,7 +141,11 @@ struct PredictionPhase
         const int index = find(publicKey);
         if (index < 0)
         {
-            return count < MAX_NUMBER_OF_MINERS;
+            if (isComputor)
+            {
+                return count < MAX_NUMBER_OF_MINERS;
+            }
+            return count - computorsQualified < PREDICTION_MAX_CANDIDATES;
         }
         return isSwitched() || rating.isBetterThan(entries[index].best);
     }
