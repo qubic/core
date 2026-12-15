@@ -187,13 +187,60 @@ struct ESCROW : public ContractBase
         while (locals.elementIndex != NULL_INDEX)
         {
             locals.assetWithAmount = state.get()._reservedAssets.element(locals.elementIndex);
-            if (locals.assetWithAmount.name == input.assetName && locals.assetWithAmount.issuer == input.issuer)
+            if (locals.assetWithAmount.name == input.assetName
+                && locals.assetWithAmount.issuer == input.issuer
+                && locals.assetWithAmount.amount < MAX_AMOUNT)
             {
-                output.amount = locals.assetWithAmount.amount;
-                break;
+                output.amount += sint64(locals.assetWithAmount.amount);
             }
 
             locals.elementIndex = state.get()._reservedAssets.nextElementIndex(locals.elementIndex);
+        }
+    }
+
+    struct _ReleaseReservedShares_input
+    {
+        id owner;
+        id issuer;
+        uint64 assetName;
+        uint64 amount;
+    };
+
+    struct _ReleaseReservedShares_output
+    {
+    };
+
+    struct _ReleaseReservedShares_locals
+    {
+        sint64 elementIndex;
+        AssetWithAmount assetWithAmount;
+    };
+
+    PRIVATE_PROCEDURE_WITH_LOCALS(_ReleaseReservedShares)
+    {
+        locals.elementIndex = state.get()._reservedAssets.headIndex(input.owner);
+        while (locals.elementIndex != NULL_INDEX)
+        {
+            locals.assetWithAmount = state.get()._reservedAssets.element(locals.elementIndex);
+            if (locals.assetWithAmount.name != input.assetName || locals.assetWithAmount.issuer != input.issuer)
+            {
+                locals.elementIndex = state.get()._reservedAssets.nextElementIndex(locals.elementIndex);
+            }
+            else if (locals.assetWithAmount.amount >= MAX_AMOUNT)
+            {
+                locals.elementIndex = state.mut()._reservedAssets.remove(locals.elementIndex);
+            }
+            else if (locals.assetWithAmount.amount <= input.amount)
+            {
+                input.amount -= locals.assetWithAmount.amount;
+                locals.elementIndex = state.mut()._reservedAssets.remove(locals.elementIndex);
+            }
+            else
+            {
+                locals.assetWithAmount.amount -= input.amount;
+                state.mut()._reservedAssets.replace(locals.elementIndex, locals.assetWithAmount);
+                break;
+            }
         }
     }
 
@@ -271,7 +318,7 @@ struct ESCROW : public ContractBase
                 locals.tempAsset.issuer = input.offeredAssets.get(locals.counter).issuer;
                 locals.availableTokenAmount = qpi.numberOfShares(locals.tempAsset, {qpi.invocator(), SELF_INDEX, false, false}, {qpi.invocator(), SELF_INDEX, false, false}) - state.get()._numberOfReservedShares_output.amount;
                 if (input.offeredAssets.get(locals.counter).amount >= MAX_AMOUNT
-                        || input.offeredAssets.get(locals.counter).amount < 0
+                        || input.offeredAssets.get(locals.counter).amount == 0
                         || locals.availableTokenAmount < 0
                         || uint64(locals.availableTokenAmount) < input.offeredAssets.get(locals.counter).amount)
                 {
@@ -290,7 +337,7 @@ struct ESCROW : public ContractBase
         {
             for (locals.counter = 0; locals.counter < input.requestedAssetsNumber; locals.counter++)
             {
-                if (input.requestedAssets.get(locals.counter).amount >= MAX_AMOUNT || input.requestedAssets.get(locals.counter).amount < 0)
+                if (input.requestedAssets.get(locals.counter).amount >= MAX_AMOUNT || input.requestedAssets.get(locals.counter).amount == 0)
                 {
                     locals.error = true;
                     break;
@@ -356,7 +403,9 @@ struct ESCROW : public ContractBase
                 while (locals.elementIndex != NULL_INDEX)
                 {
                     locals.tempAssetWithAmount = state.get()._reservedAssets.element(locals.elementIndex);
-                    if (locals.tempAssetWithAmount.name == input.offeredAssets.get(locals.counter).name && locals.tempAssetWithAmount.issuer == input.offeredAssets.get(locals.counter).issuer)
+                    if (locals.tempAssetWithAmount.name == input.offeredAssets.get(locals.counter).name
+                        && locals.tempAssetWithAmount.issuer == input.offeredAssets.get(locals.counter).issuer
+                        && locals.tempAssetWithAmount.amount < MAX_AMOUNT)
                     {
                         locals.tempAssetWithAmount.amount += input.offeredAssets.get(locals.counter).amount;
                         state.mut()._reservedAssets.replace(locals.elementIndex, locals.tempAssetWithAmount);
@@ -376,10 +425,7 @@ struct ESCROW : public ContractBase
         uint64 counter;
         sint64 transferredShares;
         sint64 transferredFeeShares;
-        sint64 elementIndex;
-        sint64 elementIndex2;
         uint64 requestedQuAndFee;
-        AssetWithAmount tempAssetWithAmount;
         Asset tempAsset;
         EscrowAsset wrapper;
         uint64 tempAmount;
@@ -387,6 +433,8 @@ struct ESCROW : public ContractBase
         sint64 availableTokenAmount;
         sint64 transferResult;
         bit error;
+        _ReleaseReservedShares_input releaseReservedShares_input;
+        _ReleaseReservedShares_output releaseReservedShares_output;
     };
 
     PUBLIC_PROCEDURE_WITH_LOCALS(AcceptDeal)
@@ -415,7 +463,9 @@ struct ESCROW : public ContractBase
                 locals.tempAsset.assetName = locals.tempDeal.requestedAssets.get(locals.counter).name;
                 locals.tempAsset.issuer = locals.tempDeal.requestedAssets.get(locals.counter).issuer;
                 locals.availableTokenAmount = qpi.numberOfShares(locals.tempAsset, {qpi.invocator(), SELF_INDEX, false, false}, {qpi.invocator(), SELF_INDEX, false, false}) - state.get()._numberOfReservedShares_output.amount;
-                if (locals.availableTokenAmount < 0 || uint64(locals.availableTokenAmount) < locals.tempDeal.requestedAssets.get(locals.counter).amount)
+                if (locals.tempDeal.requestedAssets.get(locals.counter).amount == 0
+                        || locals.availableTokenAmount < 0
+                        || uint64(locals.availableTokenAmount) < locals.tempDeal.requestedAssets.get(locals.counter).amount)
                 {
                     locals.error = true;
                     break;
@@ -429,6 +479,12 @@ struct ESCROW : public ContractBase
 
             for (locals.counter = 0; locals.counter < locals.tempDeal.offeredAssetsNumber; locals.counter++)
             {
+                if (locals.tempDeal.offeredAssets.get(locals.counter).amount == 0)
+                {
+                    locals.error = true;
+                    break;
+                }
+
                 if (locals.tempDeal.offeredAssets.get(locals.counter).issuer == NULL_ID)
                 {
                     locals.requestedQuAndFee = sadd(smul(locals.tempDeal.offeredAssets.get(locals.counter).amount, ESCROW_FEE_PER_SHARE), locals.requestedQuAndFee);
@@ -497,31 +553,12 @@ struct ESCROW : public ContractBase
                 state.mut()._earnedTokens.add(locals.wrapper);
             }
 
-            state.mut()._numberOfReservedShares_input.issuer = locals.tempDeal.offeredAssets.get(locals.counter).issuer;
-            state.mut()._numberOfReservedShares_input.assetName = locals.tempDeal.offeredAssets.get(locals.counter).name;
-            state.mut()._numberOfReservedShares_input.owner = locals.dealOwner;
-            CALL(_NumberOfReservedShares, state.mut()._numberOfReservedShares_input, state.mut()._numberOfReservedShares_output);
-            locals.elementIndex = state.get()._reservedAssets.headIndex(locals.dealOwner);
-            while (locals.elementIndex != NULL_INDEX)
-            {
-                locals.tempAssetWithAmount = state.get()._reservedAssets.element(locals.elementIndex);
-                if (locals.tempAssetWithAmount.name == locals.tempDeal.offeredAssets.get(locals.counter).name
-                    && locals.tempAssetWithAmount.issuer == locals.tempDeal.offeredAssets.get(locals.counter).issuer)
-                {
-                    if (state.get()._numberOfReservedShares_output.amount - locals.transferredShares - locals.transferredFeeShares <= 0)
-                    {
-                        state.mut()._reservedAssets.remove(locals.elementIndex);
-                    }
-                    else
-                    {
-                        locals.tempAssetWithAmount.amount -= locals.transferredShares;
-                        locals.tempAssetWithAmount.amount -= locals.transferredFeeShares;
-                        state.mut()._reservedAssets.replace(locals.elementIndex, locals.tempAssetWithAmount);
-                    }
-                    break;
-                }
-                locals.elementIndex = state.get()._reservedAssets.nextElementIndex(locals.elementIndex);
-            }
+            // the deal is removed below in any case, so always release everything it reserved
+            locals.releaseReservedShares_input.owner = locals.dealOwner;
+            locals.releaseReservedShares_input.issuer = locals.tempDeal.offeredAssets.get(locals.counter).issuer;
+            locals.releaseReservedShares_input.assetName = locals.tempDeal.offeredAssets.get(locals.counter).name;
+            locals.releaseReservedShares_input.amount = locals.tempDeal.offeredAssets.get(locals.counter).amount;
+            CALL(_ReleaseReservedShares, locals.releaseReservedShares_input, locals.releaseReservedShares_output);
         }
 
         if (locals.transferResult >= 0)
@@ -605,7 +642,7 @@ struct ESCROW : public ContractBase
 
         state.mut()._dealIndexOwnerMap.removeByKey(input.index);
 
-        locals.dealIndexInCollection = state.get()._acceptorDealIndexes.headIndex(qpi.invocator());
+        locals.dealIndexInCollection = state.get()._acceptorDealIndexes.headIndex(locals.tempDeal.acceptorId);
         while (locals.dealIndexInCollection != NULL_INDEX)
         {
             if (state.get()._acceptorDealIndexes.element(locals.dealIndexInCollection) == input.index)
@@ -677,10 +714,10 @@ struct ESCROW : public ContractBase
         Deal tempDeal;
         uint64 counter;
         sint64 dealIndexInCollection;
-        sint64 elementIndex;
-        AssetWithAmount tempAssetWithAmount;
         uint64 quForReturn;
         id dealOwner;
+        _ReleaseReservedShares_input releaseReservedShares_input;
+        _ReleaseReservedShares_output releaseReservedShares_output;
     };
 
     PUBLIC_PROCEDURE_WITH_LOCALS(CancelDeal)
@@ -701,30 +738,11 @@ struct ESCROW : public ContractBase
 
         for (locals.counter = 0; locals.counter < locals.tempDeal.offeredAssetsNumber; locals.counter++)
         {
-            state.mut()._numberOfReservedShares_input.issuer = locals.tempDeal.offeredAssets.get(locals.counter).issuer;
-            state.mut()._numberOfReservedShares_input.assetName = locals.tempDeal.offeredAssets.get(locals.counter).name;
-            state.mut()._numberOfReservedShares_input.owner = qpi.invocator();
-            CALL(_NumberOfReservedShares, state.mut()._numberOfReservedShares_input, state.mut()._numberOfReservedShares_output);
-            locals.elementIndex = state.get()._reservedAssets.headIndex(qpi.invocator());
-            while (locals.elementIndex != NULL_INDEX)
-            {
-                locals.tempAssetWithAmount = state.get()._reservedAssets.element(locals.elementIndex);
-                if (locals.tempAssetWithAmount.name == locals.tempDeal.offeredAssets.get(locals.counter).name
-                    && locals.tempAssetWithAmount.issuer == locals.tempDeal.offeredAssets.get(locals.counter).issuer)
-                {
-                    if (state.get()._numberOfReservedShares_output.amount - locals.tempDeal.offeredAssets.get(locals.counter).amount <= 0)
-                    {
-                        state.mut()._reservedAssets.remove(locals.elementIndex);
-                        break;
-                    }
-                    else
-                    {
-                        locals.tempAssetWithAmount.amount -= locals.tempDeal.offeredAssets.get(locals.counter).amount;
-                        state.mut()._reservedAssets.replace(locals.elementIndex, locals.tempAssetWithAmount);
-                    }
-                }
-                locals.elementIndex = state.get()._reservedAssets.nextElementIndex(locals.elementIndex);
-            }
+            locals.releaseReservedShares_input.owner = qpi.invocator();
+            locals.releaseReservedShares_input.issuer = locals.tempDeal.offeredAssets.get(locals.counter).issuer;
+            locals.releaseReservedShares_input.assetName = locals.tempDeal.offeredAssets.get(locals.counter).name;
+            locals.releaseReservedShares_input.amount = locals.tempDeal.offeredAssets.get(locals.counter).amount;
+            CALL(_ReleaseReservedShares, locals.releaseReservedShares_input, locals.releaseReservedShares_output);
 
             if (locals.tempDeal.offeredAssets.get(locals.counter).issuer == NULL_ID)
             {
@@ -931,10 +949,10 @@ struct ESCROW : public ContractBase
         uint64 counter;
         sint64 ownerIndex;
         sint64 dealIndex;
-        sint64 reservedAssetIndex;
         sint64 elementIndex;
-        AssetWithAmount tempAssetWithAmount;
         uint64 quForReturn;
+        _ReleaseReservedShares_input releaseReservedShares_input;
+        _ReleaseReservedShares_output releaseReservedShares_output;
     };
 
     BEGIN_EPOCH_WITH_LOCALS()
@@ -956,30 +974,11 @@ struct ESCROW : public ContractBase
                 locals.quForReturn = locals.tempDeal.offeredQU;
                 for (locals.counter = 0; locals.counter < locals.tempDeal.offeredAssetsNumber; locals.counter++)
                 {
-                    state.mut()._numberOfReservedShares_input.issuer = locals.tempDeal.offeredAssets.get(locals.counter).issuer;
-                    state.mut()._numberOfReservedShares_input.assetName = locals.tempDeal.offeredAssets.get(locals.counter).name;
-                    state.mut()._numberOfReservedShares_input.owner = locals.dealOwner;
-                    CALL(_NumberOfReservedShares, state.mut()._numberOfReservedShares_input, state.mut()._numberOfReservedShares_output);
-                    locals.reservedAssetIndex = state.get()._reservedAssets.headIndex(locals.dealOwner);
-                    while (locals.reservedAssetIndex != NULL_INDEX)
-                    {
-                        locals.tempAssetWithAmount = state.get()._reservedAssets.element(locals.reservedAssetIndex);
-                        if (locals.tempAssetWithAmount.name == locals.tempDeal.offeredAssets.get(locals.counter).name
-                            && locals.tempAssetWithAmount.issuer == locals.tempDeal.offeredAssets.get(locals.counter).issuer)
-                        {
-                            if (state.get()._numberOfReservedShares_output.amount - locals.tempDeal.offeredAssets.get(locals.counter).amount <= 0)
-                            {
-                                state.mut()._reservedAssets.remove(locals.reservedAssetIndex);
-                                break;
-                            }
-                            else
-                            {
-                                locals.tempAssetWithAmount.amount -= locals.tempDeal.offeredAssets.get(locals.counter).amount;
-                                state.mut()._reservedAssets.replace(locals.reservedAssetIndex, locals.tempAssetWithAmount);
-                            }
-                        }
-                        locals.reservedAssetIndex = state.get()._reservedAssets.nextElementIndex(locals.reservedAssetIndex);
-                    }
+                    locals.releaseReservedShares_input.owner = locals.dealOwner;
+                    locals.releaseReservedShares_input.issuer = locals.tempDeal.offeredAssets.get(locals.counter).issuer;
+                    locals.releaseReservedShares_input.assetName = locals.tempDeal.offeredAssets.get(locals.counter).name;
+                    locals.releaseReservedShares_input.amount = locals.tempDeal.offeredAssets.get(locals.counter).amount;
+                    CALL(_ReleaseReservedShares, locals.releaseReservedShares_input, locals.releaseReservedShares_output);
 
                     if (locals.tempDeal.offeredAssets.get(locals.counter).issuer == NULL_ID)
                     {
