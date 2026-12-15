@@ -122,8 +122,8 @@ static constexpr unsigned char BPP9000_TOPOLOGY_HASH[32] =
       0x2a, 0xba, 0x06, 0xe8, 0x75, 0x3a, 0xfb, 0x29, 0x74, 0xbc, 0xbe, 0xa6, 0xa6, 0x86, 0xd5, 0xda };
 static constexpr unsigned long long BPP9000_NUMBER_OF_INPUT_NEURONS = 18;
 static constexpr unsigned long long BPP9000_NUMBER_OF_OUTPUT_NEURONS = 1;
-static constexpr unsigned long long BPP9000_POPULATION_THRESHOLD = 1024;
-static constexpr unsigned long long BPP9000_NUMBER_OF_NEIGHBORS = 3;
+static constexpr unsigned long long BPP9000_POPULATION_THRESHOLD = 128;
+static constexpr unsigned long long BPP9000_NUMBER_OF_NEIGHBORS = 2;
 static constexpr unsigned long long BPP9000_NUMBER_OF_MUTATIONS = 1000;
 static constexpr unsigned long long BPP9000_MAX_NUMBER_OF_TICKS = 100000;
 static constexpr unsigned long long BPP9000_SEQUENCE_LENGTH = 24 * 365 + 24 * 7;

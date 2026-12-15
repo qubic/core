@@ -28,12 +28,6 @@ struct ScoreEngine
         return _bpp9000Score.loadTaskTargets(targets, count);
     }
 
-    // Derive the epoch's global control/output neurons from the digest; run once per epoch before scoring.
-    void deriveControlOutput(const unsigned char* digest, const unsigned char* randomPool)
-    {
-        _bpp9000Score.deriveControlOutput(digest, randomPool);
-    }
-
     unsigned int computeNeuraxonScore(const unsigned char* publicKey, const unsigned char* nonce, const unsigned char* randomPool)
     {
         // Neuraxon is a reserved placeholder - never executed, never yields a valid score.

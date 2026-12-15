@@ -49,9 +49,11 @@ static constexpr unsigned int POSITIVE_SAMPLE_CHAINS = 2;
 // Worker threads for the parallel path; min with hardware_concurrency and numSamples. 0 falls back to 1 (serial).
 static constexpr unsigned int TEST_NUMBER_OF_THREADS = 4;
 
-// Number of samples and worker threads for the Bpp9000Profile timing run, 0 runs all.
-static constexpr unsigned long long PROFILING_NUMBER_OF_SAMPLES = 48;
+// Worker threads for the Bpp9000Profile timing run, pinned so the figure stays comparable.
 static constexpr unsigned int MAX_NUMBER_OF_PROFILING_THREADS = 12;
+// Chains of gt_ant_production.csv the timing run walks, 0 runs all. A multiple of
+// MAX_NUMBER_OF_PROFILING_THREADS keeps every worker loaded to the end.
+static constexpr unsigned int PROFILING_NUMBER_OF_CHAINS = 48;
 
 static std::string trim(const std::string& s)
 {
@@ -85,24 +87,6 @@ static void loadSamples(std::vector<m256i>& seeds, std::vector<m256i>& pubkeys, 
         seeds.push_back(hexTo32Bytes(trim(rows[i + 1][0]), 32));
         pubkeys.push_back(hexTo32Bytes(trim(rows[i + 1][1]), 32));
         nonces.push_back(hexTo32Bytes(trim(rows[i + 1][2]), 32));
-    }
-}
-
-// gt_ant_production.csv rows as profiling inputs; limit 0 takes every row.
-static void loadProfileSamples(std::vector<m256i>& seeds, std::vector<m256i>& pubkeys, std::vector<m256i>& nonces, unsigned long long limit)
-{
-    auto rows = readCSV(PRODUCTION_ANT_FILE_NAME);
-    ASSERT_GT(rows.size(), 1u) << "missing/empty " << PRODUCTION_ANT_FILE_NAME;
-    unsigned long long n = rows.size() - 1;
-    if (limit != 0 && n > limit)
-    {
-        n = limit;
-    }
-    for (unsigned long long i = 0; i < n; ++i)
-    {
-        pubkeys.push_back(hexTo32Bytes(trim(rows[i + 1][2]), 32));
-        nonces.push_back(hexTo32Bytes(trim(rows[i + 1][3]), 32));
-        seeds.push_back(hexTo32Bytes(trim(rows[i + 1][5]), 32));
     }
 }
 
@@ -292,7 +276,6 @@ static unsigned int childAnnHash(const typename score_engine::ScoreBpp9000<Cfg>:
 template<typename Cfg>
 static void referenceLoadAnn(score_bpp9000_reference::Miner<Cfg>& ref, const typename score_engine::ScoreBpp9000<Cfg>::ANN& ann)
 {
-    memcpy(ref.curInitial, ann.initialNeuronValues, sizeof(ref.curInitial));
     for (unsigned long long i = 0; i < Cfg::populationThreshold * Cfg::numberOfNeighbors; ++i)
     {
         ref.neighborIndices[i] = ann.neighbor[i];
@@ -303,7 +286,6 @@ static void referenceLoadAnn(score_bpp9000_reference::Miner<Cfg>& ref, const typ
 template<typename Cfg>
 static void referenceBestAnn(const score_bpp9000_reference::Miner<Cfg>& ref, typename score_engine::ScoreBpp9000<Cfg>::ANN& out)
 {
-    memcpy(out.initialNeuronValues, ref.bestInitial, sizeof(out.initialNeuronValues));
     for (unsigned long long i = 0; i < Cfg::populationThreshold * Cfg::numberOfNeighbors; ++i)
     {
         out.neighbor[i] = (unsigned short)ref.bestNeighborIndices[i];
@@ -320,7 +302,7 @@ static score_engine::Rating referenceScoreFromParent(score_bpp9000_reference::Mi
     referenceLoadAnn<Cfg>(ref, parent);
     ref.deriveMutationSeeds(pubkey.m256i_u8, nonce.m256i_u8, anchor.m256i_u8);
     const score_engine::Rating rating = ref.computeScoreFromParentShift(parentShift, limit,
-        Ref::changesPerStep(nonce.m256i_u8), nonce.m256i_u8[2], Ref::modeOf(nonce.m256i_u8));
+        Ref::changesPerStep(nonce.m256i_u8), nonce.m256i_u8[2]);
     referenceBestAnn<Cfg>(ref, outAnn);
     return rating;
 }
@@ -345,8 +327,6 @@ static void runRefVsEngineConfig(const std::vector<m256i>& seeds, const std::vec
         {
             return;
         }
-        // The engine needs control/output derived explicitly; the reference folds it into initialize().
-        engine->deriveControlOutput(seeds[0].m256i_u8, enginePool.data());
         auto ref = std::make_unique<score_bpp9000_reference::Miner<Cfg>>();
         ref->initialize(seeds[0].m256i_u8);   // reference's own pool (own generator), once per thread
         if (!ref->loadTaskFromMemory(topo.data(), data.data()))
@@ -434,8 +414,6 @@ TEST(TestQubicScoreFunction, Bpp9000ProductionRegression)
         for (unsigned long long s = threadIdx; s < pubkeys.size(); s += numThreads)
         {
             const unsigned char* pool = pools[poolIndex[s]].data();
-            // Control/output come from the mining seed (as the tool's initialize did); derive before scoring.
-            engine->deriveControlOutput(uniqueSeeds[poolIndex[s]].m256i_u8, pool);
             const score_engine::Rating rating = engine->computeScore(pubkeys[s].m256i_u8, nonces[s].m256i_u8, pool);
             EXPECT_EQ(rating.error, golden[s]) << "gt_production row " << s;
             EXPECT_EQ(rating.shift, goldenShift[s]) << "gt_production row " << s;
@@ -443,30 +421,48 @@ TEST(TestQubicScoreFunction, Bpp9000ProductionRegression)
     });
 }
 
-// Ant-colony score seam (deriveRootANN + computeScoreFromParent)
-TEST(TestQubicScoreFunction, Bpp9000AntColonyRegression)
+// One node of an ant lineage: the child's nonce and anchor, with the rating and network hash it owes.
+struct AntNode
 {
-    // Group by chain each chain is a lineage - level 0 extends the derived root, level i extends level i-1's bestANN.
+    m256i nonce;
+    m256i anchor;
+    unsigned int score;
+    unsigned int shift;
+    unsigned int annHash;
+};
+
+// One lineage: depth 0 extends the identity's derived root, depth i extends depth i-1's bestANN.
+struct AntChain
+{
+    m256i pubkey;
+    unsigned int poolIndex;
+    std::vector<AntNode> nodes;   // indexed by depth
+};
+
+// The lineages, one random2 pool per distinct seed, and the production task. task points into
+// taskBytes, so a corpus is filled and used in place.
+struct AntCorpus
+{
+    std::vector<AntChain> chains;
+    std::vector<std::vector<unsigned char>> pools;
+    std::vector<unsigned char> taskBytes;
+    TaskBlocks task;
+};
+
+// What a chain walk cost.
+struct AntWalkStats
+{
+    unsigned long long calls;
+    double totalMs;
+};
+
+// Lineages of gt_ant_production.csv, grouped by chain id with node i at depth i.
+static void loadAntChains(std::vector<AntChain>& chains, std::vector<m256i>& uniqueSeeds)
+{
     auto rows = readCSV(PRODUCTION_ANT_FILE_NAME);
     ASSERT_GT(rows.size(), 1u) << "missing/empty " << PRODUCTION_ANT_FILE_NAME;
 
-    struct AntNode
-    {
-        m256i nonce;
-        m256i anchor;
-        unsigned int score;
-        unsigned int shift;
-        unsigned int annHash;
-    };
-    struct AntChain
-    {
-        m256i pubkey;
-        unsigned int poolIndex;
-        std::vector<AntNode> nodes;   // indexed by depth
-    };
-    std::vector<AntChain> chains;
     std::vector<int> chainIds;        // chain id per slot, first-seen order
-    std::vector<m256i> uniqueSeeds;
 
     for (unsigned long long i = 1; i < rows.size(); ++i)
     {
@@ -522,33 +518,48 @@ TEST(TestQubicScoreFunction, Bpp9000AntColonyRegression)
         }
         chain.nodes[(size_t)depth] = node;
     }
-    ASSERT_FALSE(chains.empty());
+}
 
-    std::vector<std::vector<unsigned char>> pools(uniqueSeeds.size());
+static void loadAntCorpus(AntCorpus& out)
+{
+    std::vector<m256i> uniqueSeeds;
+    loadAntChains(out.chains, uniqueSeeds);
+    ASSERT_FALSE(out.chains.empty());
+
+    out.pools.resize(uniqueSeeds.size());
     for (size_t k = 0; k < uniqueSeeds.size(); ++k)
     {
-        generatePool(uniqueSeeds[k], pools[k]);
+        generatePool(uniqueSeeds[k], out.pools[k]);
     }
 
-    auto taskBytes = readBinaryFile(PRODUCTION_TASK_FILE_NAME);
-    ASSERT_GT(taskBytes.size(), sizeof(score_task_file::TaskFileHeader)) << "missing/short " << PRODUCTION_TASK_FILE_NAME;
-    const TaskBlocks tb = taskSubview<ProductionConfig>(taskBytes);
+    out.taskBytes = readBinaryFile(PRODUCTION_TASK_FILE_NAME);
+    ASSERT_GT(out.taskBytes.size(), sizeof(score_task_file::TaskFileHeader)) << "missing/short " << PRODUCTION_TASK_FILE_NAME;
+    out.task = taskSubview<ProductionConfig>(out.taskBytes);
+}
 
-    // Thread across chains; a chain is sequential (each node's bestANN feeds the next depth's parent).
-    runWorkers(workerThreadCount(chains.size()), [&](unsigned int threadIdx, unsigned int numThreads)
+// Walks every chain on numThreads workers and checks each node against its golden. Threads across
+// chains, a chain is sequential since each node's bestANN is the next depth's parent.
+static AntWalkStats runAntChains(const AntCorpus& corpus, unsigned int numThreads)
+{
+    unsigned int threads = (numThreads == 0) ? 1u : numThreads;
+    if ((unsigned long long)threads > corpus.chains.size())
     {
-        auto engine = makeEngine<ProductionConfig>(tb.topo, tb.data);
+        threads = (unsigned int)corpus.chains.size();
+    }
+    std::vector<unsigned long long> threadCalls(threads, 0);
+    std::vector<double> threadMs(threads, 0.0);
+
+    runWorkers(threads, [&](unsigned int threadIdx, unsigned int nThreads)
+    {
+        auto engine = makeEngine<ProductionConfig>(corpus.task.topo, corpus.task.data);
         if (!engine)
         {
             return;
         }
-        for (size_t ci = threadIdx; ci < chains.size(); ci += numThreads)
+        for (size_t ci = threadIdx; ci < corpus.chains.size(); ci += nThreads)
         {
-            const AntChain& chain = chains[ci];
-            const unsigned char* pool = pools[chain.poolIndex].data();
-
-            // Control/output from the mining seed, then the identity's own root from its public key.
-            engine->deriveControlOutput(uniqueSeeds[chain.poolIndex].m256i_u8, pool);
+            const AntChain& chain = corpus.chains[ci];
+            const unsigned char* pool = corpus.pools[chain.poolIndex].data();
 
             score_engine::ScoreBpp9000<ProductionConfig>::ANN parent;
             engine->deriveRootANN(chain.pubkey.m256i_u8, pool, parent);   // depth 0's parent = this identity's own root
@@ -556,8 +567,15 @@ TEST(TestQubicScoreFunction, Bpp9000AntColonyRegression)
             for (size_t d = 0; d < chain.nodes.size(); ++d)
             {
                 const AntNode& node = chain.nodes[d];
+
+                const auto callStart = std::chrono::steady_clock::now();
                 const score_engine::Rating rating = engine->computeScoreFromParent(
                     parent, parentShift, chain.pubkey.m256i_u8, node.nonce.m256i_u8, node.anchor.m256i_u8, pool);
+                const auto callEnd = std::chrono::steady_clock::now();
+
+                threadMs[threadIdx] += std::chrono::duration<double, std::milli>(callEnd - callStart).count();
+                threadCalls[threadIdx] += 1;
+
                 EXPECT_EQ(rating.error, node.score) << "gt_ant chain " << ci << " depth " << d;
                 EXPECT_EQ(rating.shift, node.shift) << "gt_ant chain " << ci << " depth " << d;
                 engine->getBestANN(parent);   // this node becomes the next depth's parent
@@ -566,6 +584,24 @@ TEST(TestQubicScoreFunction, Bpp9000AntColonyRegression)
             }
         }
     });
+
+    AntWalkStats stats = { 0, 0.0 };
+    for (unsigned int t = 0; t < threads; ++t)
+    {
+        stats.calls += threadCalls[t];
+        stats.totalMs += threadMs[t];
+    }
+    return stats;
+}
+
+// Ant-colony score seam (deriveRootANN + computeScoreFromParent)
+TEST(TestQubicScoreFunction, Bpp9000AntColonyRegression)
+{
+    AntCorpus corpus;
+    loadAntCorpus(corpus);
+    ASSERT_FALSE(corpus.chains.empty());
+
+    runAntChains(corpus, workerThreadCount(corpus.chains.size()));
 }
 
 // TestBpp9000, internal score vs the score reference from Qiner
@@ -580,148 +616,38 @@ TEST(TestQubicScoreFunction, Bpp9000EngineVsReference)
     }
 }
 
-static void runBpp9000ProfileForMode(unsigned char mode, const char* modeName)
+#if ENABLE_PROFILING
+// Times the walk the regression checks, on a pinned corpus and thread count so the figure stays
+// comparable across kernel changes.
+TEST(TestQubicScoreFunction, Bpp9000Profile)
 {
     using Cfg = ProductionConfig;
 
-    std::vector<m256i> seeds, pubkeys, nonces;
-    loadProfileSamples(seeds, pubkeys, nonces, PROFILING_NUMBER_OF_SAMPLES);
-    if (seeds.empty())
+    AntCorpus corpus;
+    loadAntCorpus(corpus);
+    ASSERT_FALSE(corpus.chains.empty());
+    if (PROFILING_NUMBER_OF_CHAINS != 0 && corpus.chains.size() > PROFILING_NUMBER_OF_CHAINS)
     {
-        return;
+        corpus.chains.resize(PROFILING_NUMBER_OF_CHAINS);
     }
 
-    // Force every sample onto the requested mode, keeping its L, so each mode's cost is timed on the same inputs.
-    for (m256i& n : nonces)
-    {
-        n.m256i_u8[1] = (unsigned char)((n.m256i_u8[1] & 0x0F) | (mode << 4));
-    }
-
-    std::vector<unsigned char> pool;
-    generatePool(seeds[0], pool);
-
-    // Profile against a synthetic in-memory task (valid random topology + data built for this config),
-    // so a parameter change (e.g. population) needs only a rebuild - no regenerated task file.
-    std::vector<unsigned char> topo, data;
-    buildSyntheticTask<Cfg>(pool.data(), topo, data);
-
-    // Discard any scope measurements accumulated by earlier tests (Bpp9000EngineVsReference and the
-    // production regressions also call computeScore) so profiling.csv reflects only this run.
+    // Discard the scope measurements earlier tests accumulated, so profiling.csv holds only this run.
     gProfilingDataCollector.clear();
 
-    const unsigned int numThreads = std::max(1U, MAX_NUMBER_OF_PROFILING_THREADS);
+    const AntWalkStats stats = runAntChains(corpus, MAX_NUMBER_OF_PROFILING_THREADS);
+    ASSERT_GT(stats.calls, 0u);
 
-    // Each thread sums its own computeScore times into its own slot (distinct indices, no lock).
-    std::vector<double> threadSumMs(numThreads, 0.0);
-    std::vector<unsigned long long> threadCount(numThreads, 0);
-
-    // Per-sample ratings: sample s is written by exactly one worker (disjoint stride), so no lock is needed.
-    std::vector<score_engine::Rating> ratings(seeds.size(), score_engine::Rating::worst());
-
-    runWorkers(numThreads, [&](unsigned int threadIdx, unsigned int nThreads)
-    {
-        auto engine = makeEngine<Cfg>(topo.data(), data.data());
-        if (!engine)
-        {
-            return;
-        }
-        engine->deriveControlOutput(seeds[0].m256i_u8, pool.data());
-        for (unsigned long long s = threadIdx; s < seeds.size(); s += nThreads)
-        {
-            const m256i& n = nonces[s];
-
-            const auto callStart = std::chrono::steady_clock::now();
-            const score_engine::Rating rating = engine->computeScore(pubkeys[s].m256i_u8, n.m256i_u8, pool.data());
-            const auto callEnd = std::chrono::steady_clock::now();
-            ratings[s] = rating;
-
-            threadSumMs[threadIdx] += std::chrono::duration<double, std::milli>(callEnd - callStart).count();
-            threadCount[threadIdx] += 1;
-        }
-    });
-
-    double totalMs = 0.0;
-    unsigned long long totalCount = 0;
-    for (unsigned int t = 0; t < numThreads; ++t)
-    {
-        totalMs += threadSumMs[t];
-        totalCount += threadCount[t];
-    }
-    const double avgMs = (totalCount > 0) ? (totalMs / (double)totalCount) : 0.0;
-
-    std::cout << "[bpp9000 profile] mode " << modeName << " config "
+    std::cout << "[bpp9000 profile] config "
               << Cfg::numberOfInputNeurons << "-" << Cfg::numberOfOutputNeurons << "-" << Cfg::sequenceLength
               << "-" << Cfg::windowWidth << "-" << Cfg::maxNumberOfTicks << "-" << Cfg::numberOfNeighbors
               << "-" << Cfg::populationThreshold << "-" << Cfg::numberOfMutations << "-" << Cfg::solutionThreshold
               << "-" << Cfg::shiftCap
-              << " : avg " << avgMs << " ms/solution" << std::endl;
-
-    // Error and shift distribution over the same samples
-    const unsigned int infiniteError = score_engine::ScoreBpp9000<Cfg>::INFINITE_ERROR;
-    unsigned long long validCount = 0;
-    unsigned long long timeoutCount = 0;
-    unsigned long long scoreSum = 0;
-    unsigned int scoreMin = infiniteError;
-    unsigned int scoreMax = 0;
-    // shift drives the cost: advanceShift() runs one score() per frame it climbs.
-    unsigned long long shiftSum = 0;
-    unsigned int shiftMin = 0xFFFFFFFFU;
-    unsigned int shiftMax = 0;
-    for (unsigned long long s = 0; s < ratings.size(); ++s)
-    {
-        const score_engine::Rating& rt = ratings[s];
-        if (!rt.isValid())
-        {
-            timeoutCount++;
-            continue;
-        }
-        validCount++;
-        scoreSum += rt.error;
-        if (rt.error < scoreMin)
-        {
-            scoreMin = rt.error;
-        }
-        if (rt.error > scoreMax)
-        {
-            scoreMax = rt.error;
-        }
-        shiftSum += rt.shift;
-        if (rt.shift < shiftMin)
-        {
-            shiftMin = rt.shift;
-        }
-        if (rt.shift > shiftMax)
-        {
-            shiftMax = rt.shift;
-        }
-    }
-    const double scoreMean = (validCount > 0) ? ((double)scoreSum / (double)validCount) : 0.0;
-    if (validCount == 0)
-    {
-        scoreMin = 0;
-    }
-
-    std::cout << "[bpp9000 profile] mode " << modeName << " error (valid " << validCount << ", timeout " << timeoutCount << ")"
-              << " : min " << scoreMin << " mean " << scoreMean << " max " << scoreMax << std::endl;
-    if (validCount > 0)
-    {
-        std::cout << "[bpp9000 profile] mode " << modeName << " shift"
-                  << " : min " << shiftMin << " mean " << ((double)shiftSum / (double)validCount)
-                  << " max " << shiftMax << " (cap " << Cfg::shiftCap << ")" << std::endl;
-    }
+              << " : avg " << (stats.totalMs / (double)stats.calls) << " ms/solution over "
+              << stats.calls << " solutions" << std::endl;
 
     // Dump the PROFILE_NAMED_SCOPE breakdown (per-scope count + avg/min/max microseconds) to profiling.csv.
     gProfilingDataCollector.writeToFile();
     std::cout << "[bpp9000 profile] wrote profiling.csv (scopes: computeScore/score)" << std::endl;
-}
-
-
-#if ENABLE_PROFILING
-TEST(TestQubicScoreFunction, Bpp9000Profile)
-{
-    runBpp9000ProfileForMode(score_engine::BPP9000_MODE_START, "START");
-    runBpp9000ProfileForMode(score_engine::BPP9000_MODE_WIRING, "WIRING");
-    runBpp9000ProfileForMode(score_engine::BPP9000_MODE_LUT, "LUT");
 }
 #endif
 
@@ -769,8 +695,6 @@ static bool makeAntFixtureT(AntFixtureT<Cfg>& f)
     {
         return false;
     }
-    // Global control/output from the sample's mining seed, so score()/computeScore* have a valid clock.
-    f.engine->deriveControlOutput(seeds[0].m256i_u8, f.pool.data());
     return true;
 }
 
@@ -787,13 +711,13 @@ static m256i makePubkey(unsigned char tag)
     return k;
 }
 
-// Ant nonce: nonce[1] packs L (bits 0-3) + mode (bits 4-5), nonce[2] = K; mode defaults to WIRING, the only canonical mode.
+// Ant nonce: nonce[1] packs L (bits 0-3) + bits 4-5, nonce[2] = K, bits 4-5 default to 2, the only canonical value.
 static m256i makeAntNonce(unsigned char L, unsigned char K, unsigned char tag,
-                          unsigned char mode = score_engine::BPP9000_MODE_WIRING)
+                          unsigned char bits45 = score_engine::BPP9000_MODE_WIRING)
 {
     m256i n = m256i::zero();
     n.m256i_u8[0] = (unsigned char)score_engine::AlgoType::Bpp9000;
-    n.m256i_u8[1] = (unsigned char)((L & 0x0F) | ((mode & 0x03) << 4));
+    n.m256i_u8[1] = (unsigned char)((L & 0x0F) | ((bits45 & 0x03) << 4));
     n.m256i_u8[2] = K;
     n.m256i_u8[3] = tag;
     n.m256i_u8[17] = (unsigned char)(tag ^ 0x5A);
@@ -888,7 +812,7 @@ TEST(TestQubicScoreAntColony, EmitOutputsAreTheGradedOutputs)
     unsigned int misses = 0;
     for (unsigned long long i = 0; i < AntEngine::windowWidth; ++i)
     {
-        ASSERT_LE(all[rating.shift + i], AntEngine::TRIT_UNKNOWN);
+        ASSERT_LT(all[rating.shift + i], AntEngine::TRIT_UNKNOWN) << "a graded emit is never UNKNOWN";
         if (all[rating.shift + i] != f.engine->targetOutputs[rating.shift + i])
         {
             misses++;
@@ -910,14 +834,13 @@ TEST(TestQubicScoreAntColony, EmitOutputsAreTheGradedOutputs)
     EXPECT_EQ(again.shift, rating.shift);
 }
 
-// The ANN is exactly wiring + start + LUTs (no padding); a derived root's values are all in range.
+// The ANN is exactly wiring + LUTs (no padding), a derived root's values are all in range.
 TEST(TestQubicScoreAntColony, RootAnnIsTritValuedAndInRange)
 {
     static_assert(sizeof(AntEngine::ANN)
                       == AntEngine::numberOfLinks * sizeof(unsigned short)
-                         + AntEngine::maxNumberOfNeurons
                          + AntEngine::maxNumberOfNeurons * AntEngine::lutSize,
-                  "ANN must be wiring + start + LUT with no padding");
+                  "ANN must be wiring + LUT with no padding");
 
     AntFixture f;
     ASSERT_TRUE(makeAntFixture(f));
@@ -930,18 +853,15 @@ TEST(TestQubicScoreAntColony, RootAnnIsTritValuedAndInRange)
     {
         ASSERT_LT(root.lut[i], 3) << "LUT byte " << i << " of the returned ANN is not a trit";
     }
-    for (unsigned long long n = 0; n < AntEngine::maxNumberOfNeurons; ++n)
-    {
-        ASSERT_LT(root.initialNeuronValues[n], 3) << "start byte " << n << " is not a trit";
-    }
     for (unsigned long long i = 0; i < AntEngine::numberOfLinks; ++i)
     {
         ASSERT_LT(root.neighbor[i], AntCfg::populationThreshold) << "neighbor " << i << " is out of range";
     }
 }
 
-// expand() takes the parent's bytes as they are, and both the tick's LUT offset and the store's base-3
-// encoding assume trits. A parent carrying anything else is refused before it is scored.
+// expand() takes the parent's bytes as they are, the tick indexes neurons with the wiring and LUTs with
+// trits, and the store's base-3 encoding assumes trits. A parent carrying anything else is refused before
+// it is scored.
 TEST(TestQubicScoreAntColony, NonTritParentAnnIsRejected)
 {
     AntFixture f;
@@ -962,11 +882,18 @@ TEST(TestQubicScoreAntColony, NonTritParentAnnIsRejected)
         anchor.m256i_u8, f.pool.data()).isValid()) << "a LUT byte above 2 was accepted";
     parent.lut[0] = goodLut;
 
-    // The last neuron, so a scan that stops early is caught.
-    const unsigned long long last = AntEngine::maxNumberOfNeurons - 1;
-    parent.initialNeuronValues[last] = 3;
+    // The last LUT byte and the last link, so a scan that stops early is caught.
+    const unsigned long long lastLut = AntEngine::maxNumberOfNeurons * AntEngine::lutSize - 1;
+    const unsigned char goodLastLut = parent.lut[lastLut];
+    parent.lut[lastLut] = 3;
     EXPECT_FALSE(f.engine->computeScoreFromParent(parent, 0, pk.m256i_u8, nonce.m256i_u8,
-        anchor.m256i_u8, f.pool.data()).isValid()) << "a start byte above 2 was accepted";
+        anchor.m256i_u8, f.pool.data()).isValid()) << "the last LUT byte above 2 was accepted";
+    parent.lut[lastLut] = goodLastLut;
+
+    const unsigned long long lastLink = AntEngine::numberOfLinks - 1;
+    parent.neighbor[lastLink] = (unsigned short)AntCfg::populationThreshold;
+    EXPECT_FALSE(f.engine->computeScoreFromParent(parent, 0, pk.m256i_u8, nonce.m256i_u8,
+        anchor.m256i_u8, f.pool.data()).isValid()) << "a neighbor index out of range was accepted";
 }
 
 // expand/compact must be lossless, since every parent read from the tree goes through expand and
@@ -1100,7 +1027,7 @@ TEST(TestQubicScoreAntColony, NonCanonicalNonceIsRejected)
     AntEngine::ANN afterA;
     f.engine->getBestANN(afterA);
 
-    // L below range, L above range, wrong algorithm slot, start-state mode, LUT mode.
+    // L below range, L above range, wrong algorithm slot, nonce[1] bits 4-5 = 1 and = 3.
     // K-over-max is only testable when numberOfMutations fits in a byte.
     static constexpr bool kOverflowTestable = (AntCfg::numberOfMutations <= 255);
     static constexpr unsigned int numberOfBadNonces = kOverflowTestable ? 6 : 5;
@@ -1109,8 +1036,8 @@ TEST(TestQubicScoreAntColony, NonCanonicalNonceIsRejected)
     bad[1] = makeAntNonce((unsigned char)(score_engine::BPP9000_MAX_CHANGES_PER_STEP + 1), 0, 65);
     bad[2] = makeAntNonce(3, 0, 67);
     bad[2].m256i_u8[0] = (unsigned char)score_engine::AlgoType::Neuraxon;
-    bad[3] = makeAntNonce(3, 5, 68, score_engine::BPP9000_MODE_START);
-    bad[4] = makeAntNonce(3, 5, 69, score_engine::BPP9000_MODE_LUT);
+    bad[3] = makeAntNonce(3, 5, 68, 1);
+    bad[4] = makeAntNonce(3, 5, 69, 3);
     if constexpr (kOverflowTestable)
     {
         bad[5] = makeAntNonce(3, (unsigned char)(maxK + 1), 66);
@@ -1138,21 +1065,21 @@ TEST(TestQubicScoreAntColony, NonCanonicalNonceIsRejected)
 }
 
 
-// L, mode and K boundaries of the canonical rule, checked as a pure predicate so no walk is needed.
+// L, nonce[1] bits 4-5 and K boundaries of the canonical rule, checked as a pure predicate so no walk is needed.
 TEST(TestQubicScoreAntColony, NonceCanonicalRuleBoundaries)
 {
     using AntScorer = score_engine::ScoreBpp9000<AntCfg>;
     constexpr unsigned char maxL = (unsigned char)score_engine::BPP9000_MAX_CHANGES_PER_STEP;
     constexpr unsigned char maxK = (unsigned char)AntScorer::numberOfMutations;
 
-    // L in [1, maxL], the wiring mode, K in [0, maxK] is canonical.
+    // L in [1, maxL], bits 4-5 = 2, K in [0, maxK] is canonical.
     EXPECT_TRUE(AntScorer::isCanonicalAntNonce(makeAntNonce(1, 0, 70).m256i_u8));
     EXPECT_TRUE(AntScorer::isCanonicalAntNonce(makeAntNonce(maxL, 0, 71).m256i_u8));
     EXPECT_TRUE(AntScorer::isCanonicalAntNonce(makeAntNonce(3, maxK, 72).m256i_u8));
     EXPECT_TRUE(AntScorer::isCanonicalAntNonce(makeAntNonce(3, 0, 74, score_engine::BPP9000_MODE_WIRING).m256i_u8));
     EXPECT_TRUE(AntScorer::isCanonicalStandaloneNonce(makeAntNonce(3, 0, 82, score_engine::BPP9000_MODE_WIRING).m256i_u8));
 
-    // L out of range, mode 0 (the empty mode field), the start-state mode and the LUT mode are all rejected.
+    // L out of range and bits 4-5 = 0, 1 or 3 are all rejected.
     // K-over-max is only testable when numberOfMutations fits in a byte.
     EXPECT_FALSE(AntScorer::isCanonicalAntNonce(makeAntNonce(0, 0, 75).m256i_u8));
     EXPECT_FALSE(AntScorer::isCanonicalAntNonce(makeAntNonce((unsigned char)(maxL + 1), 0, 76).m256i_u8));
@@ -1161,10 +1088,10 @@ TEST(TestQubicScoreAntColony, NonceCanonicalRuleBoundaries)
         EXPECT_FALSE(AntScorer::isCanonicalAntNonce(makeAntNonce(3, (unsigned char)(maxK + 1), 77).m256i_u8));
     }
     EXPECT_FALSE(AntScorer::isCanonicalAntNonce(makeAntNonce(3, 0, 78, 0).m256i_u8));
-    EXPECT_FALSE(AntScorer::isCanonicalAntNonce(makeAntNonce(3, 0, 73, score_engine::BPP9000_MODE_START).m256i_u8));
-    EXPECT_FALSE(AntScorer::isCanonicalAntNonce(makeAntNonce(3, 0, 79, score_engine::BPP9000_MODE_LUT).m256i_u8));
-    EXPECT_FALSE(AntScorer::isCanonicalStandaloneNonce(makeAntNonce(3, 0, 80, score_engine::BPP9000_MODE_START).m256i_u8));
-    EXPECT_FALSE(AntScorer::isCanonicalStandaloneNonce(makeAntNonce(3, 0, 81, score_engine::BPP9000_MODE_LUT).m256i_u8));
+    EXPECT_FALSE(AntScorer::isCanonicalAntNonce(makeAntNonce(3, 0, 73, 1).m256i_u8));
+    EXPECT_FALSE(AntScorer::isCanonicalAntNonce(makeAntNonce(3, 0, 79, 3).m256i_u8));
+    EXPECT_FALSE(AntScorer::isCanonicalStandaloneNonce(makeAntNonce(3, 0, 80, 1).m256i_u8));
+    EXPECT_FALSE(AntScorer::isCanonicalStandaloneNonce(makeAntNonce(3, 0, 81, 3).m256i_u8));
 }
 
 
@@ -1310,21 +1237,14 @@ TEST(TestQubicScoreTaskTargets, ChildMustBeatItsStoredParentOnTheSameData)
     scoreFunction->initMiningData(seeds[0]);
     ASSERT_TRUE(f.engine->loadTaskTargets(zeroTargets.data(), window + 1));
 
-    // Control alternates 0, UNKNOWN; output is constant 0, so every frame of zero targets has no error.
+    // The output neuron's LUT is all 0, so it emits 0 on every tick whatever the wiring, and every frame of
+    // zero targets has no error.
     const m256i pk = makePubkey(41);
     const m256i anchor = makePubkey(42);
-    const unsigned int control = f.engine->controlIndex;
-    const unsigned int output = f.engine->outputIndex;
+    const unsigned int output = AntEngine::outputNeuron;
     auto rootAnn = std::make_unique<AntEngine::ANN>();
     f.engine->deriveRootANN(pk.m256i_u8, f.pool.data(), *rootAnn);
     auto parent = std::make_unique<AntEngine::ANN>(*rootAnn);
-    for (unsigned long long j = 0; j < AntCfg::numberOfNeighbors; ++j)
-    {
-        parent->neighbor[control * AntCfg::numberOfNeighbors + j] = (unsigned short)control;
-    }
-    parent->initialNeuronValues[control] = 0;
-    parent->lut[control * AntEngine::lutSize + 0] = 2;
-    parent->lut[control * AntEngine::lutSize + 26] = 0;
     for (unsigned long long e = 0; e < AntEngine::lutSize; ++e)
     {
         parent->lut[output * AntEngine::lutSize + e] = 0;
@@ -1721,6 +1641,21 @@ using Pop64Config = score_engine::Bpp9000Params<
     BPP9000_WINDOW_WIDTH, BPP9000_MAX_NUMBER_OF_TICKS, BPP9000_NUMBER_OF_NEIGHBORS,
     64, BPP9000_NUMBER_OF_MUTATIONS, BPP9000_SOLUTION_THRESHOLD_DEFAULT, BPP9000_SHIFT_CAP>;
 
+// The output neuron reads itself on both links: UNKNOWN -> 0 (LUT entry 8) and 0 -> UNKNOWN (entry 0), so
+// it emits 0 on every odd tick and frame k needs 2 * (k + windowWidth) - 1 ticks.
+template<typename Cfg>
+static void setOutputAlternatingZero(typename score_engine::ScoreBpp9000<Cfg>::ANN& ann)
+{
+    using Engine = score_engine::ScoreBpp9000<Cfg>;
+    const unsigned long long output = Engine::outputNeuron;
+    for (unsigned long long j = 0; j < Cfg::numberOfNeighbors; ++j)
+    {
+        ann.neighbor[output * Cfg::numberOfNeighbors + j] = (unsigned short)output;
+    }
+    ann.lut[output * Engine::lutSize + 0] = 2;
+    ann.lut[output * Engine::lutSize + 8] = 0;
+}
+
 // A walk start that masters frames 0 and 1 and times out in frame 2 must report {INF, 2}, as the reference does.
 TEST(TestQubicScoreFunction, Bpp9000TimeoutAfterAdvanceMatchesReference)
 {
@@ -1745,30 +1680,15 @@ TEST(TestQubicScoreFunction, Bpp9000TimeoutAfterAdvanceMatchesReference)
 
     auto engine = makeEngine<Cfg>(nullptr, data.data());
     ASSERT_TRUE(engine);
-    engine->deriveControlOutput(seeds[0].m256i_u8, pool.data());
     auto ref = std::make_unique<Ref>();
     ref->initialize(seeds[0].m256i_u8);
     ASSERT_TRUE(ref->loadTaskFromMemory(nullptr, data.data()));
-    const unsigned int control = ref->controlIndex;
-    const unsigned int output = ref->outputIndex;
-    ASSERT_EQ(engine->controlIndex, control);
-    ASSERT_EQ(engine->outputIndex, output);
 
     const m256i pk = makePubkey(41);
     const m256i anchor = makePubkey(42);
     auto parent = std::make_unique<Engine::ANN>();
     engine->deriveRootANN(pk.m256i_u8, pool.data(), *parent);
-    for (unsigned long long j = 0; j < Cfg::numberOfNeighbors; ++j)
-    {
-        parent->neighbor[control * Cfg::numberOfNeighbors + j] = (unsigned short)control;
-    }
-    parent->initialNeuronValues[control] = 0;
-    parent->lut[control * Engine::lutSize + 0] = 2;
-    parent->lut[control * Engine::lutSize + 26] = 0;
-    for (unsigned long long e = 0; e < Engine::lutSize; ++e)
-    {
-        parent->lut[output * Engine::lutSize + e] = 0;
-    }
+    setOutputAlternatingZero<Cfg>(*parent);
 
     referenceLoadAnn<Cfg>(*ref, *parent);
     ref->shift = 0;
@@ -1838,31 +1758,16 @@ TEST(TestQubicScoreFunction, Bpp9000ShiftLimitMatchesReference)
 
     auto engine = makeEngine<Cfg>(nullptr, data.data());
     ASSERT_TRUE(engine);
-    engine->deriveControlOutput(seeds[0].m256i_u8, pool.data());
     auto ref = std::make_unique<Ref>();
     ref->initialize(seeds[0].m256i_u8);
     ASSERT_TRUE(ref->loadTaskFromMemory(nullptr, data.data()));
-    const unsigned int control = ref->controlIndex;
-    const unsigned int output = ref->outputIndex;
-    ASSERT_EQ(engine->controlIndex, control);
-    ASSERT_EQ(engine->outputIndex, output);
 
-    // Control alternates 0, UNKNOWN; output is constant 0.
+    // Every emit is 0.
     const m256i pk = makePubkey(51);
     const m256i anchor = makePubkey(52);
     auto parent = std::make_unique<Engine::ANN>();
     engine->deriveRootANN(pk.m256i_u8, pool.data(), *parent);
-    for (unsigned long long j = 0; j < Cfg::numberOfNeighbors; ++j)
-    {
-        parent->neighbor[control * Cfg::numberOfNeighbors + j] = (unsigned short)control;
-    }
-    parent->initialNeuronValues[control] = 0;
-    parent->lut[control * Engine::lutSize + 0] = 2;
-    parent->lut[control * Engine::lutSize + 26] = 0;
-    for (unsigned long long e = 0; e < Engine::lutSize; ++e)
-    {
-        parent->lut[output * Engine::lutSize + e] = 0;
-    }
+    setOutputAlternatingZero<Cfg>(*parent);
 
     auto engineAnn = std::make_unique<Engine::ANN>();
     auto refAnn = std::make_unique<Engine::ANN>();
@@ -1968,31 +1873,16 @@ TEST(TestQubicScoreFunction, Bpp9000ParentBelowTheLimitMatchesReference)
 
     auto engine = makeEngine<Cfg>(nullptr, data.data());
     ASSERT_TRUE(engine);
-    engine->deriveControlOutput(seeds[0].m256i_u8, pool.data());
     auto ref = std::make_unique<Ref>();
     ref->initialize(seeds[0].m256i_u8);
     ASSERT_TRUE(ref->loadTaskFromMemory(nullptr, data.data()));
-    const unsigned int control = ref->controlIndex;
-    const unsigned int output = ref->outputIndex;
-    ASSERT_EQ(engine->controlIndex, control);
-    ASSERT_EQ(engine->outputIndex, output);
 
-    // Control alternates 0, UNKNOWN; output is constant 0.
+    // Every emit is 0.
     const m256i pk = makePubkey(53);
     const m256i anchor = makePubkey(54);
     auto parent = std::make_unique<Engine::ANN>();
     engine->deriveRootANN(pk.m256i_u8, pool.data(), *parent);
-    for (unsigned long long j = 0; j < Cfg::numberOfNeighbors; ++j)
-    {
-        parent->neighbor[control * Cfg::numberOfNeighbors + j] = (unsigned short)control;
-    }
-    parent->initialNeuronValues[control] = 0;
-    parent->lut[control * Engine::lutSize + 0] = 2;
-    parent->lut[control * Engine::lutSize + 26] = 0;
-    for (unsigned long long e = 0; e < Engine::lutSize; ++e)
-    {
-        parent->lut[output * Engine::lutSize + e] = 0;
-    }
+    setOutputAlternatingZero<Cfg>(*parent);
 
     // Frames 0 to 2 hold; frame 3 is one error over the gate.
     const unsigned long long limit = 37;
@@ -2174,7 +2064,6 @@ TEST(TestQubicScoreFunction, Bpp9000PositiveSampleRegression)
         {
             return;
         }
-        engine->deriveControlOutput(seed.m256i_u8, pool.data());
         auto scratch = std::make_unique<Engine::ANN>();
         for (unsigned long long c = threadIdx; c < numChains; c += numThreads)
         {
@@ -2203,7 +2092,6 @@ TEST(TestQubicScoreFunction, Bpp9000PositiveSampleRegression)
         {
             return;
         }
-        engine->deriveControlOutput(seed.m256i_u8, pool.data());
         auto scratch = std::make_unique<Engine::ANN>();
         for (unsigned long long i = threadIdx; i < leaves.size(); i += numThreads)
         {
@@ -2216,5 +2104,362 @@ TEST(TestQubicScoreFunction, Bpp9000PositiveSampleRegression)
         EXPECT_EQ(results[k].error, rows[k].score) << "gt_ant_positive row " << k;
         EXPECT_EQ(results[k].shift, rows[k].shift) << "gt_ant_positive row " << k;
         EXPECT_EQ(hashes[k], rows[k].annHash) << "gt_ant_positive row " << k;
+    }
+}
+
+// Walks from small-cone parents: neuron 0 depends on only c neurons, so most rewires miss its cone and the batches
+// fold many neutral steps, running the fix-up list close to SIMD_MAX_FIXUPS. The 48 fixupWalks wrote past
+// wireFixups before the reserve was carried to the next lane. No walk here slides a frame. The path counts on the
+// cone rows are a record, not a check, and are re-measured out of tree when the batch code changes.
+
+static_assert(AntEngine::populationThreshold == 128, "the tables below are for 128 neurons");
+static_assert(AntEngine::numberOfMutations == 1000, "the tables below are for 1000 mutations");
+static_assert(AntEngine::advanceThreshold == 3504, "the tables below are for advance threshold 3504");
+static_assert(AntEngine::sequenceLength == 8928 && AntEngine::windowWidth == 8760,
+    "the tables below are for 8928 targets and a frame of 8760");
+static_assert(AntEngine::shiftCap == 168 && AntEngine::maxNumberOfTicks == 100000,
+    "the tables below are for shift cap 168 and 100000 ticks");
+
+static constexpr unsigned int CONE_INVALID = score_engine::Rating::INVALID_ERROR;
+
+// Task targets, one bit each, bit j of byte i is target 8 * i + j.
+static const unsigned char coneTargetBits[1116] = {
+    0x12, 0x7c, 0x9f, 0xca, 0xad, 0x42, 0x05, 0xe5, 0x27, 0x73, 0xb6, 0x2d, 0x3a, 0xea, 0x3e, 0x1f,
+    0xf4, 0x6c, 0xb4, 0x00, 0xa8, 0xd0, 0x52, 0xb6, 0x18, 0xe5, 0xf2, 0xff, 0x23, 0x25, 0x52, 0xa7,
+    0x5a, 0x03, 0x7e, 0xc9, 0x0c, 0x70, 0x7f, 0xab, 0x51, 0xa3, 0x65, 0xba, 0x76, 0x29, 0xcb, 0xc5,
+    0xe9, 0xea, 0x86, 0xaa, 0x56, 0x67, 0x3f, 0xb9, 0x0d, 0xbb, 0x94, 0x22, 0xa7, 0xcf, 0x57, 0x94,
+    0x2a, 0x05, 0x50, 0x76, 0x21, 0xdc, 0x6e, 0x51, 0x45, 0x4f, 0x17, 0xcf, 0x5e, 0x03, 0x44, 0x2d,
+    0x6e, 0xde, 0x65, 0xe5, 0x35, 0xa6, 0xcf, 0x0f, 0xa1, 0xb6, 0x34, 0x47, 0xf0, 0x19, 0x4c, 0x81,
+    0xb9, 0x70, 0x24, 0xd6, 0x62, 0x17, 0x21, 0x2f, 0xe3, 0x5e, 0x16, 0xc4, 0x3b, 0x13, 0x29, 0xc3,
+    0x3d, 0xf2, 0x42, 0x95, 0x97, 0xc5, 0x60, 0xea, 0xfe, 0x92, 0xf3, 0x39, 0x64, 0xd8, 0xd9, 0xe4,
+    0x75, 0x45, 0x51, 0xdb, 0x64, 0xb1, 0x51, 0x93, 0x4b, 0xda, 0x15, 0xa5, 0x94, 0xb1, 0x29, 0x1d,
+    0x45, 0x59, 0x7c, 0x73, 0xd7, 0xf5, 0x8a, 0x9b, 0x6f, 0xbd, 0x9f, 0xf0, 0x1b, 0x4f, 0x95, 0x64,
+    0x10, 0x6f, 0x70, 0x85, 0x89, 0x93, 0xcc, 0x1c, 0x23, 0x23, 0x98, 0x75, 0x43, 0x33, 0x00, 0xfd,
+    0x56, 0x8f, 0xe9, 0x3e, 0x35, 0xc7, 0x4d, 0x5a, 0xdf, 0x29, 0x96, 0xa2, 0x17, 0xf9, 0x8b, 0x6f,
+    0x1b, 0x66, 0x3c, 0xd9, 0x3b, 0x63, 0x2a, 0x7a, 0xae, 0x44, 0x24, 0xca, 0x2b, 0x45, 0x1c, 0xdf,
+    0xc3, 0x32, 0xd1, 0xcc, 0x6e, 0x21, 0x21, 0xba, 0xdb, 0xdf, 0xb2, 0x83, 0xdd, 0x1d, 0x4e, 0xa8,
+    0xc9, 0x65, 0x45, 0x13, 0xd2, 0xa0, 0xf6, 0x96, 0x75, 0x72, 0xd2, 0x34, 0xcd, 0x89, 0xb3, 0x9a,
+    0x2e, 0xc3, 0x93, 0xf3, 0xde, 0x7c, 0xbe, 0x72, 0xd3, 0x98, 0xb5, 0x85, 0x79, 0x02, 0xcd, 0xe7,
+    0x20, 0x9b, 0x80, 0x04, 0x39, 0x84, 0x18, 0xd7, 0xab, 0x21, 0x2b, 0x19, 0x2e, 0xd2, 0xab, 0x71,
+    0x4a, 0xe9, 0xf9, 0x84, 0xcb, 0x50, 0x7a, 0xd2, 0xdd, 0x1d, 0x59, 0xa1, 0x6b, 0x8c, 0x21, 0x54,
+    0xc1, 0x3b, 0x39, 0x49, 0x56, 0x88, 0x78, 0xd9, 0x1d, 0x18, 0xa5, 0x0e, 0xed, 0xd3, 0x45, 0x7c,
+    0x7c, 0x8b, 0xa6, 0xa1, 0xd1, 0xaa, 0xae, 0xc3, 0xdf, 0x09, 0x18, 0xa3, 0xe6, 0x96, 0x39, 0xcd,
+    0x49, 0x11, 0xa4, 0x13, 0xdf, 0x19, 0x99, 0x09, 0xa8, 0xcc, 0x9b, 0x28, 0xc4, 0x51, 0x7d, 0x53,
+    0xee, 0xc8, 0x29, 0x09, 0xff, 0x66, 0x74, 0xa5, 0xa6, 0x31, 0x68, 0xb5, 0xe2, 0x10, 0x17, 0xfe,
+    0x2f, 0xf7, 0xe4, 0xa4, 0xc3, 0x8e, 0x65, 0xcd, 0xdb, 0xef, 0xd2, 0xa4, 0xae, 0x49, 0x4a, 0x7c,
+    0x84, 0x19, 0x2c, 0x8d, 0x7a, 0x88, 0x33, 0x2e, 0x68, 0xf3, 0xe8, 0x16, 0xba, 0xe7, 0xf1, 0x7a,
+    0x79, 0x12, 0x45, 0x37, 0x89, 0x5a, 0xac, 0x27, 0xd3, 0xe4, 0x9a, 0x2c, 0xe9, 0xd7, 0x07, 0x18,
+    0x4f, 0x9a, 0x8a, 0xcc, 0xed, 0x23, 0x53, 0x04, 0x2e, 0x24, 0xcd, 0x5a, 0xf8, 0x78, 0xd0, 0xf4,
+    0xf5, 0x89, 0x65, 0x65, 0x3a, 0xbe, 0xf6, 0x46, 0x4d, 0x63, 0xd0, 0xb1, 0x91, 0x8f, 0xa6, 0x04,
+    0x0f, 0x8d, 0xa7, 0x75, 0x6d, 0x4c, 0xcc, 0xd9, 0xa1, 0xdc, 0x8e, 0xd9, 0xb2, 0x27, 0x18, 0x8f,
+    0x43, 0x53, 0x2c, 0x3c, 0x1e, 0xce, 0xf4, 0x75, 0x70, 0x68, 0xfd, 0x11, 0x7f, 0xa7, 0xc5, 0xe1,
+    0x90, 0xce, 0x2d, 0xd0, 0xbe, 0x77, 0xa9, 0x36, 0x5f, 0x2f, 0x2d, 0xee, 0x12, 0xa6, 0xe7, 0x7f,
+    0x20, 0x4d, 0x4e, 0xa6, 0x2a, 0xc8, 0xa0, 0xb8, 0x01, 0x6c, 0xe7, 0x78, 0x88, 0x06, 0xbb, 0x1a,
+    0xba, 0x71, 0xfd, 0xb4, 0x8e, 0x06, 0x00, 0xd7, 0x4e, 0x64, 0xdc, 0x86, 0x01, 0xf9, 0xf1, 0x4e,
+    0x4c, 0xb1, 0x45, 0xe8, 0x9c, 0x8e, 0x28, 0x3b, 0x18, 0x2f, 0xb5, 0xab, 0xec, 0xf2, 0x9e, 0x4f,
+    0x63, 0x22, 0x0e, 0xaf, 0xd1, 0xac, 0x77, 0x64, 0xb1, 0xf8, 0x07, 0xf2, 0x44, 0xc6, 0xc4, 0x54,
+    0xd4, 0x49, 0xff, 0xf2, 0x96, 0xb9, 0x91, 0x0f, 0xb5, 0x81, 0xb9, 0x26, 0xaf, 0xe4, 0x31, 0x3e,
+    0x3d, 0x47, 0x50, 0xd6, 0x7e, 0x9b, 0xf3, 0x38, 0xcf, 0x36, 0xab, 0xe2, 0x59, 0x9f, 0x99, 0x07,
+    0xb5, 0x81, 0x57, 0x6f, 0x3e, 0x4b, 0x5f, 0x88, 0x2c, 0x08, 0xdf, 0xb9, 0xbc, 0xf5, 0x8a, 0x9a,
+    0x71, 0x9b, 0x1d, 0x0b, 0x7d, 0x17, 0x43, 0xe6, 0xc2, 0x78, 0x82, 0x76, 0x18, 0x79, 0xf5, 0x2f,
+    0x6b, 0x88, 0x66, 0xf7, 0xc1, 0x64, 0x41, 0x48, 0xd7, 0x7e, 0x8e, 0x5b, 0x96, 0x1b, 0xfa, 0x31,
+    0x92, 0x4c, 0x56, 0xd6, 0x8c, 0x71, 0xa7, 0x28, 0xfd, 0x2e, 0xc9, 0x10, 0x0a, 0x2d, 0xc8, 0x4e,
+    0x85, 0xb8, 0x57, 0xca, 0x9b, 0x72, 0xd4, 0x38, 0x9a, 0x93, 0x6b, 0x50, 0x75, 0x31, 0xf0, 0x57,
+    0x27, 0x6c, 0x15, 0x19, 0xd8, 0x29, 0xa9, 0xa6, 0x6c, 0x76, 0xab, 0x70, 0xa2, 0x6b, 0x6e, 0x6e,
+    0xe2, 0xd7, 0xed, 0x02, 0x25, 0x73, 0x37, 0x86, 0xb9, 0xc9, 0xaa, 0x20, 0xcf, 0x52, 0x3d, 0x18,
+    0x6a, 0x9b, 0xa8, 0x0f, 0x8d, 0x9e, 0xa2, 0xad, 0x51, 0x10, 0x9b, 0x53, 0x79, 0x49, 0x58, 0xc1,
+    0x6b, 0x4d, 0x01, 0x7b, 0x03, 0xad, 0x30, 0x5d, 0xab, 0x3e, 0x8c, 0xff, 0x8d, 0xad, 0x2a, 0x79,
+    0x04, 0xcf, 0x14, 0xce, 0x64, 0xc4, 0x81, 0xf2, 0x0b, 0xf4, 0x2c, 0x63, 0xa7, 0x31, 0xad, 0x62,
+    0x33, 0x8d, 0xc0, 0x0d, 0x3b, 0x7b, 0xcc, 0xae, 0xe3, 0x1e, 0xda, 0xd3, 0x57, 0x2e, 0xf3, 0x25,
+    0x12, 0xbc, 0x98, 0x2f, 0x76, 0x1c, 0x70, 0x35, 0x92, 0xf5, 0x1a, 0xb9, 0xe7, 0xf6, 0x2d, 0xcf,
+    0xd9, 0xa1, 0x1d, 0x1f, 0x65, 0x5f, 0x5e, 0xe8, 0x2d, 0x33, 0x40, 0x34, 0x8f, 0x39, 0xcb, 0xc8,
+    0x92, 0xf8, 0x58, 0xf6, 0x18, 0x72, 0x4d, 0x31, 0x84, 0x16, 0x5a, 0xfc, 0x56, 0x98, 0x99, 0xaf,
+    0x09, 0x52, 0x62, 0xb2, 0xa1, 0xdd, 0xf9, 0x0c, 0x4b, 0x72, 0x62, 0xf5, 0xfe, 0xc4, 0x35, 0xe5,
+    0x00, 0x36, 0xcf, 0xd9, 0xf5, 0x7e, 0xa3, 0x5d, 0x67, 0x86, 0xfb, 0x26, 0x1c, 0x18, 0x75, 0x0b,
+    0x96, 0x78, 0xb3, 0xdf, 0x82, 0x8c, 0x0f, 0x9c, 0xab, 0x83, 0x51, 0x0c, 0x0f, 0xbd, 0x98, 0x1e,
+    0x20, 0x8a, 0x8f, 0x31, 0x1f, 0xe5, 0xae, 0x61, 0xd8, 0x07, 0x80, 0x74, 0x3b, 0xfa, 0x00, 0x43,
+    0xa3, 0x8b, 0xd2, 0x07, 0x56, 0x9b, 0xb5, 0x27, 0x55, 0x45, 0xf3, 0x23, 0x3f, 0x34, 0x2a, 0x60,
+    0x6f, 0x12, 0x4d, 0x38, 0xc2, 0xbb, 0xf2, 0xf1, 0xb9, 0x89, 0x1a, 0xdd, 0x0e, 0xf3, 0xf8, 0x5d,
+    0xb6, 0x3d, 0xd3, 0x01, 0xe9, 0x9b, 0x30, 0x7b, 0x0c, 0x99, 0x72, 0xa0, 0xf8, 0x8d, 0x34, 0xf7,
+    0xcf, 0xc2, 0x6a, 0x6f, 0x04, 0x43, 0x80, 0xb4, 0x55, 0x25, 0x24, 0x6a, 0x27, 0xfd, 0x62, 0xac,
+    0x16, 0xb1, 0x5f, 0xb0, 0x1f, 0xc1, 0xaa, 0x3b, 0xdd, 0xf6, 0xa6, 0x6e, 0xd5, 0xad, 0xa2, 0x26,
+    0x62, 0x95, 0x17, 0xb9, 0xb7, 0x2a, 0x34, 0xa3, 0xe0, 0xb4, 0x53, 0x5a, 0x31, 0xd2, 0x29, 0xe9,
+    0x76, 0xa1, 0x38, 0xd0, 0xcb, 0x22, 0x63, 0x2d, 0xd8, 0x4b, 0x04, 0xb4, 0x1c, 0xba, 0x58, 0x31,
+    0xb4, 0xa2, 0x8f, 0x5d, 0x3f, 0x53, 0xf6, 0x0b, 0x0a, 0xcb, 0xa9, 0x79, 0xd6, 0xf3, 0xeb, 0xc3,
+    0x43, 0x9e, 0x5a, 0x2e, 0xc8, 0x54, 0xda, 0xe5, 0x99, 0x24, 0xf1, 0x30, 0xbb, 0x36, 0x77, 0xb3,
+    0x1b, 0x55, 0x35, 0x63, 0x49, 0xa8, 0x23, 0x46, 0xe5, 0x26, 0x35, 0x89, 0x26, 0xca, 0x4f, 0xfb,
+    0x83, 0x1d, 0xe6, 0xce, 0x22, 0x7b, 0xd1, 0x27, 0x08, 0x53, 0x5f, 0x3b, 0xa9, 0xab, 0xae, 0x4a,
+    0xd6, 0x40, 0x18, 0x82, 0xeb, 0x09, 0x72, 0xb3, 0x67, 0x72, 0x61, 0x3f, 0x34, 0xea, 0x53, 0x98,
+    0xfe, 0xb3, 0x2e, 0x3f, 0x14, 0xeb, 0xd4, 0xe9, 0x66, 0xed, 0x2d, 0xa8, 0x40, 0xc7, 0xd2, 0x24,
+    0xcf, 0x37, 0x63, 0x7c, 0x13, 0xbb, 0x19, 0xad, 0xd5, 0x61, 0x55, 0xa2, 0x36, 0xf0, 0x0f, 0x60,
+    0xb1, 0xe5, 0x79, 0x70, 0x73, 0x17, 0x9a, 0x91, 0x65, 0x75, 0xb4, 0xa3, 0xb4, 0x83, 0xa9, 0xfa,
+    0x5c, 0x33, 0xc9, 0x63, 0x67, 0x23, 0x2c, 0x2f, 0x7e, 0x62, 0x16, 0xf4
+};
+
+struct ConeWalkExpect
+{
+    unsigned int error;
+    unsigned int shift;
+    unsigned int parentError;
+    unsigned int parentShift;
+    unsigned int annHash;
+};
+
+struct FixupWalk
+{
+    unsigned int seed;
+    unsigned int cone;
+    unsigned int changesPerStep;
+    unsigned int exploreSteps;
+    unsigned long long limit;
+    unsigned long long parentShift;
+    ConeWalkExpect expected;
+};
+
+static const FixupWalk fixupWalks[] = {
+    {   862, 1,  7, 118, 168, 1, { 4248, 1, 4417, 1, 0x02c66dbbu } },
+    {   908, 1, 10,  56, 168, 2, { 4227, 2, 4416, 2, 0x3ef062e1u } },
+    {  5447, 1,  4, 217,   3, 2, { 4246, 2, 4416, 2, 0xe4accfcau } },
+    {  6411, 1,  9, 213,   3, 0, { 4229, 0, 4344, 0, 0xc31154b0u } },
+    { 15251, 1,  6, 178,   3, 2, { 4213, 2, 4416, 2, 0xf3f9b888u } },
+    {   431, 2,  6,  43,   3, 2, { 4234, 2, 4416, 2, 0xd6142432u } },
+    {   665, 2,  9, 193,   3, 2, { 4272, 2, 4417, 2, 0x03eef492u } },
+    {   886, 2,  8, 250, 168, 1, { 4220, 1, 4343, 1, 0x3daeb708u } },
+    {   935, 2,  9, 150,   3, 2, { 4232, 2, 4372, 2, 0x1531ba5eu } },
+    {  1058, 2,  9, 150, 168, 2, { 4225, 2, 4344, 2, 0x74f0dc3du } },
+    {  1559, 2,  4,  39,   3, 2, { 4248, 2, 4344, 2, 0x330829e4u } },
+    {  1735, 2,  9, 146,   3, 1, { 4243, 1, 4373, 1, 0x7ca0785cu } },
+    {  2197, 2,  3,   9,   3, 1, { 4262, 1, 4343, 1, 0xa46c6e34u } },
+    {  2457, 2,  2,  91,   3, 0, { 4259, 0, 4310, 0, 0x49315480u } },
+    {    85, 4,  9, 105,   3, 1, { 4248, 1, 4355, 1, 0xffb5160eu } },
+    {   136, 4,  9, 236, 168, 1, { 4242, 1, 4343, 1, 0xf92f0a1fu } },
+    {   300, 4,  5, 237, 168, 0, { 4245, 0, 4416, 0, 0xda343c01u } },
+    {   373, 4, 10,  93,   3, 1, { 4254, 1, 4417, 1, 0xcc9adf84u } },
+    {   772, 4,  6, 232, 168, 1, { 4243, 1, 4343, 1, 0x1a52baefu } },
+    {  1146, 4,  8, 170, 168, 0, { 4236, 0, 4416, 0, 0xc576f641u } },
+    {  1213, 4, 10, 102,   3, 1, { 4241, 1, 4343, 1, 0x8b1ebbc0u } },
+    {  1294, 4, 10, 114, 168, 1, { 4239, 1, 4417, 1, 0x5ef30c93u } },
+    {  2132, 4,  8, 148, 168, 2, { 4239, 2, 4372, 2, 0x7b3c664au } },
+    {  2527, 4, 10,  80,   3, 1, { 4211, 1, 4305, 1, 0x376c81dfu } },
+    {  2812, 4,  3, 106, 168, 1, { 4232, 1, 4416, 1, 0xf01de189u } },
+    {  2954, 4,  3, 125, 168, 2, { 4234, 2, 4342, 2, 0x1f9fb175u } },
+    {  3126, 4,  4,  25, 168, 0, { 4212, 0, 4311, 0, 0x909537acu } },
+    {  3175, 4,  2, 181,   3, 1, { 4217, 1, 4355, 1, 0x65941bbdu } },
+    {  3416, 4,  7, 244, 168, 2, { 4267, 2, 4312, 2, 0xb39b69e8u } },
+    {  3853, 4,  8, 164,   3, 1, { 4215, 1, 4388, 1, 0xe9a4e726u } },
+    {  4048, 4, 10,  34, 168, 1, { 4255, 1, 4388, 1, 0x62249ecbu } },
+    {  4286, 4,  8, 134, 168, 2, { 4236, 2, 4416, 2, 0x04d2404du } },
+    {  4527, 4, 10, 197,   3, 0, { 4246, 0, 4312, 0, 0x592a4dc8u } },
+    {  4669, 4, 10, 216,   3, 1, { 4229, 1, 4478, 1, 0xc251b836u } },
+    {  4801, 4, 10, 104,   3, 1, { 4248, 1, 4393, 1, 0xd452c56fu } },
+    {  4869, 4,  9,  23,   3, 0, { 4242, 0, 4344, 0, 0x01ee13b8u } },
+    {  4928, 4,  7,  54, 168, 2, { 4238, 2, 4344, 2, 0x7bbee65fu } },
+    {  5411, 4,  7, 168,   3, 2, { 4202, 2, 4344, 2, 0x33be51b3u } },
+    {  5549, 4,  7, 237,   3, 2, { 4254, 2, 4388, 2, 0x33ca6316u } },
+    {  5723, 4,  6, 113,   3, 2, { 4232, 2, 4492, 2, 0x46f0f020u } },
+    {   574, 8,  2,  77, 168, 1, { 4221, 1, 4373, 1, 0xdb6a6c5fu } },
+    {  3686, 8, 10, 134, 168, 2, { 4226, 2, 4327, 2, 0xed4a60beu } },
+    {  4251, 8, 10, 248,   3, 0, { 4216, 0, 4418, 0, 0xeee7d951u } },
+    {  4261, 8,  7, 123,   3, 1, { 4229, 1, 4343, 1, 0x40da0098u } },
+    {  5024, 8,  7,  69, 168, 2, { 4229, 2, 4344, 2, 0x7734060fu } },
+    {  7104, 8,  5, 211, 168, 0, { 4218, 0, 4393, 0, 0x8f572932u } },
+    {  7779, 8,  9, 232,   3, 0, { 4248, 0, 4403, 0, 0x6eb6e1d6u } },
+    {  8880, 8,  9,  53, 168, 0, { 4225, 0, 4371, 0, 0x40fb5892u } }
+};
+
+struct ConeCase
+{
+    unsigned int index;
+    unsigned int cone;
+    unsigned int variant;
+    unsigned int changesPerStep;
+    ConeWalkExpect expected[2];
+};
+
+// Row comments: accept batches by lane width, acceptHandoff (timed out), accept-to-steps, npTail lanes (in accept
+// batches), batches ended by the fix-up cap.
+static const ConeCase coneCases[] = {
+    // accept64 28, accept32 44, handoff 24 (22), toSteps 5, npTail 459 (432), cap 1
+    { 16,  4, 1,  1, { { 4417, 1, 4417, 1, 0xca69d97du }, { 4417, 1, 4417, 1, 0xcda75584u } } },
+    // npTail 446, no accept batch
+    { 24,  8, 0,  1, { { 4221, 0, 4382, 0, 0x8f4220a8u }, { 4221, 0, 4221, 0, 0x8f4220a8u } } },
+    // accept64 3, accept32 2, toSteps 1, npTail 342
+    { 27,  8, 0, 10, { { 4223, 0, 4344, 0, 0x4cf0e45du }, { 4223, 0, 4223, 0, 0x4cf0e45du } } },
+    // accept64 12, accept32 23, handoff 18 (17), toSteps 7, npTail 177 (159)
+    { 28,  8, 1,  1, { { CONE_INVALID, 1, CONE_INVALID, 1, 0xd6b4a419u }, { 4343, 1, CONE_INVALID, 1, 0x4dc58abdu } } },
+    // accept64 8, accept32 233, handoff 177 (175), toSteps 61, npTail 450 (320), cap 1
+    { 31,  8, 1, 10, { { 4417, 1, CONE_INVALID, 1, 0xc08e0429u }, { 4417, 1, 4417, 1, 0xadbc5a90u } } },
+    // accept64 30, accept32 53, handoff 35 (34), toSteps 11, npTail 456 (415)
+    { 40, 16, 1,  1, { { 4417, 1, 4417, 1, 0x99b36c7fu }, { 4417, 1, 4417, 1, 0xd5e4cc16u } } },
+    // accept64 10, accept32 164, handoff 119 (115), toSteps 38, npTail 441 (303)
+    { 43, 16, 1, 10, { { 4417, 1, CONE_INVALID, 1, 0xb969a7f5u }, { 4417, 1, 4417, 1, 0xf7d23f45u } } },
+    // accept64 31, accept32 40, handoff 34 (25), toSteps 2, npTail 417 (393)
+    { 52, 64, 1,  1, { { 4417, 1, 4417, 1, 0xd1ea6a22u }, { 4417, 1, 4417, 1, 0x784450abu } } },
+    // accept64 8, accept32 225, handoff 172 (168), toSteps 54, npTail 442 (277)
+    { 55, 64, 1, 10, { { 4343, 1, CONE_INVALID, 1, 0xf3a83491u }, { 4343, 1, 4343, 1, 0x5228e08fu } } }
+};
+
+static unsigned int coneLcg(unsigned int s)
+{
+    return s * 1664525u + 1013904223u;
+}
+
+static void coneFill(unsigned char* b, unsigned int n, unsigned int s)
+{
+    for (unsigned int i = 0; i < n; ++i)
+    {
+        s = coneLcg(s);
+        b[i] = (unsigned char)(s >> 24);
+    }
+}
+
+static void coneNonce(unsigned char* nonce, unsigned int s)
+{
+    coneFill(nonce, 32, s);
+    nonce[0] = (unsigned char)score_engine::AlgoType::Bpp9000;
+    nonce[1] = (unsigned char)(((nonce[1] % 10) + 1) | (score_engine::BPP9000_MODE_WIRING << 4));
+    nonce[2] = (unsigned char)(nonce[2] % (AntEngine::numberOfMutations + 1));
+}
+
+static unsigned char coneTrit(unsigned int s, bool allowUnknown)
+{
+    if (allowUnknown && (s >> 24) < 85)
+    {
+        return 2;
+    }
+    return (unsigned char)((s >> 16) & 1u);
+}
+
+// Neurons 0..c-1 form a closed loop so neuron 0 depends on exactly c of them, variant 1 leaves all but LUT entry 4
+// of neuron 0 UNKNOWN.
+static void coneParent(AntEngine::ANN& a, unsigned int c, unsigned int variant, unsigned int seed)
+{
+    const unsigned int population = (unsigned int)AntEngine::populationThreshold;
+    unsigned int s = seed;
+    for (unsigned int n = 0; n < population; ++n)
+    {
+        for (unsigned int r = 0; r < 2; ++r)
+        {
+            s = coneLcg(s);
+            const unsigned int span = (n < c) ? c : population;
+            a.neighbor[n * 2 + r] = (unsigned short)((s >> 16) % span);
+        }
+        if (n < c)
+        {
+            a.neighbor[n * 2] = (unsigned short)((n + 1) % c);
+        }
+        for (unsigned int e = 0; e < 9; ++e)
+        {
+            s = coneLcg(s);
+            unsigned char t = coneTrit(s, true);
+            if (n > 0 && n < c && e == 8)
+            {
+                t = coneTrit(s, false);
+            }
+            if (n == 0)
+            {
+                t = (variant == 0 || e == 4) ? coneTrit(s, false) : (unsigned char)2;
+            }
+            a.lut[n * 9 + e] = t;
+        }
+    }
+}
+
+struct ConeFixture
+{
+    std::vector<unsigned char> targets;
+    std::vector<unsigned char> pool;
+    std::unique_ptr<AntEngine> engine;
+};
+
+static bool makeConeFixture(ConeFixture& f)
+{
+    f.targets.resize(AntEngine::sequenceLength);
+    unsigned int ones = 0;
+    for (unsigned long long i = 0; i < f.targets.size(); ++i)
+    {
+        f.targets[i] = (unsigned char)((coneTargetBits[i >> 3] >> (i & 7)) & 1u);
+        ones += f.targets[i];
+    }
+    if (ones != 4502u)
+    {
+        ADD_FAILURE() << "coneTargetBits changed, the tables are void";
+        return false;
+    }
+    m256i miningSeed = m256i::zero();
+    coneFill(miningSeed.m256i_u8, 32, 7);
+    generatePool(miningSeed, f.pool);
+    f.engine = std::make_unique<AntEngine>();
+    f.engine->initMemory();
+    return f.engine->loadTaskTargets(f.targets.data(), f.targets.size());
+}
+
+static void expectConeWalk(const AntEngine& engine, const score_engine::Rating& r, const AntEngine::ANN& best,
+    const ConeWalkExpect& e, const std::string& where)
+{
+    ASSERT_EQ(r.error, e.error) << where;
+    ASSERT_EQ(r.shift, e.shift) << where;
+    ASSERT_EQ(engine.parentRating.error, e.parentError) << where;
+    ASSERT_EQ(engine.parentRating.shift, e.parentShift) << where;
+    ASSERT_EQ(childAnnHash<AntCfg>(best), e.annHash) << where;
+}
+
+TEST(TestQubicScoreFunction, Bpp9000FixupReserveSmallCone)
+{
+    ConeFixture f;
+    ASSERT_TRUE(makeConeFixture(f));
+
+    auto parent = std::make_unique<AntEngine::ANN>();
+    auto best = std::make_unique<AntEngine::ANN>();
+    for (const FixupWalk& w : fixupWalks)
+    {
+        coneParent(*parent, w.cone, 0, w.seed * 7919u + w.cone * 131u);
+        unsigned char publicKey[32];
+        unsigned char nonce[32];
+        unsigned char anchor[32];
+        coneFill(publicKey, 32, w.seed ^ 0x5a5a0000u);
+        coneNonce(nonce, w.seed * 2654435761u + w.cone);
+        coneFill(anchor, 32, w.seed + 0x77770000u);
+        ASSERT_EQ((unsigned int)(nonce[1] & 15u), w.changesPerStep) << "seed " << w.seed;
+        ASSERT_EQ((unsigned int)nonce[2], w.exploreSteps) << "seed " << w.seed;
+
+        const score_engine::Rating r = f.engine->computeScoreFromParent(*parent, w.parentShift, publicKey, nonce,
+            anchor, f.pool.data(), w.limit);
+        f.engine->getBestANN(*best);
+        expectConeWalk(*f.engine, r, *best, w.expected, "seed " + std::to_string(w.seed));
+    }
+}
+
+TEST(TestQubicScoreFunction, Bpp9000SmallConeAgainstTable)
+{
+    ConeFixture f;
+    ASSERT_TRUE(makeConeFixture(f));
+
+    auto parent = std::make_unique<AntEngine::ANN>();
+    auto best = std::make_unique<AntEngine::ANN>();
+    for (const ConeCase& k : coneCases)
+    {
+        coneParent(*parent, k.cone, k.variant, 7000u + k.index);
+        unsigned char publicKey[32];
+        coneFill(publicKey, 32, 7500u + k.index);
+        const unsigned long long limit = (k.index % 2 == 0) ? AntEngine::shiftCap : 3;
+        unsigned long long parentShift = k.index % 3;
+        for (unsigned int d = 0; d < 2; ++d)
+        {
+            unsigned char nonce[32];
+            unsigned char anchor[32];
+            coneNonce(nonce, 8000u + k.index * 16u + d);
+            nonce[1] = (unsigned char)(k.changesPerStep | (score_engine::BPP9000_MODE_WIRING << 4));
+            coneFill(anchor, 32, 9000u + k.index * 16u + d);
+
+            const score_engine::Rating r = f.engine->computeScoreFromParent(*parent, parentShift, publicKey, nonce,
+                anchor, f.pool.data(), limit);
+            f.engine->getBestANN(*best);
+            expectConeWalk(*f.engine, r, *best, k.expected[d],
+                "case " + std::to_string(k.index) + " walk " + std::to_string(d));
+
+            *parent = *best;
+            parentShift = r.shift;
+        }
     }
 }
