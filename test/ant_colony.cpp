@@ -65,8 +65,8 @@ static ValidityResult admit(const ChildCandidate& child, const AntSolutionRecord
     return AntColonyBpp9000T::validateChild(child, parent, childCount, TEST_THRESHOLD);
 }
 
-// All three parts of the ANN are packed in the store: wiring at the population's index width, the start
-// state and the LUTs five trits to a byte. A mistake in any one of them hands children a wrong parent.
+// Both parts of the ANN are packed in the store: wiring at the population's index width and the LUTs
+// five trits to a byte. A mistake in either one hands children a wrong parent.
 TEST(TestAntColonyPackedAnn, StoreLoadRoundTripsTheWholeAnn)
 {
     static AntColonyBpp9000T::Ann src;
@@ -74,10 +74,6 @@ TEST(TestAntColonyPackedAnn, StoreLoadRoundTripsTheWholeAnn)
     for (unsigned long long i = 0; i < links; i++)
     {
         src.neighbor[i] = (unsigned short)((i * 7919) % BPP9000_POPULATION_THRESHOLD);
-    }
-    for (unsigned long long i = 0; i < sizeof(src.initialNeuronValues); i++)
-    {
-        src.initialNeuronValues[i] = (unsigned char)((i * 2) % 3);
     }
     for (unsigned long long i = 0; i < sizeof(src.lut); i++)
     {
@@ -95,10 +91,6 @@ TEST(TestAntColonyPackedAnn, StoreLoadRoundTripsTheWholeAnn)
     {
         ASSERT_EQ(back.neighbor[i], src.neighbor[i]) << "link " << i;
     }
-    for (unsigned long long i = 0; i < sizeof(src.initialNeuronValues); i++)
-    {
-        ASSERT_EQ(back.initialNeuronValues[i], src.initialNeuronValues[i]) << "start state " << i;
-    }
     for (unsigned long long i = 0; i < sizeof(src.lut); i++)
     {
         ASSERT_EQ(back.lut[i], src.lut[i]) << "entry " << i;
@@ -112,8 +104,7 @@ TEST(TestAntColonyPackedAnn, StoredSizeMatchesTheEncoding)
     const unsigned long long indexBits = score_engine::bitsToIndex(BPP9000_POPULATION_THRESHOLD);
     const unsigned long long data =
         (BPP9000_POPULATION_THRESHOLD * BPP9000_NUMBER_OF_NEIGHBORS * indexBits + 7) / 8
-        + (BPP9000_POPULATION_THRESHOLD + 4) / 5
-        + (BPP9000_POPULATION_THRESHOLD * 27 + 4) / 5;
+        + (BPP9000_POPULATION_THRESHOLD * 9 + 4) / 5;
     EXPECT_EQ(sizeof(AntColonyBpp9000T::PackedAnn), data + (8 - data % 8));
     EXPECT_EQ(sizeof(AntColonyBpp9000T::PackedAnn) % 8, 0u) << "ReplayEntry would gain an implicit gap";
     EXPECT_LT(sizeof(AntColonyBpp9000T::PackedAnn), sizeof(AntColonyBpp9000T::Ann));
