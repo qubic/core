@@ -10,7 +10,8 @@
 #include "../src/public_settings.h"
 #undef ANT_MAX_NODES_PER_EPOCH
 #undef ANT_REPLAY_CACHE_SIZE
-static constexpr unsigned int ANT_MAX_NODES_PER_EPOCH = 1u << 12;
+// Room for more root nodes than the identity map has entries, so a test can fill that map.
+static constexpr unsigned int ANT_MAX_NODES_PER_EPOCH = 1u << 15;
 static constexpr unsigned int ANT_REPLAY_CACHE_SIZE = 1u << 19;
 
 // The bound colony, not the bare template: these tests check bpp9000's binding as well as the rules.
@@ -525,6 +526,42 @@ TEST(TestAntColonySnapshot, RoundTripRestoresTheTree)
     // The tick index is derived too, so resolving a logical ref proves it was rebuilt.
     const SolutionRef ref = { TEST_PUBLISH_TICK,1 };
     EXPECT_EQ(colony->findIndexBySolutionRef(ref), 1LL);
+}
+
+// Without a child cap a full identity map rejects nobody: a new identity's root node is accepted without
+// an entry, its tree grows, identities already in the map keep their chains, and the state reloads.
+TEST(TestAntColonySnapshot, FullIdentityMapStillAcceptsANewIdentity)
+{
+    static_assert(ANT_MAX_CHILDREN_PER_PARENT == 0, "a full identity map rejects while a child cap is set");
+    static_assert(ANT_MAX_NODES_PER_EPOCH > ANT_CHILD_HEAD_BY_MINER_SIZE + 3, "the store must outgrow the identity map");
+    AntColonyBpp9000T* colony = freshColony();
+    ASSERT_NE(colony, nullptr) << colonyInitFailure();
+
+    const unsigned int mapSize = (unsigned int)ANT_CHILD_HEAD_BY_MINER_SIZE;
+    for (unsigned int i = 0; i < mapSize; i++)
+    {
+        ASSERT_NE(commitRootChild(colony, makeKey(10000 + i), 3800, i, 1), ANT_INVALID_INDEX) << "identity " << i;
+    }
+
+    const m256i late = makeKey(100000);
+    const long long lateRoot = commitRootChild(colony, late, 3800, mapSize, 1);
+    ASSERT_NE(lateRoot, ANT_INVALID_INDEX);
+    EXPECT_EQ(colony->stats().rejectMinerIndexFull, 0u);
+    EXPECT_EQ(colony->recordAt(lateRoot)->nextSiblingIdx, NO_SIBLING);
+    EXPECT_EQ(colony->childCountForQuery(ROOT_REF, late), 0u);
+
+    const SolutionRef lateRootRef = { TEST_PUBLISH_TICK, mapSize };
+    ASSERT_NE(commitChild(colony, late, lateRootRef, 3700, mapSize + 1, 2), ANT_INVALID_INDEX);
+
+    const long long second = commitRootChild(colony, makeKey(10000), 3790, mapSize + 2, 3);
+    ASSERT_NE(second, ANT_INVALID_INDEX);
+    EXPECT_EQ(colony->recordAt(second)->nextSiblingIdx, 0u);
+
+    const unsigned long long count = colony->solutionCount();
+    ASSERT_TRUE(saveWipeLoad(colony));
+    ASSERT_EQ(colony->solutionCount(), count);
+    EXPECT_EQ(colony->recordAt(lateRoot)->nextSiblingIdx, NO_SIBLING);
+    EXPECT_EQ(colony->recordAt(second)->nextSiblingIdx, 0u);
 }
 
 // The stored network must come back byte for byte, otherwise children score against a parent the

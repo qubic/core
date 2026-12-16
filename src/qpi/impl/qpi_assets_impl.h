@@ -462,6 +462,9 @@ sint64 QPI::QpiContextProcedureCall::acquireShares(
 }
 
 
+static m256i dividendHolderPublicKeys[NUMBER_OF_COMPUTORS];
+static long long dividendHolderShares[NUMBER_OF_COMPUTORS];
+
 bool QPI::QpiContextProcedureCall::distributeDividends(long long amountPerShare) const
 {
     if (contractCallbacksRunning & ContractCallbackPostIncomingTransfer)
@@ -469,7 +472,7 @@ bool QPI::QpiContextProcedureCall::distributeDividends(long long amountPerShare)
         return false;
     }
 
-    if (amountPerShare < 0 || amountPerShare * NUMBER_OF_COMPUTORS > MAX_AMOUNT)
+    if (amountPerShare < 0 || amountPerShare > MAX_AMOUNT / NUMBER_OF_COMPUTORS)
     {
         return false;
     }
@@ -497,11 +500,15 @@ bool QPI::QpiContextProcedureCall::distributeDividends(long long amountPerShare)
 
     if (decreaseEnergy(index, amountPerShare * NUMBER_OF_COMPUTORS))
     {
+        // Pay after releasing universeLock: POST_INCOMING_TRANSFER callbacks lock contract states and may take universeLock.
+        // Static buffer is safe: callbacks cannot call distributeDividends(); a contract has at most 676 shares.
+        unsigned int holderCount = 0;
+        long long totalShareCounter = 0;
+
         ACQUIRE(universeLock);
 
         Asset asset(id::zero(), *((unsigned long long*)contractDescriptions[_currentContractIndex].assetName));
         AssetPossessionIterator iter(asset);
-        long long totalShareCounter = 0;
 
         while (!iter.reachedEnd())
         {
@@ -509,28 +516,35 @@ bool QPI::QpiContextProcedureCall::distributeDividends(long long amountPerShare)
 
             const auto& possession = assets[iter.possessionIndex()].varStruct.possession;
 
-            if (possession.numberOfShares)
+            if (possession.numberOfShares && holderCount < NUMBER_OF_COMPUTORS)
             {
-                const long long dividend = amountPerShare * possession.numberOfShares;
-                increaseEnergy(possession.publicKey, dividend);
-
-                if (!contractActionTracker.addQuTransfer(_currentContractId, possession.publicKey, dividend))
-                    __qpiAbort(ContractErrorTooManyActions);
-
-                __qpiNotifyPostIncomingTransfer(_currentContractId, possession.publicKey, dividend, TransferType::qpiDistributeDividends);
-
-                const QuTransfer quTransfer = { _currentContractId, possession.publicKey, dividend };
-                logger.logQuTransfer(quTransfer);
-
+                dividendHolderPublicKeys[holderCount] = possession.publicKey;
+                dividendHolderShares[holderCount] = possession.numberOfShares;
+                ++holderCount;
                 totalShareCounter += possession.numberOfShares;
             }
 
             iter.next();
         }
 
+        RELEASE(universeLock);
+
         ASSERT(totalShareCounter == NUMBER_OF_COMPUTORS || totalShareCounter == 0);
 
-        RELEASE(universeLock);
+        for (unsigned int i = 0; i < holderCount; ++i)
+        {
+            const m256i holder = dividendHolderPublicKeys[i];
+            const long long dividend = amountPerShare * dividendHolderShares[i];
+            increaseEnergy(holder, dividend);
+
+            if (!contractActionTracker.addQuTransfer(_currentContractId, holder, dividend))
+                __qpiAbort(ContractErrorTooManyActions);
+
+            __qpiNotifyPostIncomingTransfer(_currentContractId, holder, dividend, TransferType::qpiDistributeDividends);
+
+            const QuTransfer quTransfer = { _currentContractId, holder, dividend };
+            logger.logQuTransfer(quTransfer);
+        }
     }
     dcm = DummyCustomMessage{ CUSTOM_MESSAGE_OP_END_DISTRIBUTE_DIVIDENDS };
     logger.logCustomMessage(dcm);

@@ -306,6 +306,7 @@ protected:
 	{
 		Entity before;
 		Entity after;
+		Asset asset;
 	};
 
 	POST_INCOMING_TRANSFER_WITH_LOCALS()
@@ -324,6 +325,8 @@ protected:
 			break;
 		case TransferType::qpiDistributeDividends:
 			state.mut().incomingTransfers.qpiDistributeDividendsAmount += input.amount;
+			// universe queries must not deadlock while dividends are paid
+			ASSERT(qpi.numberOfShares(locals.asset) == 0);
 			break;
 		case TransferType::revenueDonation:
 			state.mut().incomingTransfers.revenueDonationAmount += input.amount;

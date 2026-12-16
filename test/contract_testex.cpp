@@ -1586,6 +1586,58 @@ TEST(ContractTestEx, CallbackPostIncomingTransfer)
     EXPECT_EQ(itaC5.revenueDonationAmount, itaC1.revenueDonationAmount);
 }
 
+TEST(ContractTestEx, DistributeDividendsRejectsOverflowingAmount)
+{
+    ContractTestCallbackPostIncomingTransfer test;
+
+    const sint64 maxAmountPerShare = MAX_AMOUNT / NUMBER_OF_COMPUTORS;
+    increaseEnergy(USER1, 1000);
+    increaseEnergy(TESTEXB_CONTRACT_ID, maxAmountPerShare * NUMBER_OF_COMPUTORS);
+    std::vector<std::pair<m256i, unsigned int>> shares{ {USER1, NUMBER_OF_COMPUTORS - 1}, {TESTEXA_CONTRACT_ID, 1} };
+    issueContractShares(TESTEXB_CONTRACT_INDEX, shares);
+
+    const sint64 balanceB = getBalance(TESTEXB_CONTRACT_ID);
+    const sint64 balanceUser1 = getBalance(USER1);
+    const sint64 balanceA = getBalance(TESTEXA_CONTRACT_ID);
+    const sint64 totalAmount = spectrumInfo.totalAmount;
+
+    // 2^62 * 676 wraps to 0 in 64 bits
+    test.qpiDistributeDividends<TESTEXB>(1LL << 62);
+    test.qpiDistributeDividends<TESTEXB>(maxAmountPerShare + 1);
+    EXPECT_EQ(getBalance(TESTEXB_CONTRACT_ID), balanceB);
+    EXPECT_EQ(getBalance(USER1), balanceUser1);
+    EXPECT_EQ(getBalance(TESTEXA_CONTRACT_ID), balanceA);
+    EXPECT_EQ(spectrumInfo.totalAmount, totalAmount);
+
+    test.qpiDistributeDividends<TESTEXB>(maxAmountPerShare);
+    EXPECT_EQ(getBalance(TESTEXB_CONTRACT_ID), balanceB - maxAmountPerShare * NUMBER_OF_COMPUTORS);
+    EXPECT_EQ(getBalance(USER1), balanceUser1 + maxAmountPerShare * (NUMBER_OF_COMPUTORS - 1));
+    EXPECT_EQ(getBalance(TESTEXA_CONTRACT_ID), balanceA + maxAmountPerShare);
+    EXPECT_EQ(spectrumInfo.totalAmount, totalAmount);
+}
+
+TEST(ContractTestEx, DistributeDividendsWhileHolderFunctionQueriesUniverse)
+{
+    // A request processor runs a TESTEXB function (holding its state read lock) that queries the universe
+    // while TESTEXC pays dividends to TESTEXB. Must not deadlock.
+    ContractTestCallbackPostIncomingTransfer test;
+
+    increaseEnergy(USER1, 1000);
+    increaseEnergy(TESTEXC_CONTRACT_ID, 1000 * NUMBER_OF_COMPUTORS);
+    std::vector<std::pair<m256i, unsigned int>> shares{ {USER1, NUMBER_OF_COMPUTORS - 20}, {TESTEXB_CONTRACT_ID, 20} };
+    issueContractShares(TESTEXC_CONTRACT_INDEX, shares);
+    const sint64 balanceB = getBalance(TESTEXB_CONTRACT_ID);
+
+    contractStateLock[TESTEXB_CONTRACT_INDEX].acquireRead();
+    std::thread procedureThread([&test] { test.qpiDistributeDividends<TESTEXC>(1000); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    EXPECT_EQ(numberOfShares(Asset{ NULL_ID, assetNameFromString("TESTEXC") }), NUMBER_OF_COMPUTORS);
+    contractStateLock[TESTEXB_CONTRACT_INDEX].releaseRead();
+    procedureThread.join();
+
+    EXPECT_EQ(getBalance(TESTEXB_CONTRACT_ID), balanceB + 1000 * 20);
+}
+
 TEST(ContractTestEx, BurnAssets)
 {
     ContractTestCallbackPostIncomingTransfer test;

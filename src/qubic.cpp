@@ -4132,14 +4132,15 @@ static void processTickTransactionAntColonySolution(
         const unsigned int newScore = childRating.rankingKey();
         bool switchedNow = false;
         long long nowMs = 0;
+        const bool isComputor = (computorIndex(transaction->sourcePublicKey) >= 0);
         if (getPredictionTickTimeMs(nextTickData, nowMs)
-            && gPredictionPhase.needsAnswers(transaction->sourcePublicKey, childRating))
+            && gPredictionPhase.needsAnswers(transaction->sourcePublicKey, childRating, isComputor))
         {
             score->computeAntAnswers(processorNumber, *childAnn, gPredictionAnswers);
             ACQUIRE(gPredictionPhaseLock);
             gPredictionPhase.recordSolution(
                 transaction->sourcePublicKey, childRating, system.tick, transactionIndex, nowMs,
-                gBtcPriceFeed.image.baseHour, computorIndex(transaction->sourcePublicKey) >= 0, gPredictionAnswers);
+                gBtcPriceFeed.image.baseHour, isComputor, gPredictionAnswers);
             switchedNow = gPredictionPhase.trySwitch(system.tick, nowMs, PredictionPhase::epochEndHour(system.epoch));
             if (switchedNow)
             {
