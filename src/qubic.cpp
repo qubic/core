@@ -2152,8 +2152,8 @@ static void processRequestSystemInfo(Peer* peer, RequestResponseHeader* header)
 // Per-processor revenue response buffers
 static RespondRevenueData gRevenueDataResponseBuffer[MAX_NUMBER_OF_PROCESSORS];
 
-// Returns the current (approximate) raw per-computor revenue scores so a consumer can compute revenue
-// without reprocessing transactions. This function is pure copy, no computation
+// Returns the current (approximate) raw per-computor revenue scores and per-tick TX factor so a consumer can compute
+// revenue without reprocessing transactions. No ranking is done here
 static void processRequestRevenueData(unsigned long long processorNumber, Peer* peer, RequestResponseHeader* header)
 {
     if (processorNumber >= MAX_NUMBER_OF_PROCESSORS)
@@ -2171,6 +2171,8 @@ static void processRequestRevenueData(unsigned long long processorNumber, Peer* 
         response.txScore[i] = gMultiDimRevenue.txScore[i];
         response.oracleScore[i] = oracleEngine.getRevenuePointUnsafe(i);
         response.dogeScore[i] = gDogeMiningSharesCounter.getSharesCount(i);
+        const unsigned long long ticks = gMultiDimRevenue.tickTxFactorCount[i];
+        response.tickTxFactor[i] = ticks ? gMultiDimRevenue.tickTxFactorSum[i] / ticks : 0;
     }
 
     enqueueResponse(peer, sizeof(response), RespondRevenueData::type(), header->dejavu(), &response);
