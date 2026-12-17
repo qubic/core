@@ -201,12 +201,8 @@ static long long issueAsset(const m256i& issuerPublicKey, const char name[7], ch
 {
     PROFILE_SCOPE();
 
-    // Load the 7-byte asset name / unit of measurement into u64s without reading an 8th
-    // out-of-bounds byte from the caller's 7-byte buffers. The previous
-    // *((unsigned long long*)name) read 8 bytes from a `const char[7]` (reachable from any
-    // contract via QPI::...::issueAsset, whose nameBuffer is a 7-byte stack buffer), an
-    // out-of-bounds read flagged by AddressSanitizer. The high byte was masked off in the
-    // duplicate-name check and discarded on write, so this is behavior-preserving.
+    // Load the 7-byte name/unit into u64s without reading an 8th out-of-bounds byte.
+    // The high byte is masked off in the duplicate-name check and discarded on write, so this is behavior-preserving.
     unsigned long long nameU64 = 0; copyMem(&nameU64, name, 7);
     unsigned long long unitOfMeasurementU64 = 0; copyMem(&unitOfMeasurementU64, unitOfMeasurement, 7);
 
