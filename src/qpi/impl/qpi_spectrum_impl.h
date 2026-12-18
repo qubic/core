@@ -210,13 +210,6 @@ long long QPI::QpiContextProcedureCall::payDividend(const m256i& destination, lo
         return INVALID_AMOUNT;
     }
 
-    // Procedures never run while universeLock is held, so numberOfShares() cannot deadlock here.
-    if (isPublicKeyOfContract(destination)
-        && numberOfShares(asset, AssetOwnershipSelect::any(), AssetPossessionSelect::byPossessor(destination)) <= 0)
-    {
-        return INVALID_AMOUNT;
-    }
-
     return __transfer(destination, amount, TransferType::qpiTransfer, asset);
 }
 

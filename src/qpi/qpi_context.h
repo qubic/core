@@ -363,10 +363,10 @@ namespace QPI
 		) const; // Returns remaining energy amount; if the value is less than 0 then the attempt has failed, in this case the absolute value equals to the insufficient amount
 
 		inline sint64 payDividend( // Like transfer(), but labels the payment as dividend for asset in the POST_INCOMING_TRANSFER callback of the destination
-			const id& destination, // Destination to transfer to; if it is a contract, it must possess shares of asset
+			const id& destination, // Destination to transfer to
 			sint64 amount, // Energy amount to transfer, must be in [0..1'000'000'000'000'000] range
 			const Asset& asset // Issued asset the dividend is paid for
-		) const; // Same as transfer(); INVALID_AMOUNT if asset is not issued or a destination contract does not possess shares of it
+		) const; // Same as transfer(); INVALID_AMOUNT if asset is not issued
 
 		inline sint64 transferShareOwnershipAndPossession(
 			uint64 assetName,

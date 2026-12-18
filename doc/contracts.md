@@ -575,8 +575,8 @@ The type of transfer has one of the following values:
 
 `input.dividendAsset` is only set if the transfer comes from `qpi.payDividend(destination, amount, asset)`, which a contract can use to pay a dividend (or another distribution) to the holders of `asset`, for example to a contract that possesses pooled shares of the asset.
 It is zero for all other transfers.
-`qpi.payDividend()` returns the same values as `qpi.transfer()`, and `INVALID_AMOUNT` without transferring if `asset` is not issued or if `destination` is a contract that does not possess shares of `asset`.
-The label is chosen by the paying contract and is not verified beyond these checks, so it does not prove that the QUs actually are a dividend of `asset`.
+`qpi.payDividend()` returns the same values as `qpi.transfer()`, and `INVALID_AMOUNT` without transferring if `asset` is not issued.
+The label is chosen by the paying contract and is not verified beyond this check, so it does not prove that the QUs actually are a dividend of `asset`.
 Only use it as a hint for attributing the incoming QUs to an asset (such as crediting a pool), never to unlock, release, or refund anything.
 
 Note that `qpi.invocator()` and `qpi.invocationReward()` will return `0` when called inside of `POST_INCOMING_TRANSFER`. Make sure to use `input.sourceId` and `input.amount` provided via the input struct instead.
