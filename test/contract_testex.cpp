@@ -359,6 +359,22 @@ public:
         return invokeUserProcedure(StateStruct::__contract_index, 21, input, output, originator, fee);
     }
 
+    sint64 qpiPayDividendTestExC(const id& destinationPublicKey, sint64 amount, const Asset& asset)
+    {
+        TESTEXC::QpiPayDividend_input input{ destinationPublicKey, amount, asset };
+        TESTEXC::QpiPayDividend_output output = 0;
+        EXPECT_TRUE(invokeUserProcedure(TESTEXC_CONTRACT_INDEX, 22, input, output, USER1, 0));
+        return output;
+    }
+
+    PostIncomingTransfer_input getLastIncomingTransferTestExB()
+    {
+        TESTEXB::LastIncomingTransfer_input input;
+        TESTEXB::LastIncomingTransfer_output output;
+        EXPECT_EQ(callFunction(TESTEXB_CONTRACT_INDEX, 21, input, output), NoContractError);
+        return output;
+    }
+
     template <typename StateStruct>
     typename StateStruct::GetIpoBid_output getIpoBid(unsigned int ipoContractIndex, unsigned int bidIndex)
     {
@@ -1636,6 +1652,65 @@ TEST(ContractTestEx, DistributeDividendsWhileHolderFunctionQueriesUniverse)
     procedureThread.join();
 
     EXPECT_EQ(getBalance(TESTEXB_CONTRACT_ID), balanceB + 1000 * 20);
+}
+
+TEST(ContractTestEx, PayDividend)
+{
+    ContractTestCallbackPostIncomingTransfer test;
+
+    increaseEnergy(USER1, 1000);
+    increaseEnergy(TESTEXC_CONTRACT_ID, 100000);
+    std::vector<std::pair<m256i, unsigned int>> sharesA{ {USER1, NUMBER_OF_COMPUTORS - 20}, {TESTEXB_CONTRACT_ID, 20} };
+    issueContractShares(TESTEXA_CONTRACT_INDEX, sharesA);
+    std::vector<std::pair<m256i, unsigned int>> sharesD{ {USER1, NUMBER_OF_COMPUTORS} };
+    issueContractShares(TESTEXD_CONTRACT_INDEX, sharesD);
+    const Asset assetA{ NULL_ID, assetNameFromString("TESTEXA") }; // possessed by TESTEXB
+    const Asset assetD{ NULL_ID, assetNameFromString("TESTEXD") }; // not possessed by TESTEXB
+    const Asset unissued{ USER1, assetNameFromString("NOTISSU") };
+
+    // contract possessing the asset: QU moved, label delivered with type qpiTransfer
+    sint64 balanceB = getBalance(TESTEXB_CONTRACT_ID);
+    sint64 balanceC = getBalance(TESTEXC_CONTRACT_ID);
+    EXPECT_EQ(test.qpiPayDividendTestExC(TESTEXB_CONTRACT_ID, 300, assetA), balanceC - 300);
+    EXPECT_EQ(getBalance(TESTEXB_CONTRACT_ID), balanceB + 300);
+    EXPECT_EQ(getBalance(TESTEXC_CONTRACT_ID), balanceC - 300);
+    PostIncomingTransfer_input last = test.getLastIncomingTransferTestExB();
+    EXPECT_EQ(last.sourceId, TESTEXC_CONTRACT_ID);
+    EXPECT_EQ(last.amount, 300);
+    EXPECT_EQ((int)last.type, (int)TransferType::qpiTransfer);
+    EXPECT_EQ(last.dividendAsset.issuer, assetA.issuer);
+    EXPECT_EQ(last.dividendAsset.assetName, assetA.assetName);
+
+    // plain qpi.transfer(): zero label
+    EXPECT_TRUE(test.qpiTransfer<TESTEXC>(TESTEXB_CONTRACT_ID, 200));
+    last = test.getLastIncomingTransferTestExB();
+    EXPECT_EQ(last.amount, 200);
+    EXPECT_EQ((int)last.type, (int)TransferType::qpiTransfer);
+    EXPECT_EQ(last.dividendAsset.issuer, NULL_ID);
+    EXPECT_EQ(last.dividendAsset.assetName, 0);
+
+    // contract not possessing the asset, unissued asset, zero asset: rejected, nothing moved, no callback
+    balanceB = getBalance(TESTEXB_CONTRACT_ID);
+    balanceC = getBalance(TESTEXC_CONTRACT_ID);
+    EXPECT_EQ(test.qpiPayDividendTestExC(TESTEXB_CONTRACT_ID, 400, assetD), INVALID_AMOUNT);
+    EXPECT_EQ(test.qpiPayDividendTestExC(TESTEXB_CONTRACT_ID, 400, unissued), INVALID_AMOUNT);
+    EXPECT_EQ(test.qpiPayDividendTestExC(TESTEXB_CONTRACT_ID, 400, Asset{ NULL_ID, 0 }), INVALID_AMOUNT);
+    EXPECT_EQ(test.qpiPayDividendTestExC(USER2, 400, unissued), INVALID_AMOUNT);
+    EXPECT_EQ(getBalance(TESTEXB_CONTRACT_ID), balanceB);
+    EXPECT_EQ(getBalance(TESTEXC_CONTRACT_ID), balanceC);
+    EXPECT_EQ(getBalance(USER2), 0);
+    EXPECT_EQ(test.getLastIncomingTransferTestExB().amount, 200);
+
+    // user: QU moved without possession check (USER2 holds no TESTEXD)
+    EXPECT_EQ(test.qpiPayDividendTestExC(USER2, 500, assetD), balanceC - 500);
+    EXPECT_EQ(getBalance(USER2), 500);
+    EXPECT_EQ(getBalance(TESTEXC_CONTRACT_ID), balanceC - 500);
+    EXPECT_EQ(test.getLastIncomingTransferTestExB().amount, 200);
+
+    // insufficient balance: same result as qpi.transfer()
+    balanceC = getBalance(TESTEXC_CONTRACT_ID);
+    EXPECT_EQ(test.qpiPayDividendTestExC(TESTEXB_CONTRACT_ID, balanceC + 1, assetA), -1);
+    EXPECT_EQ(getBalance(TESTEXC_CONTRACT_ID), balanceC);
 }
 
 TEST(ContractTestEx, BurnAssets)
