@@ -3656,13 +3656,10 @@ static void updateMinerRankingAndFutureComputors(
     // filler entries rank below every candidate. Merging the halves sorts the list -> top 225 have computors and
     // candidates which are the best from that subset. Of a computor and a candidate that rank equal, the computor
     // comes first.
-    for (unsigned int i = 0; i < NUMBER_OF_COMPUTORS - QUORUM; i++)
-    {
-        worstComputorPublicKeys[i] = competitorPublicKeys[i];
-        worstComputorScores[i] = competitorScores[i];
-        worstComputorPredictionKeys[i] = competitorPredictionKeys[i];
-        worstComputorTicks[i] = competitorTicks[i];
-    }
+    copyMem(worstComputorPublicKeys, competitorPublicKeys, sizeof(worstComputorPublicKeys));
+    copyMem(worstComputorScores, competitorScores, sizeof(worstComputorScores));
+    copyMem(worstComputorPredictionKeys, competitorPredictionKeys, sizeof(worstComputorPredictionKeys));
+    copyMem(worstComputorTicks, competitorTicks, sizeof(worstComputorTicks));
     unsigned int computorPosition = 0;
     unsigned int candidatePosition = NUMBER_OF_COMPUTORS - QUORUM;
     for (unsigned int i = 0; i < (NUMBER_OF_COMPUTORS - QUORUM) * 2; i++)
