@@ -253,6 +253,11 @@ static unsigned int competitorScores[(NUMBER_OF_COMPUTORS - QUORUM) * 2];
 static unsigned int competitorPredictionKeys[(NUMBER_OF_COMPUTORS - QUORUM) * 2];
 static unsigned int competitorTicks[(NUMBER_OF_COMPUTORS - QUORUM) * 2];
 static bool competitorComputorStatuses[(NUMBER_OF_COMPUTORS - QUORUM) * 2];
+// The 225 worst current computors, copied out of the competitor list for its merge
+static m256i worstComputorPublicKeys[NUMBER_OF_COMPUTORS - QUORUM];
+static unsigned int worstComputorScores[NUMBER_OF_COMPUTORS - QUORUM];
+static unsigned int worstComputorPredictionKeys[NUMBER_OF_COMPUTORS - QUORUM];
+static unsigned int worstComputorTicks[NUMBER_OF_COMPUTORS - QUORUM];
 static constexpr unsigned int NO_MINER_SCORE = 0xFFFFFFFFU;
 static unsigned int minimumComputorScore = NO_MINER_SCORE;
 static unsigned int minimumCandidateScore = NO_MINER_SCORE;
@@ -3647,29 +3652,45 @@ static void updateMinerRankingAndFutureComputors(
     }
     RELEASE(minerScoreArrayLock);
 
-    // bubble sorting -> top 225 from competitorPublicKeys have computors and candidates which are the best from that subset
-    for (unsigned int i = NUMBER_OF_COMPUTORS - QUORUM; i < (NUMBER_OF_COMPUTORS - QUORUM) * 2; i++)
+    // Both halves are sorted: the computor block and the candidate block of the miner ranking stay sorted, and the
+    // filler entries rank below every candidate. Merging the halves sorts the list -> top 225 have computors and
+    // candidates which are the best from that subset. Of a computor and a candidate that rank equal, the computor
+    // comes first.
+    for (unsigned int i = 0; i < NUMBER_OF_COMPUTORS - QUORUM; i++)
     {
-        int j = i;
-        const m256i tmpPublicKey = competitorPublicKeys[j];
-        const unsigned int tmpScore = competitorScores[j];
-        const unsigned int tmpPredictionKey = competitorPredictionKeys[j];
-        const unsigned int tmpTick = competitorTicks[j];
-        const bool tmpComputorStatus = false;
-        while (j
-            && ranksBelow(competitorPredictionKeys[j - 1], competitorScores[j - 1], competitorTicks[j - 1],
-                competitorPredictionKeys[j], competitorScores[j], competitorTicks[j]))
+        worstComputorPublicKeys[i] = competitorPublicKeys[i];
+        worstComputorScores[i] = competitorScores[i];
+        worstComputorPredictionKeys[i] = competitorPredictionKeys[i];
+        worstComputorTicks[i] = competitorTicks[i];
+    }
+    unsigned int computorPosition = 0;
+    unsigned int candidatePosition = NUMBER_OF_COMPUTORS - QUORUM;
+    for (unsigned int i = 0; i < (NUMBER_OF_COMPUTORS - QUORUM) * 2; i++)
+    {
+        bool takeCandidate = (computorPosition == NUMBER_OF_COMPUTORS - QUORUM);
+        if (!takeCandidate && candidatePosition < (NUMBER_OF_COMPUTORS - QUORUM) * 2)
         {
-            competitorPublicKeys[j] = competitorPublicKeys[j - 1];
-            competitorScores[j] = competitorScores[j - 1];
-            competitorPredictionKeys[j] = competitorPredictionKeys[j - 1];
-            competitorTicks[j] = competitorTicks[j - 1];
-            competitorComputorStatuses[j] = competitorComputorStatuses[j - 1];
-            competitorPublicKeys[--j] = tmpPublicKey;
-            competitorScores[j] = tmpScore;
-            competitorPredictionKeys[j] = tmpPredictionKey;
-            competitorTicks[j] = tmpTick;
-            competitorComputorStatuses[j] = tmpComputorStatus;
+            takeCandidate = ranksBelow(worstComputorPredictionKeys[computorPosition], worstComputorScores[computorPosition],
+                worstComputorTicks[computorPosition], competitorPredictionKeys[candidatePosition],
+                competitorScores[candidatePosition], competitorTicks[candidatePosition]);
+        }
+        if (takeCandidate)
+        {
+            competitorPublicKeys[i] = competitorPublicKeys[candidatePosition];
+            competitorScores[i] = competitorScores[candidatePosition];
+            competitorPredictionKeys[i] = competitorPredictionKeys[candidatePosition];
+            competitorTicks[i] = competitorTicks[candidatePosition];
+            competitorComputorStatuses[i] = false;
+            candidatePosition++;
+        }
+        else
+        {
+            competitorPublicKeys[i] = worstComputorPublicKeys[computorPosition];
+            competitorScores[i] = worstComputorScores[computorPosition];
+            competitorPredictionKeys[i] = worstComputorPredictionKeys[computorPosition];
+            competitorTicks[i] = worstComputorTicks[computorPosition];
+            competitorComputorStatuses[i] = true;
+            computorPosition++;
         }
     }
 
