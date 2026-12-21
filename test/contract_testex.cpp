@@ -1708,6 +1708,51 @@ TEST(ContractTestEx, PayDividend)
     EXPECT_EQ(getBalance(TESTEXC_CONTRACT_ID), balanceC);
 }
 
+TEST(ContractTestEx, PayDividendUserIssuedAsset)
+{
+    ContractTestCallbackPostIncomingTransfer test;
+
+    increaseEnergy(USER1, test.qxFees.assetIssuanceFee * 10);
+    increaseEnergy(TESTEXC_CONTRACT_ID, 100000);
+    const Asset userAsset{ USER1, assetNameFromString("DIVTOK") };
+    EXPECT_EQ(test.issueAssetQx(userAsset, 1000, 0, 0), 1000);
+
+    // asset issued by a user: label delivered with its issuer
+    const sint64 balanceB = getBalance(TESTEXB_CONTRACT_ID);
+    const sint64 balanceC = getBalance(TESTEXC_CONTRACT_ID);
+    EXPECT_EQ(test.qpiPayDividendTestExC(TESTEXB_CONTRACT_ID, 700, userAsset), balanceC - 700);
+    EXPECT_EQ(getBalance(TESTEXB_CONTRACT_ID), balanceB + 700);
+    const PostIncomingTransfer_input last = test.getLastIncomingTransferTestExB();
+    EXPECT_EQ(last.amount, 700);
+    EXPECT_EQ((int)last.type, (int)TransferType::qpiTransfer);
+    EXPECT_EQ(last.dividendAsset.issuer, USER1);
+    EXPECT_EQ(last.dividendAsset.assetName, userAsset.assetName);
+
+    // same name with another issuer is not issued
+    const Asset otherIssuer{ USER2, userAsset.assetName };
+    EXPECT_EQ(test.qpiPayDividendTestExC(TESTEXB_CONTRACT_ID, 100, otherIssuer), INVALID_AMOUNT);
+    EXPECT_EQ(getBalance(TESTEXB_CONTRACT_ID), balanceB + 700);
+    EXPECT_EQ(test.getLastIncomingTransferTestExB().amount, 700);
+}
+
+TEST(ContractTestEx, DistributeDividendsLabelsContractShares)
+{
+    ContractTestCallbackPostIncomingTransfer test;
+
+    increaseEnergy(USER1, 1000);
+    increaseEnergy(TESTEXC_CONTRACT_ID, 10 * NUMBER_OF_COMPUTORS);
+    std::vector<std::pair<m256i, unsigned int>> sharesC{ {USER1, NUMBER_OF_COMPUTORS - 20}, {TESTEXB_CONTRACT_ID, 20} };
+    issueContractShares(TESTEXC_CONTRACT_INDEX, sharesC);
+
+    EXPECT_TRUE(test.qpiDistributeDividends<TESTEXC>(10));
+    const PostIncomingTransfer_input last = test.getLastIncomingTransferTestExB();
+    EXPECT_EQ(last.sourceId, TESTEXC_CONTRACT_ID);
+    EXPECT_EQ(last.amount, 200);
+    EXPECT_EQ((int)last.type, (int)TransferType::qpiDistributeDividends);
+    EXPECT_EQ(last.dividendAsset.issuer, NULL_ID);
+    EXPECT_EQ(last.dividendAsset.assetName, assetNameFromString("TESTEXC"));
+}
+
 TEST(ContractTestEx, BurnAssets)
 {
     ContractTestCallbackPostIncomingTransfer test;

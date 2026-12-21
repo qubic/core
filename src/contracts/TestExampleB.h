@@ -350,6 +350,7 @@ protected:
 
 		// check that everything that transfers QUs is disabled
 		ASSERT(qpi.transfer(SELF, 1000) < 0);
+		ASSERT(qpi.payDividend(SELF, 1000, input.dividendAsset) < 0);
 		ASSERT(!qpi.distributeDividends(10));
 	}
 
