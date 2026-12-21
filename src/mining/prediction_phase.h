@@ -5,7 +5,10 @@
 // qualified, the hours a qualified identity's network answers right are counted, and with enough counted hours
 // the identity is ranked by its accuracy.
 // A solution executed more than BPP9000_PREDICTION_DEADLINE_SEC before an hour answers that hour and the later ones.
+// When the candidate entries are full, a new candidate with a strictly better rating evicts the worst-rated
+// candidate, ranked or not, and takes its entry as a brand new one. Computors are never evicted.
 
+#include "platform/assert.h"
 #include "platform/m256.h"
 #include "platform/memory.h"
 #include "kangaroo_twelve.h"
@@ -51,6 +54,15 @@ struct PredictionEntry
     unsigned short correct;
     // One answer per hour after the base hour.
     unsigned char answers[PREDICTION_MAX_HOURS];
+    // The identity is a computor of the epoch.
+    bool computor;
+};
+
+// The candidate a new candidate evicted to take its entry.
+struct PredictionEviction
+{
+    bool evicted;
+    m256i publicKey;
 };
 
 struct PredictionPhase
@@ -85,14 +97,19 @@ struct PredictionPhase
         {
             return false;
         }
+        unsigned int computors = 0;
         for (unsigned int i = 0; i < count; i++)
         {
             if ((unsigned int)entries[i].hours > PREDICTION_MAX_HOURS || entries[i].correct > entries[i].hours)
             {
                 return false;
             }
+            if (entries[i].computor)
+            {
+                computors++;
+            }
         }
-        return true;
+        return computors == computorsQualified;
     }
 
     // Time the rules use for a tick: the later of the tick time and the time stamp of the tick data it executes.
@@ -129,9 +146,47 @@ struct PredictionPhase
         return -1;
     }
 
+    // True if candidate a is evicted before candidate b: the worse best rating, then the later tick it was reached in.
+    static bool isEvictedBefore(const PredictionEntry& a, const PredictionEntry& b)
+    {
+        if (a.best.isBetterThan(b.best))
+        {
+            return false;
+        }
+        if (b.best.isBetterThan(a.best))
+        {
+            return true;
+        }
+        return a.bestTick > b.bestTick;
+    }
+
+    // Entry of the candidate that a new candidate with this rating evicts, -1 if none: the candidate evicted first,
+    // ranked or not, if the rating is strictly better than its best. Of two that tie, the later entry goes.
+    int evictionIndex(const score_engine::Rating& rating) const
+    {
+        int first = -1;
+        for (unsigned int i = 0; i < count; i++)
+        {
+            if (entries[i].computor)
+            {
+                continue;
+            }
+            if (first < 0 || !isEvictedBefore(entries[first], entries[i]))
+            {
+                first = (int)i;
+            }
+        }
+        if (first >= 0 && rating.isBetterThan(entries[first].best))
+        {
+            return first;
+        }
+        return -1;
+    }
+
     // True if an accepted solution with this rating changes the identity's state; its answers are needed then.
     // A solution with more than BPP9000_PREDICTION_THRESHOLD errors in its frame never answers, at any shift.
-    // A new identity that is not a computor finds room only while fewer than PREDICTION_MAX_CANDIDATES are in.
+    // A new identity that is not a computor finds room while fewer than PREDICTION_MAX_CANDIDATES are in, else only
+    // by evicting a candidate.
     bool needsAnswers(const m256i& publicKey, const score_engine::Rating& rating, bool isComputor) const
     {
         if (rating.error > BPP9000_PREDICTION_THRESHOLD)
@@ -145,32 +200,49 @@ struct PredictionPhase
             {
                 return count < MAX_NUMBER_OF_MINERS;
             }
-            return count - computorsQualified < PREDICTION_MAX_CANDIDATES;
+            return count - computorsQualified < PREDICTION_MAX_CANDIDATES || evictionIndex(rating) >= 0;
         }
         return isSwitched() || rating.isBetterThan(entries[index].best);
     }
 
     // Records an accepted solution needsAnswers() agreed to. answers: the network's answer for each hour after baseHour.
     // Before the switch the best network of the identity answers, after it the last accepted one.
+    // A new candidate that evicts a candidate reports it in eviction.
     PredictionEntry& recordSolution(const m256i& publicKey, const score_engine::Rating& rating, unsigned int tick, unsigned int solutionIndexInTick,
-        long long nowMs, unsigned int baseHour, bool isComputor, const unsigned char* answers)
+        long long nowMs, unsigned int baseHour, bool isComputor, const unsigned char* answers, PredictionEviction* eviction = nullptr)
     {
         const unsigned int firstHour = firstOpenHourAt(nowMs);
         int index = find(publicKey);
         if (index < 0)
         {
-            index = (int)count;
-            count++;
+            if (isComputor || count - computorsQualified < PREDICTION_MAX_CANDIDATES)
+            {
+                index = (int)count;
+                count++;
+                if (isComputor)
+                {
+                    computorsQualified++;
+                }
+            }
+            else
+            {
+                index = evictionIndex(rating);
+                ASSERT(index >= 0);
+                if (eviction)
+                {
+                    eviction->evicted = true;
+                    eviction->publicKey = entries[index].publicKey;
+                }
+            }
             PredictionEntry& created = entries[index];
             created.publicKey = publicKey;
             created.best = rating;
             created.bestTick = tick;
             created.firstHour = firstHour;
+            created.hours = 0;
+            created.correct = 0;
+            created.computor = isComputor;
             setMem(created.answers, sizeof(created.answers), PREDICTION_NO_ANSWER);
-            if (isComputor)
-            {
-                computorsQualified++;
-            }
         }
 
         PredictionEntry& entry = entries[index];

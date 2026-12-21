@@ -4131,6 +4131,8 @@ static void processTickTransactionAntColonySolution(
         const unsigned int newScore = childRating.rankingKey();
         bool switchedNow = false;
         long long nowMs = 0;
+        PredictionEviction eviction;
+        eviction.evicted = false;
         const bool isComputor = (computorIndex(transaction->sourcePublicKey) >= 0);
         if (getPredictionTickTimeMs(nextTickData, nowMs)
             && gPredictionPhase.needsAnswers(transaction->sourcePublicKey, childRating, isComputor))
@@ -4139,13 +4141,19 @@ static void processTickTransactionAntColonySolution(
             ACQUIRE(gPredictionPhaseLock);
             gPredictionPhase.recordSolution(
                 transaction->sourcePublicKey, childRating, system.tick, transactionIndex, nowMs,
-                gBtcPriceFeed.image.baseHour, isComputor, gPredictionAnswers);
+                gBtcPriceFeed.image.baseHour, isComputor, gPredictionAnswers, &eviction);
             switchedNow = gPredictionPhase.trySwitch(system.tick, nowMs, PredictionPhase::epochEndHour(system.epoch));
             if (switchedNow)
             {
                 gPredictionPhase.updateFoldedDigest();
             }
             RELEASE(gPredictionPhaseLock);
+        }
+        // The evicted candidate lost its prediction record, so it is no longer ranked by its accuracy. Its score
+        // stays: NO_MINER_SCORE never improves it.
+        if (eviction.evicted)
+        {
+            updateMinerRankingAndFutureComputors(eviction.publicKey, NO_MINER_SCORE, system.tick, true, PREDICTION_NO_RANKING_KEY);
         }
         updateMinerRankingAndFutureComputors(transaction->sourcePublicKey, newScore, system.tick);
         if (switchedNow)
