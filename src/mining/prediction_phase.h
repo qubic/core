@@ -304,7 +304,7 @@ struct PredictionPhase
     }
 
     // True once the identity answered BPP9000_PREDICTION_MIN_CORRECT hours correctly, however many hours were
-    // counted for it. An identity that is ranked stays ranked.
+    // counted for it. A computor that is ranked stays ranked, a candidate until it is evicted.
     static bool isRankedByAccuracy(const PredictionEntry& entry)
     {
         return entry.correct >= BPP9000_PREDICTION_MIN_CORRECT;

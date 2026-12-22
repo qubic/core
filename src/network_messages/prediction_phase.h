@@ -29,11 +29,9 @@ struct RespondPredictionPhase
     unsigned int deadlineSeconds;
     // Digest of the prediction state at its last fold into the mining digest, 0 in training
     unsigned int foldedDigest;
-    // The same as threshold for a candidate's solution
-    unsigned int candidateThreshold;
 };
 
-static_assert(sizeof(RespondPredictionPhase) == 28, "RespondPredictionPhase unexpected size");
+static_assert(sizeof(RespondPredictionPhase) == 24, "RespondPredictionPhase unexpected size");
 
 static constexpr unsigned int PREDICTION_IDENTITY_ANSWERS = 24 * 7;
 

@@ -26,19 +26,22 @@ enough counted hours the identity is ranked by its **accuracy**.
 
 | Rule | Result | Section |
 |------|--------|---------|
-| Only an accepted solution with `error <= BPP9000_PREDICTION_THRESHOLD` (8760, the whole frame, so every accepted solution) in its frame, at any shift, **answers**. An identity **qualifies** with its first one. | only a qualified identity takes part in the prediction | 2.4a |
+| Only an accepted solution within its threshold in its frame, at any shift, **answers**: `error <= BPP9000_PREDICTION_THRESHOLD` (8760, the whole frame, so every accepted solution) for a computor, `error <= BPP9000_PREDICTION_CANDIDATE_THRESHOLD` (4100) for a candidate. An identity **qualifies** with its first one. | only a qualified identity takes part in the prediction | 2.4a |
 | The epoch **switches** when `BPP9000_PREDICTION_SWITCH_COMPUTORS` (1) computor has qualified, unless 24 hours or less of the epoch are left. | without a switch the epoch stays in training | 2.4a |
-| After the switch the **last accepted** solution of an identity that is within the threshold gives its answers, also when it is weaker than an earlier one. | the answers of every hour that is still open are replaced | 2.4a |
+| After the switch the **last accepted** solution of an identity that is within its threshold gives its answers, also when it is weaker than an earlier one. | the answers of every hour that is still open are replaced | 2.4a |
 | A solution answers hour `H` only if it is executed more than `BPP9000_PREDICTION_DEADLINE_SEC` (3600 s, 60 minutes) before `H`: for 11:00, at 09:59:59.999 at the latest. | a later solution is valid but answers only the hours after `H` | 2.4a |
 | An identity with `BPP9000_PREDICTION_MIN_CORRECT` (50) correct hours is ranked by its **accuracy**: correct hours / counted hours. | it ranks above every identity that is not ranked by accuracy; those stay ranked as in training | 2.4a |
+| When the candidate entries of the prediction table are full, a new candidate with a strictly better solution **evicts** the worst candidate, ranked by accuracy or not, and takes its entry as a new identity. Computors are never evicted. | the evicted candidate loses its answers and its counted hours and is ranked as in training again | 2.4a |
 
 **What a miner or pool has to change**
 
 - Nothing in the solution, the scoring, the transaction or the deposit.
 - Read the phase with `REQUEST_PREDICTION_PHASE` (82 / 83) and the state of an identity with
   `REQUEST_PREDICTION_IDENTITY` (84 / 85) (sections 2.7f, 2.7g).
-- After the switch, every accepted solution within the prediction threshold replaces the identity's
+- After the switch, every accepted solution within its prediction threshold replaces the identity's
   answers for the open hours. Publish such a solution only if its network is the one meant to predict.
+- A candidate's solution answers only with `error <= BPP9000_PREDICTION_CANDIDATE_THRESHOLD` (4100). This
+  value is not in the phase reply.
 - A network's answers are fixed when the network is created. Compute them before publishing
   (section 2.4a).
 
@@ -395,8 +398,10 @@ An epoch has two phases. It starts in **training**, where an identity is ranked 
 rules of section 2.4 are the same in both phases.
 
 **Qualifying.** An identity qualifies with a solution that is accepted, has a matching claimed score,
-and has `error <= BPP9000_PREDICTION_THRESHOLD` in its own frame, at any shift. The threshold is 8760,
-the whole frame, so every such solution qualifies its identity. Computors and candidates can qualify.
+and is within its threshold in its own frame, at any shift. A computor of the epoch needs
+`error <= BPP9000_PREDICTION_THRESHOLD` (8760, the whole frame, so every such solution qualifies it). A
+candidate needs `error <= BPP9000_PREDICTION_CANDIDATE_THRESHOLD` (4100). A solution above its threshold
+is still accepted and ranked by its score, but it never answers. Computors and candidates can qualify.
 
 **The switch.** The epoch switches in the tick in which the first current computor qualifies
 (`BPP9000_PREDICTION_SWITCH_COMPUTORS` = 1); a candidate that qualifies earlier does not switch it. Every
@@ -418,7 +423,7 @@ frame.
 
 **Which network answers.** Before the switch the node keeps the answers of the identity's best-rated
 network. After the switch every accepted solution of the identity with a matching claimed score
-replaces them, also a weaker one, and also a `ValidNotStored` one. An identity that publishes nothing
+within its threshold replaces them, also a weaker one, and also a `ValidNotStored` one. An identity that publishes nothing
 keeps the answers it has.
 
 **The deadline.** A solution answers hour `H` only if the tick that executes it has a time earlier
@@ -433,8 +438,9 @@ takes part gets one more counted hour, and one more correct hour if its answer e
 `H`. A filled hour (no price of its own) is counted for nobody.
 
 **Ranking.** An identity is **ranked by accuracy** once it has `BPP9000_PREDICTION_MIN_CORRECT` (50)
-correct hours, however many hours were counted for it. Once ranked by accuracy it stays so for the rest of
-the epoch. Its accuracy is its correct hours divided by its counted hours. The order of the ranking is:
+correct hours, however many hours were counted for it. Once ranked by accuracy a computor stays so for the
+rest of the epoch, a candidate until it is evicted. Its accuracy is its correct hours divided by its counted
+hours. The order of the ranking is:
 
 1. Identities ranked by accuracy: the higher accuracy first. At equal accuracy the one with more counted
    hours first, then the higher shift, the lower error and the earlier tick of its best solution.
@@ -452,6 +458,16 @@ counted hours   correct   ranked by accuracy
 Accuracies are compared exactly: 54 of 72 equals 81 of 108. A new solution does not change the accuracy
 of its identity; it only changes the answers for the hours that are still open. Seats are given from
 the ranking as before.
+
+**Eviction.** The prediction table holds `MAX_NUMBER_OF_MINERS` entries, `NUMBER_OF_COMPUTORS` of them
+kept for the computors, so a computor always finds room. When the candidate entries are full, a candidate
+that is not in the table finds room only by evicting the worst candidate: the one with the worst best
+`(shift, error)` among its answering solutions. At a tie it is the one that reached that best in the later
+tick, then the later entry. A candidate ranked by accuracy can be evicted too. The new candidate's solution must
+be strictly better than that best, else it does not answer. The evicted candidate loses its entry, with its
+answers and its counted and correct hours, and is ranked as in training again by its score. The new
+candidate takes the entry as a new identity, and so does an evicted candidate that comes back later.
+Computors are never evicted.
 
 ```
 example with the deadline at 60 minutes, predicted hour 16:00 UTC
@@ -479,9 +495,10 @@ vote of that tick.
 | `PRED_RES` | the tick the price of an hour is stored | `hour`, `target` (0 down, 1 up, 2 = no price, the hour counts for nobody) |
 
 **For a miner.** Read the phase (section 2.7f). Before the switch nothing changes. After the switch
-and once the identity has qualified, every accepted solution within the threshold becomes the identity's predictor, so
+and once the identity has qualified, every accepted solution within its threshold becomes the identity's predictor, so
 publish only a network whose answers you want, and publish it well before the deadline of the next
-hour. `threshold` and `deadlineSeconds` in the phase reply are the values the node uses. `hours` and
+hour. `threshold` (the computors' threshold) and `deadlineSeconds` in the phase reply are the values the
+node uses. The candidates' threshold is `BPP9000_PREDICTION_CANDIDATE_THRESHOLD`. `hours` and
 `correct` in the identity reply (section 2.7g) are the two numbers the accuracy is made of.
 
 ### 2.5 The deposit
@@ -780,7 +797,7 @@ Request: empty. Response `RespondPredictionPhase` (24 bytes):
 unsigned int switchTick;         // 0 = training; else the tick the epoch switched in
 unsigned int switchFirstHour;    // first hour that is counted; 0 in training
 unsigned int computorsQualified; // computors that have qualified so far
-unsigned int threshold;          // BPP9000_PREDICTION_THRESHOLD of the node
+unsigned int threshold;          // BPP9000_PREDICTION_THRESHOLD of the node, for computors
 unsigned int deadlineSeconds;    // BPP9000_PREDICTION_DEADLINE_SEC of the node
 unsigned int foldedDigest;       // digest of the prediction state at its last fold into the
                                  // mining digest; 0 in training. For comparing nodes
@@ -817,8 +834,8 @@ has not qualified all answers are `2`.
 
 The request is a `SpecialCommand` (message type 255) signed by the operator, like the mining score ranking
 (special command 14); the command number 21 is the highest byte of `everIncreasingNonceAndCommandType`. The
-reply `SpecialCommandGetPredictionRanking` holds one entry for every identity that has qualified, in the
-order they qualified:
+reply `SpecialCommandGetPredictionRanking` holds one entry for every identity in the prediction table, in the
+order they qualified, except that a candidate that evicted another (section 2.4a) takes its entry:
 
 ```
 unsigned long long everIncreasingNonceAndCommandType;
@@ -834,7 +851,7 @@ unsigned int  predictionKey;        // 0xFFFFFFFF = ranked by its training score
 
 The mining score ranking gives the order of the identities and their training scores; this reply gives the
 prediction part of the identities that have qualified, to be matched by `publicKey`. An identity of the
-mining score ranking without an entry here has not qualified. `predictionKey` is computed from the entry's
+mining score ranking without an entry here has not qualified or is an evicted candidate. `predictionKey` is computed from the entry's
 attempts and correct hours, as the ranking does each time an hour is counted. Within its group of the
 mining score ranking (the computors, then the candidates) an identity with a `predictionKey` other than
 `0xFFFFFFFF` is ranked before every identity without one.

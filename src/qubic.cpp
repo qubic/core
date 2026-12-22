@@ -1915,7 +1915,6 @@ static void processRequestPredictionPhase(Peer* peer, RequestResponseHeader* hea
     respond.computorsQualified = gPredictionPhase.computorsQualified;
     respond.foldedDigest = gPredictionPhase.foldedDigest;
     respond.threshold = BPP9000_PREDICTION_THRESHOLD;
-    respond.candidateThreshold = BPP9000_PREDICTION_CANDIDATE_THRESHOLD;
     respond.deadlineSeconds = BPP9000_PREDICTION_DEADLINE_SEC;
 
     enqueueResponse(peer, sizeof(respond), RespondPredictionPhase::type(), header->dejavu(), &respond);

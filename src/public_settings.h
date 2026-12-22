@@ -134,7 +134,7 @@ static constexpr unsigned int BPP9000_ADVANCE_THRESHOLD = 3504;
 static constexpr unsigned int BPP9000_SOLUTION_THRESHOLD_DEFAULT = 4350;
 
 // Prediction phase. Only a computor's solution with at most this many errors in its frame answers; the first one qualifies the identity.
-// 8760 is the whole frame: every accepted solution answers.
+// 8760 is the whole frame: every accepted solution of a computor answers.
 static constexpr unsigned int BPP9000_PREDICTION_THRESHOLD = 8760;
 // The same for a candidate's solution.
 static constexpr unsigned int BPP9000_PREDICTION_CANDIDATE_THRESHOLD = 4100;
