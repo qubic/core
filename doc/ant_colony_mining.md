@@ -694,8 +694,10 @@ row n, n = 0..P-1      neuron n's LUT, at its absolute neuron index (every neuro
 
 byte[line] of a row, line = t0 + 3*t1
                        the neuron's next trit for that neighbor state; t0 and t1 are the
-                       current trits {0,1,2} of its neighbours in slots 0 and 1 (2 = UNKNOWN
-                       is an ordinary value)
+                       trits {0,1,2} of its neighbours in slots 0 and 1 (2 = UNKNOWN is an
+                       ordinary value). A tick updates the neurons in place in ascending
+                       index order, so a neighbour below the neuron gives its new trit and
+                       one above it gives its previous trit
 ```
 
 Every neuron starts the rollout at UNKNOWN (2). Neuron 0 is the output: a tick on which it is not
