@@ -50,6 +50,7 @@ struct TESTEXB : public ContractBase
 		//---------------------------------------------------------------
 		// POST_INCOMING_TRANSFER CALLBACK state fields
 		IncomingTransferAmounts incomingTransfers;
+		PostIncomingTransfer_input lastIncomingTransfer;
 
 		//---------------------------------------------------------------
 		// SHAREHOLDER PROPOSALS state fields
@@ -282,6 +283,9 @@ public:
 	typedef NoData IncomingTransferAmounts_input;
 	typedef IncomingTransferAmounts IncomingTransferAmounts_output;
 
+	typedef NoData LastIncomingTransfer_input;
+	typedef PostIncomingTransfer_input LastIncomingTransfer_output;
+
 	struct QpiTransfer_input
 	{
 		id destinationPublicKey;
@@ -302,6 +306,11 @@ protected:
 		output = state.get().incomingTransfers;
 	}
 
+	PUBLIC_FUNCTION(LastIncomingTransfer)
+	{
+		output = state.get().lastIncomingTransfer;
+	}
+
 	struct POST_INCOMING_TRANSFER_locals
 	{
 		Entity before;
@@ -312,6 +321,7 @@ protected:
 	POST_INCOMING_TRANSFER_WITH_LOCALS()
 	{
 		ASSERT(input.amount > 0);
+		state.mut().lastIncomingTransfer = input;
 		switch (input.type)
 		{
 		case TransferType::standardTransaction:
@@ -340,6 +350,7 @@ protected:
 
 		// check that everything that transfers QUs is disabled
 		ASSERT(qpi.transfer(SELF, 1000) < 0);
+		ASSERT(qpi.payDividend(SELF, 1000, input.dividendAsset) < 0);
 		ASSERT(!qpi.distributeDividends(10));
 	}
 
@@ -618,6 +629,7 @@ public:
 		REGISTER_USER_FUNCTION(CallFunctionOfTestExampleA, 1);
 
 		REGISTER_USER_FUNCTION(IncomingTransferAmounts, 20);
+		REGISTER_USER_FUNCTION(LastIncomingTransfer, 21);
 		REGISTER_USER_FUNCTION(GetIpoBid, 30);
 
 		REGISTER_USER_PROCEDURE(IssueAsset, 1);

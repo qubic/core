@@ -224,6 +224,7 @@ It inherits all QPI functions of `QpiContextFunctionCall`.
 Additionally, QPI procedures are provided, such as:
 
 - `qpi.transfer()` transfers QUs from this contract to another entity (user or contract),
+- `qpi.payDividend()` transfers QUs like `qpi.transfer()`, but labels them as dividend for an asset (see [`POST_INCOMING_TRANSFER`](#callback-post_incoming_transfer)),
 - `qpi.burn()` burns QUs owned by this contract, filling the contract execution fee reserve,
 - `qpi.issueAsset()` issues a new asset with a fixed number of shares,
 - `qpi.transferShareOwnershipAndPossession()` transfers ownership and possession of a certain number of asset shares to another entity.
@@ -548,6 +549,7 @@ struct PostIncomingTransfer_input
     id sourceId;    // id of entity that the QUs came from
     sint64 amount;  // number of QUs transferred to SELF
     uint8 type;     // type of transfer, see below
+    Asset dividendAsset; // asset the QUs are a dividend for if sent with qpi.payDividend() or qpi.distributeDividends(), zero otherwise
 };
 ```
 
@@ -558,7 +560,7 @@ The type of transfer has one of the following values:
 
 - `TransferType::standardTransaction`: This transfer type means processing a transaction that does not invoke a procedure, usually with `inputType == 0`.
 
-- `TransferType::qpiTransfer`: This transfer type is triggered by a call to `qpi.transfer()`.
+- `TransferType::qpiTransfer`: This transfer type is triggered by a call to `qpi.transfer()` or `qpi.payDividend()`.
   Please note that transferring to `SELF` triggers this, although it does NOT increase the balance overall, because the balance is decreased by the same amount before.
   This special case can be detected by checking `input.sourceId == SELF`.
 
@@ -571,9 +573,15 @@ The type of transfer has one of the following values:
 - `TransferType::ipoBidRefund`: This transfer type is triggered if the contract has placed a bid in a contract IPO with `qpi.bidInIPO()` and QUs are refunded.
   This can happen in while executing `qpi.bidInIPO()`, when an IPO bid transaction is processed, and when the IPO is finished at the end of the epoch (after `END_EPOCH()` and before `BEGIN_EPOCH()`).
 
+`input.dividendAsset` names the asset the QUs are a dividend for. With `qpi.distributeDividends()` it is set to the shares of the paying contract (`issuer` is `NULL_ID`, `assetName` is the asset name of the contract). With `qpi.payDividend(destination, amount, asset)` it is `asset` as passed by the paying contract, which can use it to pay a dividend (or another distribution) to the holders of `asset`, for example to a contract that possesses pooled shares of the asset.
+It is zero for all other transfers.
+`qpi.payDividend()` returns the same values as `qpi.transfer()`, and `INVALID_AMOUNT` without transferring if `asset` is not issued.
+The label of `qpi.payDividend()` is chosen by the paying contract and is not verified beyond this check, so it does not prove that the QUs actually are a dividend of `asset`.
+Only use it as a hint for attributing the incoming QUs to an asset (such as crediting a pool), never to unlock, release, or refund anything.
+
 Note that `qpi.invocator()` and `qpi.invocationReward()` will return `0` when called inside of `POST_INCOMING_TRANSFER`. Make sure to use `input.sourceId` and `input.amount` provided via the input struct instead.
 
-In the implementation of the callback procedure, you cannot run `qpi.distributeDividends()` and `qpi.bidInIPO()`. Calling `qpi.transfer()` is only allowed when transferring to a non-contract entity.
+In the implementation of the callback procedure, you cannot run `qpi.distributeDividends()` and `qpi.bidInIPO()`. Calling `qpi.transfer()` or `qpi.payDividend()` is only allowed when transferring to a non-contract entity.
 Calls to these QPI procedures will fail to prevent nested callbacks.
 If you invoke a user procedure from the callback, the fee / invocation reward cannot be transferred.
 In consequence, the procedure is executed but with `qpi.invocationReward() == 0`.

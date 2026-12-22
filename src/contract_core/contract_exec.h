@@ -787,7 +787,7 @@ static inline bool isPublicKeyOfContract(const m256i& publicKey)
 }
 
 // If dest is a contract, notify contract by running system procedure POST_INCOMING_TRANSFER
-void QPI::QpiContextProcedureCall::__qpiNotifyPostIncomingTransfer(const QPI::id& source, const QPI::id& dest, QPI::sint64 amount, QPI::uint8 type) const
+void QPI::QpiContextProcedureCall::__qpiNotifyPostIncomingTransfer(const QPI::id& source, const QPI::id& dest, QPI::sint64 amount, QPI::uint8 type, const QPI::Asset& dividendAsset) const
 {
     if (!isPublicKeyOfContract(dest) || amount <= 0)
         return;
@@ -805,7 +805,7 @@ void QPI::QpiContextProcedureCall::__qpiNotifyPostIncomingTransfer(const QPI::id
         return;
     }
 
-    QPI::PostIncomingTransfer_input input{ source, amount, type };
+    QPI::PostIncomingTransfer_input input{ source, amount, type, dividendAsset };
     QPI::NoData output; // output is zeroed in __qpiCallSystemProc
     __qpiCallSystemProc<POST_INCOMING_TRANSFER>(destContractIndex, input, output, 0);
 }
