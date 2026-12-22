@@ -23,15 +23,17 @@ struct RespondPredictionPhase
     // First hour that counts, 0 in training
     unsigned int switchFirstHour;
     unsigned int computorsQualified;
-    // Only a solution with at most this many errors in its frame answers; the first one qualifies the identity
+    // Only a computor's solution with at most this many errors in its frame answers; the first one qualifies the identity
     unsigned int threshold;
     // A solution answers an hour if it is executed more than this long before the hour
     unsigned int deadlineSeconds;
     // Digest of the prediction state at its last fold into the mining digest, 0 in training
     unsigned int foldedDigest;
+    // The same as threshold for a candidate's solution
+    unsigned int candidateThreshold;
 };
 
-static_assert(sizeof(RespondPredictionPhase) == 24, "RespondPredictionPhase unexpected size");
+static_assert(sizeof(RespondPredictionPhase) == 28, "RespondPredictionPhase unexpected size");
 
 static constexpr unsigned int PREDICTION_IDENTITY_ANSWERS = 24 * 7;
 

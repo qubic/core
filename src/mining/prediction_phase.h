@@ -1,9 +1,9 @@
 #pragma once
 
-// Prediction phase of a bpp9000 epoch. Only a solution with at most BPP9000_PREDICTION_THRESHOLD errors
-// answers; an identity qualifies with its first one. Once BPP9000_PREDICTION_SWITCH_COMPUTORS computors have
-// qualified, the hours a qualified identity's network answers right are counted, and with enough counted hours
-// the identity is ranked by its accuracy.
+// Prediction phase of a bpp9000 epoch. Only a solution with at most BPP9000_PREDICTION_THRESHOLD errors (computor)
+// or BPP9000_PREDICTION_CANDIDATE_THRESHOLD errors (candidate) answers, an identity qualifies with its first one.
+// Once BPP9000_PREDICTION_SWITCH_COMPUTORS computors have qualified, the hours a qualified identity's network
+// answers right are counted, and with enough counted hours the identity is ranked by its accuracy.
 // A solution executed more than BPP9000_PREDICTION_DEADLINE_SEC before an hour answers that hour and the later ones.
 // When the candidate entries are full, a new candidate with a strictly better rating evicts the worst-rated
 // candidate, ranked or not, and takes its entry as a brand new one. Computors are never evicted.
@@ -32,6 +32,8 @@ static constexpr unsigned int PREDICTION_ACCURACY_ONE = 0x10000;
 static constexpr unsigned int PREDICTION_MAX_CANDIDATES = MAX_NUMBER_OF_MINERS - NUMBER_OF_COMPUTORS;
 
 static_assert(MAX_NUMBER_OF_MINERS > NUMBER_OF_COMPUTORS, "the prediction table must hold every computor");
+static_assert(BPP9000_PREDICTION_CANDIDATE_THRESHOLD <= BPP9000_PREDICTION_THRESHOLD,
+    "a candidate's solution must not answer with more errors than a computor's");
 static_assert(PREDICTION_MAX_HOURS <= 0xFF, "the prediction ranking key holds the counted hours in 8 bits");
 static_assert(PREDICTION_MAX_HOURS * PREDICTION_MAX_HOURS < PREDICTION_ACCURACY_ONE,
     "two different accuracies must give two different ranking keys");
@@ -184,12 +186,14 @@ struct PredictionPhase
     }
 
     // True if an accepted solution with this rating changes the identity's state; its answers are needed then.
-    // A solution with more than BPP9000_PREDICTION_THRESHOLD errors in its frame never answers, at any shift.
+    // A solution with more errors in its frame than BPP9000_PREDICTION_THRESHOLD (computor) or
+    // BPP9000_PREDICTION_CANDIDATE_THRESHOLD (candidate) never answers, at any shift.
     // A new identity that is not a computor finds room while fewer than PREDICTION_MAX_CANDIDATES are in, else only
     // by evicting a candidate.
     bool needsAnswers(const m256i& publicKey, const score_engine::Rating& rating, bool isComputor) const
     {
-        if (rating.error > BPP9000_PREDICTION_THRESHOLD)
+        const unsigned int threshold = isComputor ? BPP9000_PREDICTION_THRESHOLD : BPP9000_PREDICTION_CANDIDATE_THRESHOLD;
+        if (rating.error > threshold)
         {
             return false;
         }

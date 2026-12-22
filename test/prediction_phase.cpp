@@ -65,7 +65,7 @@ static void qualifyCandidates(PredictionPhase& phase, unsigned int first, unsign
     const std::vector<unsigned char> answers = answersOf(answer);
     for (unsigned int i = 0; i < number; i++)
     {
-        const score_engine::Rating r = rating(BPP9000_PREDICTION_THRESHOLD, 0);
+        const score_engine::Rating r = rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0);
         ASSERT_TRUE(phase.needsAnswers(key(first + i), r, false));
         phase.recordSolution(key(first + i), r, 1000 + i, 0, nowMs, BASE_HOUR, false, answers.data());
     }
@@ -92,15 +92,35 @@ TEST(TestPredictionPhase, DeadlineAtOneHourClosesAtTheStartOfTheHourBefore)
 TEST(TestPredictionPhase, QualifyingNeedsTheThreshold)
 {
     auto phase = makePhase();
-    EXPECT_FALSE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_THRESHOLD + 1, 0), false));
-    EXPECT_TRUE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_THRESHOLD, 0), false));
+    EXPECT_FALSE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD + 1, 0), false));
+    EXPECT_TRUE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0), false));
     // The threshold holds in every frame: a later frame does not qualify by itself.
-    EXPECT_FALSE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_THRESHOLD + 1, 1), false));
-    EXPECT_FALSE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_THRESHOLD + 500, 7), false));
-    EXPECT_TRUE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_THRESHOLD, 7), false));
+    EXPECT_FALSE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD + 1, 1), false));
+    EXPECT_FALSE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD + 500, 7), false));
+    EXPECT_TRUE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 7), false));
     EXPECT_FALSE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_THRESHOLD + 1, 0), true));
     EXPECT_TRUE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_THRESHOLD, 0), true));
+    // A computor is held to its own threshold, not to the candidate one.
+    EXPECT_EQ(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD + 1, 0), true),
+        BPP9000_PREDICTION_CANDIDATE_THRESHOLD < BPP9000_PREDICTION_THRESHOLD);
+    EXPECT_FALSE(phase->needsAnswers(key(1), rating(score_engine::Rating::INVALID_ERROR, 0), true));
     EXPECT_EQ(phase->count, 0u);
+}
+
+TEST(TestPredictionPhase, ACandidateSolutionAboveItsThresholdNeverUpdatesItsAnswers)
+{
+    auto phase = makePhase();
+    const long long nowMs = msAt(EPOCH_HOUR + 5);
+    const m256i id = key(1000);
+    const std::vector<unsigned char> up = answersOf(1);
+    ASSERT_TRUE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0), false));
+    phase->recordSolution(id, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0), 1000, 0, nowMs, BASE_HOUR, false, up.data());
+    qualifyComputors(*phase, 0, BPP9000_PREDICTION_SWITCH_COMPUTORS, nowMs, 1);
+    ASSERT_TRUE(phase->trySwitch(2000, nowMs, END_HOUR));
+
+    EXPECT_FALSE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD + 1, 0), false));
+    EXPECT_FALSE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD + 1, 9), false));
+    EXPECT_TRUE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0), false));
 }
 
 TEST(TestPredictionPhase, SwitchNeedsEnoughComputors)
@@ -130,14 +150,14 @@ TEST(TestPredictionPhase, CandidatesLeaveRoomForEveryComputor)
 {
     auto phase = makePhase();
     const long long nowMs = msAt(EPOCH_HOUR + 5);
-    const score_engine::Rating r = rating(BPP9000_PREDICTION_THRESHOLD, 0);
+    const score_engine::Rating r = rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0);
     qualifyCandidates(*phase, 100000, PREDICTION_MAX_CANDIDATES, nowMs, 1);
     EXPECT_EQ(phase->count, PREDICTION_MAX_CANDIDATES);
     EXPECT_EQ(phase->computorsQualified, 0u);
 
     // No room for another candidate, a candidate already in still improves.
     EXPECT_FALSE(phase->needsAnswers(key(200000), r, false));
-    EXPECT_TRUE(phase->needsAnswers(key(100000), rating(BPP9000_PREDICTION_THRESHOLD - 1, 0), false));
+    EXPECT_TRUE(phase->needsAnswers(key(100000), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 1, 0), false));
 
     // Every computor finds room.
     qualifyComputors(*phase, 0, NUMBER_OF_COMPUTORS, nowMs, 1);
@@ -177,26 +197,26 @@ TEST(TestPredictionPhase, AFullTableEvictsTheWorstRatedCandidateEvenIfRanked)
     const long long nowMs = msAt(EPOCH_HOUR + 5);
     qualifyComputors(*phase, 0, BPP9000_PREDICTION_SWITCH_COMPUTORS, nowMs, 1);
     qualifyCandidates(*phase, 100000, PREDICTION_MAX_CANDIDATES, nowMs, 1);
-    rateCandidates(*phase, rating(BPP9000_PREDICTION_THRESHOLD - 10, 0));
+    rateCandidates(*phase, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 10, 0));
     const m256i victim = key(100005);
     const int victimIndex = phase->find(victim);
     ASSERT_GE(victimIndex, 0);
     PredictionEntry& worst = phase->entries[victimIndex];
-    worst.best = rating(BPP9000_PREDICTION_THRESHOLD, 0);
+    worst.best = rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0);
     worst.hours = 120;
     worst.correct = BPP9000_PREDICTION_MIN_CORRECT;
     ASSERT_TRUE(PredictionPhase::isRankedByAccuracy(worst));
 
     // Only a strictly better rating evicts.
     const m256i newcomer = key(200000);
-    EXPECT_FALSE(phase->needsAnswers(newcomer, rating(BPP9000_PREDICTION_THRESHOLD, 0), false));
-    ASSERT_TRUE(phase->needsAnswers(newcomer, rating(BPP9000_PREDICTION_THRESHOLD - 1, 0), false));
+    EXPECT_FALSE(phase->needsAnswers(newcomer, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0), false));
+    ASSERT_TRUE(phase->needsAnswers(newcomer, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 1, 0), false));
 
     const unsigned int count = phase->count;
     const std::vector<unsigned char> down = answersOf(0);
     PredictionEviction eviction;
     eviction.evicted = false;
-    const PredictionEntry& entry = phase->recordSolution(newcomer, rating(BPP9000_PREDICTION_THRESHOLD - 1, 0), 5000, 3,
+    const PredictionEntry& entry = phase->recordSolution(newcomer, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 1, 0), 5000, 3,
         nowMs, BASE_HOUR, false, down.data(), &eviction);
     EXPECT_TRUE(eviction.evicted);
     EXPECT_TRUE(eviction.publicKey == victim);
@@ -215,8 +235,8 @@ TEST(TestPredictionPhase, AFullTableEvictsTheWorstRatedCandidateEvenIfRanked)
     EXPECT_TRUE(phase->isValid());
 
     // The evicted candidate comes back as a new one, again only by evicting. The newcomer now rates worst.
-    EXPECT_FALSE(phase->needsAnswers(victim, rating(BPP9000_PREDICTION_THRESHOLD - 1, 0), false));
-    EXPECT_TRUE(phase->needsAnswers(victim, rating(BPP9000_PREDICTION_THRESHOLD - 2, 0), false));
+    EXPECT_FALSE(phase->needsAnswers(victim, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 1, 0), false));
+    EXPECT_TRUE(phase->needsAnswers(victim, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 2, 0), false));
 }
 
 TEST(TestPredictionPhase, ComputorsAreNeverEvicted)
@@ -225,16 +245,16 @@ TEST(TestPredictionPhase, ComputorsAreNeverEvicted)
     const long long nowMs = msAt(EPOCH_HOUR + 5);
     qualifyComputors(*phase, 0, NUMBER_OF_COMPUTORS, nowMs, 1);
     qualifyCandidates(*phase, 100000, PREDICTION_MAX_CANDIDATES, nowMs, 1);
-    rateCandidates(*phase, rating(BPP9000_PREDICTION_THRESHOLD - 10, 0));
+    rateCandidates(*phase, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 10, 0));
 
     // Better than every computor, not better than any candidate.
-    EXPECT_FALSE(phase->needsAnswers(key(200000), rating(BPP9000_PREDICTION_THRESHOLD - 5, 0), false));
+    EXPECT_FALSE(phase->needsAnswers(key(200000), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 5, 0), false));
 
     const std::vector<unsigned char> up = answersOf(1);
     PredictionEviction eviction;
     eviction.evicted = false;
-    ASSERT_TRUE(phase->needsAnswers(key(200000), rating(BPP9000_PREDICTION_THRESHOLD - 11, 0), false));
-    phase->recordSolution(key(200000), rating(BPP9000_PREDICTION_THRESHOLD - 11, 0), 5000, 0, nowMs, BASE_HOUR, false,
+    ASSERT_TRUE(phase->needsAnswers(key(200000), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 11, 0), false));
+    phase->recordSolution(key(200000), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 11, 0), 5000, 0, nowMs, BASE_HOUR, false,
         up.data(), &eviction);
     ASSERT_TRUE(eviction.evicted);
     EXPECT_FALSE(phase->entries[phase->find(key(200000))].computor);
@@ -253,7 +273,7 @@ TEST(TestPredictionPhase, OfEqualWorstRatingsTheLaterTickThenTheLaterEntryIsEvic
     qualifyCandidates(*phase, 100000, PREDICTION_MAX_CANDIDATES, nowMs, 1);
     // Candidate i reached its rating in tick 1000 + i: the last one reached it latest.
     const std::vector<unsigned char> up = answersOf(1);
-    const score_engine::Rating better = rating(BPP9000_PREDICTION_THRESHOLD - 1, 0);
+    const score_engine::Rating better = rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 1, 0);
     PredictionEviction eviction;
     eviction.evicted = false;
     phase->recordSolution(key(200000), better, 5000, 0, nowMs, BASE_HOUR, false, up.data(), &eviction);
@@ -351,7 +371,7 @@ TEST(TestPredictionPhase, BestNetworkAnswersUntilTheSwitchThenTheLastAccepted)
     EXPECT_EQ(phase->count, BPP9000_PREDICTION_SWITCH_COMPUTORS);
 }
 
-TEST(TestPredictionPhase, ASolutionAboveTheThresholdNeverAnswers)
+TEST(TestPredictionPhase, AComputorSolutionAboveTheThresholdNeverAnswers)
 {
     auto phase = makePhase();
     const long long nowMs = msAt(EPOCH_HOUR + 5);
@@ -426,8 +446,8 @@ TEST(TestPredictionPhase, HoursBeforeTheSwitchOrBeforeQualifyingAreNotCounted)
     const unsigned int lateHour = switchHour + 3;
     const std::vector<unsigned char> up = answersOf(1);
     const m256i late = key(9000);
-    ASSERT_TRUE(phase->needsAnswers(late, rating(BPP9000_PREDICTION_THRESHOLD, 0), false));
-    const PredictionEntry& lateEntry = phase->recordSolution(late, rating(BPP9000_PREDICTION_THRESHOLD, 0), 2100, 0,
+    ASSERT_TRUE(phase->needsAnswers(late, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0), false));
+    const PredictionEntry& lateEntry = phase->recordSolution(late, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0), 2100, 0,
         PredictionPhase::deadlineMs(lateHour), BASE_HOUR, false, up.data());
     EXPECT_FALSE(phase->participatesIn(lateEntry, lateHour - 1));
     EXPECT_TRUE(phase->participatesIn(lateEntry, lateHour));
