@@ -2,6 +2,17 @@
 
 #include "gtest/gtest.h"
 
+#if !defined(__AVX512F__)
+
+#include <iostream>
+
+TEST(TestQubicScoreFunction, RequiresAvx512)
+{
+    std::cout << "[score] skipped: the score engine only runs on AVX-512, build the tests with AVX-512 to run them" << std::endl;
+}
+
+#else
+
 #define ENABLE_PROFILING 0
 
 #include "../src/public_settings.h"
@@ -2463,3 +2474,5 @@ TEST(TestQubicScoreFunction, Bpp9000SmallConeAgainstTable)
         }
     }
 }
+
+#endif

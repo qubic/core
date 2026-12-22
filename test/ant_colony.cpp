@@ -2,6 +2,17 @@
 
 #include "gtest/gtest.h"
 
+#if !defined(__AVX512F__)
+
+#include <iostream>
+
+TEST(TestAntColonyStore, RequiresAvx512)
+{
+    std::cout << "[ant colony] skipped: the score engine only runs on AVX-512, build the tests with AVX-512 to run them" << std::endl;
+}
+
+#else
+
 #define ENABLE_PROFILING 0
 
 // The node's are too large for a test machine, need reduction
@@ -1104,3 +1115,5 @@ TEST(TestAntColonyExport, BeginEpochClearsIt)
     EXPECT_EQ(header.entryCount, 0u);
     EXPECT_EQ(header.solutionCount, 0u);
 }
+
+#endif

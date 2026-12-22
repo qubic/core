@@ -9,7 +9,7 @@ Qubic Core Node Source Code - this repository contains the source code of a full
 
 ## Prerequisites
 To run a qubic node, you need the following spec:
-- Bare Metal Server/Computer with at least 8 Cores (high CPU frequency with AVX2 support). AVX-512 support is recommended - by the end of 2026 only AVX512 will be supported
+- Bare Metal Server/Computer with at least 8 Cores (high CPU frequency with AVX-512 support, including AVX-512 VBMI: Intel Xeon Ice Lake or newer, AMD Zen 4 or newer)
 - Recommended CPU: AMD Epyc 9274F or better
 - At least 2TB of RAM
 - 1Gb/s synchronous internet connection

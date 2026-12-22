@@ -7,6 +7,10 @@
 #include "task_file.h"
 #include "trit_pack.h"
 
+#ifndef __AVX512F__
+#error "The bpp9000 score engine requires AVX-512 (F, BW, DQ, VL and VBMI)."
+#endif
+
 namespace score_engine
 {
 
@@ -172,9 +176,6 @@ struct ScoreBpp9000
     // Rating of the network the walk starts from (the parent, the root for a standalone walk) on the
     // walk's own frames, before any mutation.
     Rating parentRating = { Rating::INVALID_ERROR, 0 };
-
-    // Single-network state, one trit per byte.
-    unsigned char neuronOut[maxNumberOfNeurons];
 
     RootMaterial rootMaterial;
     unsigned long long mutationSeed[mutationSeedPaddedCount];
@@ -360,66 +361,6 @@ struct ScoreBpp9000
         }
     }
 
-#ifndef __AVX512F__
-    // Single-network tick: the marked neurons in neuron order, each overwriting its trit in neuronOut, so a neuron
-    // reads this tick's trit of a lower source and the previous tick's trit of the others.
-    // tickRec[i] = s0 | s1 << 16 | LUT << 32 (2 bits per entry) of neuron tickNeuron[i].
-    unsigned long long tickRec[maxNumberOfNeurons];
-    unsigned short tickNeuron[maxNumberOfNeurons];
-    unsigned int tickCount;
-
-    void buildTickList(const unsigned int* wiring)
-    {
-        markCone(wiring);
-        unsigned int k = 0;
-        for (unsigned int n = 0; n < (unsigned int)populationThreshold; ++n)
-        {
-            if (tickMark[n])
-            {
-                unsigned long long packed = 0;
-                for (unsigned long long e = 0; e < lutSize; ++e)
-                {
-                    packed |= (unsigned long long)(curLut[n * lutSize + e] & 3) << (2 * e);
-                }
-                const unsigned int* w = wiring + n * numberOfNeighbors;
-                tickRec[k] = (unsigned long long)w[0] | ((unsigned long long)w[1] << 16) | (packed << 32);
-                tickNeuron[k] = (unsigned short)n;
-                ++k;
-            }
-        }
-        tickCount = k;
-    }
-
-    // Every neuron UNKNOWN, ticking the given wiring.
-    void startTicksFrom(const unsigned int* wiring)
-    {
-        buildTickList(wiring);
-        setMem(neuronOut, sizeof(neuronOut), TRIT_UNKNOWN);
-    }
-
-    void startTicks()
-    {
-        startTicksFrom(neighborIndices);
-    }
-
-    void tick()
-    {
-        const unsigned int count = tickCount;
-        for (unsigned int i = 0; i < count; ++i)
-        {
-            const unsigned long long r = tickRec[i];
-            const unsigned int t0 = neuronOut[r & 0xFFFF];
-            const unsigned int t1 = neuronOut[(r >> 16) & 0xFFFF];
-            neuronOut[tickNeuron[i]] = (unsigned char)((r >> (32 + 2 * (t0 + 3 * t1))) & 3);
-        }
-    }
-
-    unsigned int tritOf(unsigned int n) const
-    {
-        return neuronOut[n];
-    }
-#endif
-
     // L mutations/step, explore for K steps then exploit, one-step rollback of the network and shift.
     // Runs at most maxSteps steps from s, stopping after the first rejected step if stopOnReject is set. Returns
     // the next step and counts the accepted steps, cur and best follow the walk and best* holds best's network.
@@ -500,8 +441,6 @@ struct ScoreBpp9000
         shift = best.shift;
         return best;
     }
-
-#ifdef __AVX512F__
 
     // Single-network engine: the neurons the output neuron depends on, placed by level, a level ticked in one step.
     // A neuron's level is above the level of each lower source and not below the level of each lower neuron that
@@ -4056,80 +3995,6 @@ struct ScoreBpp9000
         snapshotBest();
         return rollingStepsFrom(0, L, K, cur, best);
     }
-#else
-    // Without AVX-512: one step at a time, score() replays from tick 0 for every frame, like the reference.
-
-    // Emits shift + windowWidth outputs and grades [shift, shift + windowWidth). Times out at maxNumberOfTicks.
-    unsigned int score()
-    {
-        return scoreBounded(INFINITE_ERROR);
-    }
-
-    // score() that stops with INFINITE_ERROR once the wrong count passes doomBound.
-    unsigned int scoreBounded(unsigned int doomBound)
-    {
-        startTicks();
-
-        unsigned int failures = 0;
-        unsigned long long counter = 0;
-        unsigned long long ticks = 0;
-        while (counter < shift + windowWidth)
-        {
-            ++ticks;
-            if (ticks >= maxNumberOfTicks)
-            {
-                return INFINITE_ERROR;
-            }
-
-            tick();
-
-            if (tritOf(outputNeuron) != TRIT_UNKNOWN)
-            {
-                if (counter >= shift && tritOf(outputNeuron) != targetOutputs[counter])
-                {
-                    failures++;
-                    if (failures > doomBound)
-                    {
-                        return INFINITE_ERROR;
-                    }
-                }
-                counter++;
-            }
-        }
-        return failures;
-    }
-
-    // Slides the frame while it is mastered, one score() per frame, stops at shiftLimit.
-    // A first frame whose wrong count passes doomBound ends with an invalid rating.
-    Rating advanceShift(unsigned int doomBound = INFINITE_ERROR)
-    {
-        unsigned int bound = doomBound;
-        for (;;)
-        {
-            const unsigned int frameError = scoreBounded(bound);
-            bound = INFINITE_ERROR;
-            if (frameError > advanceThreshold)
-            {
-                return Rating{ frameError, (unsigned int)shift };
-            }
-            // Stop at the limit.
-            if (shift >= shiftLimit)
-            {
-                return Rating{ frameError, (unsigned int)shift };
-            }
-            shift++;
-        }
-    }
-
-    Rating computeScoreFromCurrent(unsigned int L, unsigned long long K)
-    {
-        Rating cur = advanceShift();
-        Rating best = cur;
-        parentRating = cur;
-        snapshotBest();
-        return rollingStepsFrom(0, L, K, cur, best);
-    }
-#endif
 
     // Scratch of the seed derivations and the task loader.
     unsigned char rootSeedHash[32];
