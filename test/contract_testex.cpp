@@ -359,6 +359,22 @@ public:
         return invokeUserProcedure(StateStruct::__contract_index, 21, input, output, originator, fee);
     }
 
+    sint64 qpiPayDividendTestExC(const id& destinationPublicKey, sint64 amount, const Asset& asset)
+    {
+        TESTEXC::QpiPayDividend_input input{ destinationPublicKey, amount, asset };
+        TESTEXC::QpiPayDividend_output output = 0;
+        EXPECT_TRUE(invokeUserProcedure(TESTEXC_CONTRACT_INDEX, 22, input, output, USER1, 0));
+        return output;
+    }
+
+    PostIncomingTransfer_input getLastIncomingTransferTestExB()
+    {
+        TESTEXB::LastIncomingTransfer_input input;
+        TESTEXB::LastIncomingTransfer_output output;
+        EXPECT_EQ(callFunction(TESTEXB_CONTRACT_INDEX, 21, input, output), NoContractError);
+        return output;
+    }
+
     template <typename StateStruct>
     typename StateStruct::GetIpoBid_output getIpoBid(unsigned int ipoContractIndex, unsigned int bidIndex)
     {
@@ -1636,6 +1652,105 @@ TEST(ContractTestEx, DistributeDividendsWhileHolderFunctionQueriesUniverse)
     procedureThread.join();
 
     EXPECT_EQ(getBalance(TESTEXB_CONTRACT_ID), balanceB + 1000 * 20);
+}
+
+TEST(ContractTestEx, PayDividend)
+{
+    ContractTestCallbackPostIncomingTransfer test;
+
+    increaseEnergy(USER1, 1000);
+    increaseEnergy(TESTEXC_CONTRACT_ID, 100000);
+    std::vector<std::pair<m256i, unsigned int>> sharesA{ {USER1, NUMBER_OF_COMPUTORS} };
+    issueContractShares(TESTEXA_CONTRACT_INDEX, sharesA);
+    const Asset assetA{ NULL_ID, assetNameFromString("TESTEXA") };
+    const Asset unissued{ USER1, assetNameFromString("NOTISSU") };
+
+    // issued asset: QU moved, label delivered with type qpiTransfer
+    sint64 balanceB = getBalance(TESTEXB_CONTRACT_ID);
+    sint64 balanceC = getBalance(TESTEXC_CONTRACT_ID);
+    EXPECT_EQ(test.qpiPayDividendTestExC(TESTEXB_CONTRACT_ID, 300, assetA), balanceC - 300);
+    EXPECT_EQ(getBalance(TESTEXB_CONTRACT_ID), balanceB + 300);
+    EXPECT_EQ(getBalance(TESTEXC_CONTRACT_ID), balanceC - 300);
+    PostIncomingTransfer_input last = test.getLastIncomingTransferTestExB();
+    EXPECT_EQ(last.sourceId, TESTEXC_CONTRACT_ID);
+    EXPECT_EQ(last.amount, 300);
+    EXPECT_EQ((int)last.type, (int)TransferType::qpiTransfer);
+    EXPECT_EQ(last.dividendAsset.issuer, assetA.issuer);
+    EXPECT_EQ(last.dividendAsset.assetName, assetA.assetName);
+
+    // plain qpi.transfer(): empty label
+    EXPECT_TRUE(test.qpiTransfer<TESTEXC>(TESTEXB_CONTRACT_ID, 200));
+    last = test.getLastIncomingTransferTestExB();
+    EXPECT_EQ(last.amount, 200);
+    EXPECT_EQ((int)last.type, (int)TransferType::qpiTransfer);
+    EXPECT_EQ(last.dividendAsset.issuer, NULL_ID);
+    EXPECT_EQ(last.dividendAsset.assetName, 0);
+
+    // unissued or zero asset: rejected, nothing moved, no callback
+    balanceB = getBalance(TESTEXB_CONTRACT_ID);
+    balanceC = getBalance(TESTEXC_CONTRACT_ID);
+    EXPECT_EQ(test.qpiPayDividendTestExC(TESTEXB_CONTRACT_ID, 400, unissued), INVALID_AMOUNT);
+    EXPECT_EQ(test.qpiPayDividendTestExC(TESTEXB_CONTRACT_ID, 400, Asset{ NULL_ID, 0 }), INVALID_AMOUNT);
+    EXPECT_EQ(test.qpiPayDividendTestExC(USER2, 400, unissued), INVALID_AMOUNT);
+    EXPECT_EQ(getBalance(TESTEXB_CONTRACT_ID), balanceB);
+    EXPECT_EQ(getBalance(TESTEXC_CONTRACT_ID), balanceC);
+    EXPECT_EQ(getBalance(USER2), 0);
+    EXPECT_EQ(test.getLastIncomingTransferTestExB().amount, 200);
+
+    // user destination
+    EXPECT_EQ(test.qpiPayDividendTestExC(USER2, 500, assetA), balanceC - 500);
+    EXPECT_EQ(getBalance(USER2), 500);
+    EXPECT_EQ(getBalance(TESTEXC_CONTRACT_ID), balanceC - 500);
+
+    // insufficient balance: same result as qpi.transfer()
+    balanceC = getBalance(TESTEXC_CONTRACT_ID);
+    EXPECT_EQ(test.qpiPayDividendTestExC(TESTEXB_CONTRACT_ID, balanceC + 1, assetA), -1);
+    EXPECT_EQ(getBalance(TESTEXC_CONTRACT_ID), balanceC);
+}
+
+TEST(ContractTestEx, PayDividendUserIssuedAsset)
+{
+    ContractTestCallbackPostIncomingTransfer test;
+
+    increaseEnergy(USER1, test.qxFees.assetIssuanceFee * 10);
+    increaseEnergy(TESTEXC_CONTRACT_ID, 100000);
+    const Asset userAsset{ USER1, assetNameFromString("DIVTOK") };
+    EXPECT_EQ(test.issueAssetQx(userAsset, 1000, 0, 0), 1000);
+
+    // asset issued by a user: label delivered with its issuer
+    const sint64 balanceB = getBalance(TESTEXB_CONTRACT_ID);
+    const sint64 balanceC = getBalance(TESTEXC_CONTRACT_ID);
+    EXPECT_EQ(test.qpiPayDividendTestExC(TESTEXB_CONTRACT_ID, 700, userAsset), balanceC - 700);
+    EXPECT_EQ(getBalance(TESTEXB_CONTRACT_ID), balanceB + 700);
+    const PostIncomingTransfer_input last = test.getLastIncomingTransferTestExB();
+    EXPECT_EQ(last.amount, 700);
+    EXPECT_EQ((int)last.type, (int)TransferType::qpiTransfer);
+    EXPECT_EQ(last.dividendAsset.issuer, USER1);
+    EXPECT_EQ(last.dividendAsset.assetName, userAsset.assetName);
+
+    // same name with another issuer is not issued
+    const Asset otherIssuer{ USER2, userAsset.assetName };
+    EXPECT_EQ(test.qpiPayDividendTestExC(TESTEXB_CONTRACT_ID, 100, otherIssuer), INVALID_AMOUNT);
+    EXPECT_EQ(getBalance(TESTEXB_CONTRACT_ID), balanceB + 700);
+    EXPECT_EQ(test.getLastIncomingTransferTestExB().amount, 700);
+}
+
+TEST(ContractTestEx, DistributeDividendsLabelsContractShares)
+{
+    ContractTestCallbackPostIncomingTransfer test;
+
+    increaseEnergy(USER1, 1000);
+    increaseEnergy(TESTEXC_CONTRACT_ID, 10 * NUMBER_OF_COMPUTORS);
+    std::vector<std::pair<m256i, unsigned int>> sharesC{ {USER1, NUMBER_OF_COMPUTORS - 20}, {TESTEXB_CONTRACT_ID, 20} };
+    issueContractShares(TESTEXC_CONTRACT_INDEX, sharesC);
+
+    EXPECT_TRUE(test.qpiDistributeDividends<TESTEXC>(10));
+    const PostIncomingTransfer_input last = test.getLastIncomingTransferTestExB();
+    EXPECT_EQ(last.sourceId, TESTEXC_CONTRACT_ID);
+    EXPECT_EQ(last.amount, 200);
+    EXPECT_EQ((int)last.type, (int)TransferType::qpiDistributeDividends);
+    EXPECT_EQ(last.dividendAsset.issuer, NULL_ID);
+    EXPECT_EQ(last.dividendAsset.assetName, assetNameFromString("TESTEXC"));
 }
 
 TEST(ContractTestEx, BurnAssets)

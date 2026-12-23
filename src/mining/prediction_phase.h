@@ -1,11 +1,14 @@
 #pragma once
 
-// Prediction phase of a bpp9000 epoch. Only a solution with at most BPP9000_PREDICTION_THRESHOLD errors
-// answers; an identity qualifies with its first one. Once BPP9000_PREDICTION_SWITCH_COMPUTORS computors have
-// qualified, the hours a qualified identity's network answers right are counted, and with enough counted hours
-// the identity is ranked by its accuracy.
+// Prediction phase of a bpp9000 epoch. Only a solution with at most BPP9000_PREDICTION_THRESHOLD errors (computor)
+// or BPP9000_PREDICTION_CANDIDATE_THRESHOLD errors (candidate) answers, an identity qualifies with its first one.
+// Once BPP9000_PREDICTION_SWITCH_COMPUTORS computors have qualified, the hours a qualified identity's network
+// answers right are counted, and with enough counted hours the identity is ranked by its accuracy.
 // A solution executed more than BPP9000_PREDICTION_DEADLINE_SEC before an hour answers that hour and the later ones.
+// When the candidate entries are full, a new candidate with a strictly better rating evicts the worst-rated
+// candidate, ranked or not, and takes its entry as a brand new one. Computors are never evicted.
 
+#include "platform/assert.h"
 #include "platform/m256.h"
 #include "platform/memory.h"
 #include "kangaroo_twelve.h"
@@ -29,6 +32,8 @@ static constexpr unsigned int PREDICTION_ACCURACY_ONE = 0x10000;
 static constexpr unsigned int PREDICTION_MAX_CANDIDATES = MAX_NUMBER_OF_MINERS - NUMBER_OF_COMPUTORS;
 
 static_assert(MAX_NUMBER_OF_MINERS > NUMBER_OF_COMPUTORS, "the prediction table must hold every computor");
+static_assert(BPP9000_PREDICTION_CANDIDATE_THRESHOLD <= BPP9000_PREDICTION_THRESHOLD,
+    "a candidate's solution must not answer with more errors than a computor's");
 static_assert(PREDICTION_MAX_HOURS <= 0xFF, "the prediction ranking key holds the counted hours in 8 bits");
 static_assert(PREDICTION_MAX_HOURS * PREDICTION_MAX_HOURS < PREDICTION_ACCURACY_ONE,
     "two different accuracies must give two different ranking keys");
@@ -51,6 +56,15 @@ struct PredictionEntry
     unsigned short correct;
     // One answer per hour after the base hour.
     unsigned char answers[PREDICTION_MAX_HOURS];
+    // The identity is a computor of the epoch.
+    bool computor;
+};
+
+// The candidate a new candidate evicted to take its entry.
+struct PredictionEviction
+{
+    bool evicted;
+    m256i publicKey;
 };
 
 struct PredictionPhase
@@ -85,14 +99,19 @@ struct PredictionPhase
         {
             return false;
         }
+        unsigned int computors = 0;
         for (unsigned int i = 0; i < count; i++)
         {
             if ((unsigned int)entries[i].hours > PREDICTION_MAX_HOURS || entries[i].correct > entries[i].hours)
             {
                 return false;
             }
+            if (entries[i].computor)
+            {
+                computors++;
+            }
         }
-        return true;
+        return computors == computorsQualified;
     }
 
     // Time the rules use for a tick: the later of the tick time and the time stamp of the tick data it executes.
@@ -129,12 +148,52 @@ struct PredictionPhase
         return -1;
     }
 
+    // True if candidate a is evicted before candidate b: the worse best rating, then the later tick it was reached in.
+    static bool isEvictedBefore(const PredictionEntry& a, const PredictionEntry& b)
+    {
+        if (a.best.isBetterThan(b.best))
+        {
+            return false;
+        }
+        if (b.best.isBetterThan(a.best))
+        {
+            return true;
+        }
+        return a.bestTick > b.bestTick;
+    }
+
+    // Entry of the candidate that a new candidate with this rating evicts, -1 if none: the candidate evicted first,
+    // ranked or not, if the rating is strictly better than its best. Of two that tie, the later entry goes.
+    int evictionIndex(const score_engine::Rating& rating) const
+    {
+        int first = -1;
+        for (unsigned int i = 0; i < count; i++)
+        {
+            if (entries[i].computor)
+            {
+                continue;
+            }
+            if (first < 0 || !isEvictedBefore(entries[first], entries[i]))
+            {
+                first = (int)i;
+            }
+        }
+        if (first >= 0 && rating.isBetterThan(entries[first].best))
+        {
+            return first;
+        }
+        return -1;
+    }
+
     // True if an accepted solution with this rating changes the identity's state; its answers are needed then.
-    // A solution with more than BPP9000_PREDICTION_THRESHOLD errors in its frame never answers, at any shift.
-    // A new identity that is not a computor finds room only while fewer than PREDICTION_MAX_CANDIDATES are in.
+    // A solution with more errors in its frame than BPP9000_PREDICTION_THRESHOLD (computor) or
+    // BPP9000_PREDICTION_CANDIDATE_THRESHOLD (candidate) never answers, at any shift.
+    // A new identity that is not a computor finds room while fewer than PREDICTION_MAX_CANDIDATES are in, else only
+    // by evicting a candidate.
     bool needsAnswers(const m256i& publicKey, const score_engine::Rating& rating, bool isComputor) const
     {
-        if (rating.error > BPP9000_PREDICTION_THRESHOLD)
+        const unsigned int threshold = isComputor ? BPP9000_PREDICTION_THRESHOLD : BPP9000_PREDICTION_CANDIDATE_THRESHOLD;
+        if (rating.error > threshold)
         {
             return false;
         }
@@ -145,32 +204,49 @@ struct PredictionPhase
             {
                 return count < MAX_NUMBER_OF_MINERS;
             }
-            return count - computorsQualified < PREDICTION_MAX_CANDIDATES;
+            return count - computorsQualified < PREDICTION_MAX_CANDIDATES || evictionIndex(rating) >= 0;
         }
         return isSwitched() || rating.isBetterThan(entries[index].best);
     }
 
     // Records an accepted solution needsAnswers() agreed to. answers: the network's answer for each hour after baseHour.
     // Before the switch the best network of the identity answers, after it the last accepted one.
+    // A new candidate that evicts a candidate reports it in eviction.
     PredictionEntry& recordSolution(const m256i& publicKey, const score_engine::Rating& rating, unsigned int tick, unsigned int solutionIndexInTick,
-        long long nowMs, unsigned int baseHour, bool isComputor, const unsigned char* answers)
+        long long nowMs, unsigned int baseHour, bool isComputor, const unsigned char* answers, PredictionEviction* eviction = nullptr)
     {
         const unsigned int firstHour = firstOpenHourAt(nowMs);
         int index = find(publicKey);
         if (index < 0)
         {
-            index = (int)count;
-            count++;
+            if (isComputor || count - computorsQualified < PREDICTION_MAX_CANDIDATES)
+            {
+                index = (int)count;
+                count++;
+                if (isComputor)
+                {
+                    computorsQualified++;
+                }
+            }
+            else
+            {
+                index = evictionIndex(rating);
+                ASSERT(index >= 0);
+                if (eviction)
+                {
+                    eviction->evicted = true;
+                    eviction->publicKey = entries[index].publicKey;
+                }
+            }
             PredictionEntry& created = entries[index];
             created.publicKey = publicKey;
             created.best = rating;
             created.bestTick = tick;
             created.firstHour = firstHour;
+            created.hours = 0;
+            created.correct = 0;
+            created.computor = isComputor;
             setMem(created.answers, sizeof(created.answers), PREDICTION_NO_ANSWER);
-            if (isComputor)
-            {
-                computorsQualified++;
-            }
         }
 
         PredictionEntry& entry = entries[index];
@@ -228,7 +304,7 @@ struct PredictionPhase
     }
 
     // True once the identity answered BPP9000_PREDICTION_MIN_CORRECT hours correctly, however many hours were
-    // counted for it. An identity that is ranked stays ranked.
+    // counted for it. A computor that is ranked stays ranked, a candidate until it is evicted.
     static bool isRankedByAccuracy(const PredictionEntry& entry)
     {
         return entry.correct >= BPP9000_PREDICTION_MIN_CORRECT;

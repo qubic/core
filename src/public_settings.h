@@ -73,12 +73,12 @@ static_assert(AUTO_FORCE_NEXT_TICK_THRESHOLD* TARGET_TICK_DURATION >= PEER_REFRE
 // Config options that should NOT be changed by operators
 
 #define VERSION_A 1
-#define VERSION_B 317
-#define VERSION_C 1
+#define VERSION_B 318
+#define VERSION_C 0
 
 // Epoch and initial tick for node startup
-#define EPOCH 244
-#define TICK 93750000
+#define EPOCH 245
+#define TICK 94400000
 #define TICK_IS_FIRST_TICK_OF_EPOCH 1 // Set to 0 if the network is restarted during the EPOCH with a new initial TICK
 
 #define ARBITRATOR "AFZPUAIYVPNUYGJRQVLUKOPPVLHAZQTGLYAAUUNBXFTVTAMSBKQBLEIEPCVJ"
@@ -133,9 +133,11 @@ static constexpr unsigned long long BPP9000_SHIFT_CAP = 24 * 7;
 static constexpr unsigned int BPP9000_ADVANCE_THRESHOLD = 3504;
 static constexpr unsigned int BPP9000_SOLUTION_THRESHOLD_DEFAULT = 4350;
 
-// Prediction phase. Only a solution with at most this many errors in its frame answers; the first one qualifies the identity.
-// 8760 is the whole frame: every accepted solution answers.
+// Prediction phase. Only a computor's solution with at most this many errors in its frame answers; the first one qualifies the identity.
+// 8760 is the whole frame: every accepted solution of a computor answers.
 static constexpr unsigned int BPP9000_PREDICTION_THRESHOLD = 8760;
+// The same for a candidate's solution.
+static constexpr unsigned int BPP9000_PREDICTION_CANDIDATE_THRESHOLD = 4100;
 // The epoch switches to the prediction ranking when this many computors have qualified ...
 static constexpr unsigned int BPP9000_PREDICTION_SWITCH_COMPUTORS = 1;
 // ... unless fewer than this many hours of the epoch are left.

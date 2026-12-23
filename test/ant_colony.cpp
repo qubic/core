@@ -2,6 +2,17 @@
 
 #include "gtest/gtest.h"
 
+#if !defined(__AVX512F__)
+
+#include <iostream>
+
+TEST(TestAntColonyStore, RequiresAvx512)
+{
+    std::cout << "[ant colony] skipped: the score engine only runs on AVX-512, build the tests with AVX-512 to run them" << std::endl;
+}
+
+#else
+
 #define ENABLE_PROFILING 0
 
 // The node's are too large for a test machine, need reduction
@@ -11,7 +22,7 @@
 #undef ANT_MAX_NODES_PER_EPOCH
 #undef ANT_REPLAY_CACHE_SIZE
 // Room for more root nodes than the identity map has entries, so a test can fill that map.
-static constexpr unsigned int ANT_MAX_NODES_PER_EPOCH = 1u << 15;
+static constexpr unsigned int ANT_MAX_NODES_PER_EPOCH = 1u << 17;
 static constexpr unsigned int ANT_REPLAY_CACHE_SIZE = 1u << 19;
 
 // The bound colony, not the bare template: these tests check bpp9000's binding as well as the rules.
@@ -1104,3 +1115,5 @@ TEST(TestAntColonyExport, BeginEpochClearsIt)
     EXPECT_EQ(header.entryCount, 0u);
     EXPECT_EQ(header.solutionCount, 0u);
 }
+
+#endif

@@ -124,9 +124,6 @@
     <ClInclude Include="contracts\QVAULT.h">
       <Filter>contracts</Filter>
     </ClInclude>
-    <ClInclude Include="contracts\QVAULT_old.h">
-      <Filter>contracts</Filter>
-    </ClInclude>
     <ClInclude Include="contracts\QBAY.h">
       <Filter>contracts</Filter>
     </ClInclude>

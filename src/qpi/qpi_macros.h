@@ -41,6 +41,7 @@ namespace QPI
 		id sourceId;
 		sint64 amount;
 		uint8 type;
+		Asset dividendAsset; // asset the QUs are a dividend for: shares of the paying contract (qpi.distributeDividends()) or as claimed by the payer (qpi.payDividend()), zero otherwise
 	};
 
 	// Input of SET_SHAREHOLDER_PROPOSAL system procedure (buffer for passing the contract-dependent proposal data)
