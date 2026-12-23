@@ -2517,7 +2517,7 @@ struct ScoreBpp9000
             }
         }
         // The output neuron must not be behind and the start-up periods must fit the masks, else the levels serve.
-        if (slot[outputNeuron] - low >= (int)waves || ((unsigned int)(high - low) / waves + 1) * waves > maxNumberOfNeurons)
+        if (slot[outputNeuron] - low >= (int)waves || ((unsigned long long)(high - low) / waves + 1) * waves > maxNumberOfNeurons)
         {
             for (unsigned int n = 0; n < (unsigned int)populationThreshold; ++n)
             {
@@ -2587,7 +2587,7 @@ struct ScoreBpp9000
         }
         NpBytes::buildTables(*this, wiring, t.idx, t.lut);
 
-        setMem(t.mask, periods * waves * sizeof(t.mask[0]), 0);
+        setMem(t.mask, sizeof(t.mask[0]) * periods * waves, 0);
         for (unsigned int n = 0; n < (unsigned int)populationThreshold; ++n)
         {
             if (!tickMark[n])
