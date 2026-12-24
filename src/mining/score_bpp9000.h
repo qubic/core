@@ -102,33 +102,30 @@ struct ScoreBpp9000
 
     struct RootMaterial
     {
-        unsigned char lut[maxNumberOfNeurons * lutSize];
         unsigned long long wire[numberOfLinks];
     };
     static_assert(sizeof(RootMaterial)
-            == maxNumberOfNeurons * lutSize + numberOfLinks * sizeof(unsigned long long),
+            == numberOfLinks * sizeof(unsigned long long),
         "RootMaterial must be padding-free");
     static_assert(sizeof(RootMaterial) % 64 == 0, "root-material draw must be 64-byte aligned for random2");
     static constexpr unsigned long long mutationSeedCount = numberOfMutations * BPP9000_MAX_CHANGES_PER_STEP;
     static constexpr unsigned long long mutationSeedPaddedCount =
         ((mutationSeedCount * sizeof(unsigned long long) + 63) / 64) * 64 / sizeof(unsigned long long);
 
-    // Every neuron starts at UNKNOWN, so a network is its wiring and its LUTs.
+    // Every neuron starts at UNKNOWN and computes the same function, so a network is its wiring.
     struct ANN
     {
         unsigned short neighbor[numberOfLinks];
-        unsigned char lut[maxNumberOfNeurons * lutSize];
     };
-    static_assert(sizeof(ANN) == numberOfLinks * sizeof(unsigned short) + maxNumberOfNeurons * lutSize,
+    static_assert(sizeof(ANN) == numberOfLinks * sizeof(unsigned short),
         "ANN must be padding-free");
 
     // Stored wiring indices use only the bits the population needs.
     static constexpr unsigned int neighborIndexBits = bitsToIndex(populationThreshold);
 
     using StoredNeighbors = PackedIndices<numberOfLinks, neighborIndexBits>;
-    using StoredLut = PackedBase3<maxNumberOfNeurons * lutSize>;
 
-    static constexpr unsigned long long storedAnnDataBytes = sizeof(StoredNeighbors) + sizeof(StoredLut);
+    static constexpr unsigned long long storedAnnDataBytes = sizeof(StoredNeighbors);
     // Pads StoredAnn to a multiple of 8 bytes (at least 1) so a struct holding it has no implicit gap.
     static constexpr unsigned long long storedAnnPadBytes = 8 - (storedAnnDataBytes % 8);
 
@@ -136,7 +133,6 @@ struct ScoreBpp9000
     struct StoredAnn
     {
         StoredNeighbors neighbor;
-        StoredLut lut;
         unsigned char padding[storedAnnPadBytes];
     };
     static_assert(sizeof(StoredAnn) == storedAnnDataBytes + storedAnnPadBytes,
@@ -147,7 +143,6 @@ struct ScoreBpp9000
     static void store(const ANN& a, StoredAnn& out)
     {
         out.neighbor.pack(a.neighbor);
-        out.lut.pack(a.lut);
         for (unsigned long long i = 0; i < storedAnnPadBytes; ++i)
         {
             out.padding[i] = 0;
@@ -157,18 +152,16 @@ struct ScoreBpp9000
     static void load(const StoredAnn& s, ANN& out)
     {
         s.neighbor.unpack(out.neighbor);
-        s.lut.unpack(out.lut);
     }
 
     unsigned char targetOutputs[sequenceLength];
 
     unsigned int neighborIndices[numberOfLinks];
+    // Every neuron's LUT, the same function for all neurons, set by setNeuronLuts() when a network is loaded.
     unsigned char curLut[maxNumberOfNeurons * lutSize];
 
     unsigned int prevNeighborIndices[numberOfLinks];
-    unsigned char prevLut[maxNumberOfNeurons * lutSize];
     unsigned int bestNeighborIndices[numberOfLinks];
-    unsigned char bestLut[maxNumberOfNeurons * lutSize];
 
     unsigned long long shift = 0;
     // Last frame the walk in progress may reach, at most shiftCap. Set by the entry points.
@@ -216,19 +209,12 @@ struct ScoreBpp9000
         return true;
     }
 
-    // Rejects out-of-range wiring and non-trit LUT bytes: the tick indexes LUTs with them.
+    // Rejects out-of-range wiring: the tick indexes neurons with it.
     bool validateTopology()
     {
         for (unsigned long long i = 0; i < numberOfLinks; ++i)
         {
             if (neighborIndices[i] >= populationThreshold)
-            {
-                return false;
-            }
-        }
-        for (unsigned long long i = 0; i < maxNumberOfNeurons * lutSize; ++i)
-        {
-            if (curLut[i] > TRIT_UNKNOWN)
             {
                 return false;
             }
@@ -279,12 +265,24 @@ struct ScoreBpp9000
         random2(searchHash, pRandom2Pool, (unsigned char*)&mutationSeed, sizeof(mutationSeed));
     }
 
+    // Entry a + 3 * b of every neuron's LUT, a the trit of source 0 and b of source 1.
+    void setNeuronLuts()
+    {
+        for (unsigned long long n = 0; n < maxNumberOfNeurons; ++n)
+        {
+            for (unsigned int b = 0; b < 3; ++b)
+            {
+                for (unsigned int a = 0; a < 3; ++a)
+                {
+                    curLut[n * lutSize + a + 3 * b] = (unsigned char)((0b000100100000100100100100U >> ((a << 1U) | (b << 3U))) & 3U); // Same as "(a + b) % 3"
+                }
+            }
+        }
+    }
+
     void applyRootMaterial()
     {
-        for (unsigned long long i = 0; i < maxNumberOfNeurons * lutSize; ++i)
-        {
-            curLut[i] = (unsigned char)(rootMaterial.lut[i] % 3);
-        }
+        setNeuronLuts();
         for (unsigned long long i = 0; i < numberOfLinks; ++i)
         {
             neighborIndices[i] = (unsigned int)(rootMaterial.wire[i] % populationThreshold);
@@ -297,7 +295,6 @@ struct ScoreBpp9000
         {
             out.neighbor[i] = (unsigned short)neighborIndices[i];
         }
-        copyMem(out.lut, curLut, sizeof(out.lut));
     }
 
     void expand(const ANN& src)
@@ -306,7 +303,7 @@ struct ScoreBpp9000
         {
             neighborIndices[i] = src.neighbor[i];
         }
-        copyMem(curLut, src.lut, sizeof(curLut));
+        setNeuronLuts();
     }
 
     void getBestANN(ANN& out) const
@@ -315,25 +312,21 @@ struct ScoreBpp9000
         {
             out.neighbor[i] = (unsigned short)bestNeighborIndices[i];
         }
-        copyMem(out.lut, bestLut, sizeof(out.lut));
     }
 
     void snapshotPrev()
     {
         copyMem(prevNeighborIndices, neighborIndices, sizeof(prevNeighborIndices));
-        copyMem(prevLut, curLut, sizeof(prevLut));
     }
 
     void rollbackPrev()
     {
         copyMem(neighborIndices, prevNeighborIndices, sizeof(neighborIndices));
-        copyMem(curLut, prevLut, sizeof(curLut));
     }
 
     void snapshotBest()
     {
         copyMem(bestNeighborIndices, neighborIndices, sizeof(bestNeighborIndices));
-        copyMem(bestLut, curLut, sizeof(bestLut));
     }
 
     // The neurons the output neuron depends on through a wiring, marked in tickMark.

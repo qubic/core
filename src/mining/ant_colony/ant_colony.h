@@ -37,8 +37,7 @@ static constexpr unsigned int ANT_EXPORT_MAX_SOLUTIONS = NUMBER_OF_COMPUTORS;
 // In case of this grow to large, consider use the one in common buffer
 // Staging buffer for one export blob: a header plus one full ANN per computor, so it scales with population.
 static constexpr unsigned long long ANT_EXPORT_ANN_BYTES =
-    BPP9000_POPULATION_THRESHOLD * BPP9000_NUMBER_OF_NEIGHBORS * sizeof(unsigned short)   // wiring
-    + BPP9000_POPULATION_THRESHOLD * 9;                                                   // LUTs, 3^2 lines each
+    BPP9000_POPULATION_THRESHOLD * BPP9000_NUMBER_OF_NEIGHBORS * sizeof(unsigned short);  // wiring
 static constexpr unsigned long long ANT_SNAPSHOT_SCRATCH_BYTES =
     (2ULL * 1024 * 1024) + (unsigned long long)NUMBER_OF_COMPUTORS * (ANT_EXPORT_ANN_BYTES + 64);
 
