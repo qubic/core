@@ -77,6 +77,12 @@ protected:
     static sint64 calculateTxPriority(const Transaction* tx)
     {
         sint64 priority = 0;
+        // Transactions from frozen addresses are never executed, so they get no place in the pool
+        if (tx->tick >= FREEZE_FROM_TICK
+            && isFrozenAddress(tx->sourcePublicKey))
+        {
+            return priority;
+        }
         int sourceIndex = spectrumIndex(tx->sourcePublicKey);
         if (sourceIndex >= 0)
         {
