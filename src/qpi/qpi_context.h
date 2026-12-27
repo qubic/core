@@ -362,6 +362,12 @@ namespace QPI
 			sint64 amount // Energy amount to transfer, must be in [0..1'000'000'000'000'000] range
 		) const; // Returns remaining energy amount; if the value is less than 0 then the attempt has failed, in this case the absolute value equals to the insufficient amount
 
+		inline sint64 payDividend( // Like transfer(), but labels the payment as dividend for asset in the POST_INCOMING_TRANSFER callback of the destination
+			const id& destination, // Destination to transfer to
+			sint64 amount, // Energy amount to transfer, must be in [0..1'000'000'000'000'000] range
+			const Asset& asset // Issued asset the dividend is paid for
+		) const; // Same as transfer(); INVALID_AMOUNT if asset is not issued
+
 		inline sint64 transferShareOwnershipAndPossession(
 			uint64 assetName,
 			const id& issuer,
@@ -392,7 +398,7 @@ namespace QPI
 		inline void __qpiReleaseStateForWriting(unsigned int contractIndex) const;
 		template <unsigned int sysProcId, typename InputType, typename OutputType>
 		bool __qpiCallSystemProc(unsigned int otherContractIndex, InputType& input, OutputType& output, sint64 invocationReward) const;
-		inline void __qpiNotifyPostIncomingTransfer(const id& source, const id& dest, sint64 amount, uint8 type) const;
+		inline void __qpiNotifyPostIncomingTransfer(const id& source, const id& dest, sint64 amount, uint8 type, const Asset& dividendAsset = Asset()) const;
 
 		// Internal version of QUERY_ORACLE (macro ensures that proc pointer and id match)
 		template <typename OracleInterface, typename ContractStateType, typename LocalsType>
@@ -423,7 +429,8 @@ namespace QPI
 		inline sint64 __transfer( // Attempts to transfer energy from this qubic
 			const id& destination, // Destination to transfer to, use NULL_ID to destroy the transferred energy
 			sint64 amount, // Energy amount to transfer, must be in [0..1'000'000'000'000'000] range
-			uint8 transferType // the type of transfer
+			uint8 transferType, // the type of transfer
+			const Asset& dividendAsset = Asset() // passed to POST_INCOMING_TRANSFER
 		) const; // Returns remaining energy amount; if the value is less than 0 then the attempt has failed, in this case the absolute value equals to the insufficient amount
 
 	protected:

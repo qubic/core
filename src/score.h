@@ -99,16 +99,6 @@ public:
 
         LockGuard guard(random2PoolLock);
         copyMem(poolVec, externalPoolVec, score_engine::POOL_VEC_PADDING_SIZE);
-
-        // The control/output neurons are global for the epoch, derived from the digest alone; set them in
-        // every compute buffer now that the digest and pool are established.
-        if (!isZero(randomSeed))
-        {
-            for (unsigned long long i = 0; i < solutionBufferCount; i++)
-            {
-                _computeBuffer[i].deriveControlOutput(currentRandomSeed.m256i_u8, poolVec);
-            }
-        }
     }
 
     ~ScoreFunction()

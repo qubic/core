@@ -2,6 +2,17 @@
 
 #include "gtest/gtest.h"
 
+#if !defined(__AVX512F__)
+
+#include <iostream>
+
+TEST(TestAntColonyStore, RequiresAvx512)
+{
+    std::cout << "[ant colony] skipped: the score engine only runs on AVX-512, build the tests with AVX-512 to run them" << std::endl;
+}
+
+#else
+
 #define ENABLE_PROFILING 0
 
 // The node's are too large for a test machine, need reduction
@@ -10,7 +21,8 @@
 #include "../src/public_settings.h"
 #undef ANT_MAX_NODES_PER_EPOCH
 #undef ANT_REPLAY_CACHE_SIZE
-static constexpr unsigned int ANT_MAX_NODES_PER_EPOCH = 1u << 12;
+// Room for more root nodes than the identity map has entries, so a test can fill that map.
+static constexpr unsigned int ANT_MAX_NODES_PER_EPOCH = 1u << 17;
 static constexpr unsigned int ANT_REPLAY_CACHE_SIZE = 1u << 19;
 
 // The bound colony, not the bare template: these tests check bpp9000's binding as well as the rules.
@@ -65,8 +77,8 @@ static ValidityResult admit(const ChildCandidate& child, const AntSolutionRecord
     return AntColonyBpp9000T::validateChild(child, parent, childCount, TEST_THRESHOLD);
 }
 
-// All three parts of the ANN are packed in the store: wiring at the population's index width, the start
-// state and the LUTs five trits to a byte. A mistake in any one of them hands children a wrong parent.
+// Both parts of the ANN are packed in the store: wiring at the population's index width and the LUTs
+// five trits to a byte. A mistake in either one hands children a wrong parent.
 TEST(TestAntColonyPackedAnn, StoreLoadRoundTripsTheWholeAnn)
 {
     static AntColonyBpp9000T::Ann src;
@@ -74,10 +86,6 @@ TEST(TestAntColonyPackedAnn, StoreLoadRoundTripsTheWholeAnn)
     for (unsigned long long i = 0; i < links; i++)
     {
         src.neighbor[i] = (unsigned short)((i * 7919) % BPP9000_POPULATION_THRESHOLD);
-    }
-    for (unsigned long long i = 0; i < sizeof(src.initialNeuronValues); i++)
-    {
-        src.initialNeuronValues[i] = (unsigned char)((i * 2) % 3);
     }
     for (unsigned long long i = 0; i < sizeof(src.lut); i++)
     {
@@ -95,10 +103,6 @@ TEST(TestAntColonyPackedAnn, StoreLoadRoundTripsTheWholeAnn)
     {
         ASSERT_EQ(back.neighbor[i], src.neighbor[i]) << "link " << i;
     }
-    for (unsigned long long i = 0; i < sizeof(src.initialNeuronValues); i++)
-    {
-        ASSERT_EQ(back.initialNeuronValues[i], src.initialNeuronValues[i]) << "start state " << i;
-    }
     for (unsigned long long i = 0; i < sizeof(src.lut); i++)
     {
         ASSERT_EQ(back.lut[i], src.lut[i]) << "entry " << i;
@@ -112,8 +116,7 @@ TEST(TestAntColonyPackedAnn, StoredSizeMatchesTheEncoding)
     const unsigned long long indexBits = score_engine::bitsToIndex(BPP9000_POPULATION_THRESHOLD);
     const unsigned long long data =
         (BPP9000_POPULATION_THRESHOLD * BPP9000_NUMBER_OF_NEIGHBORS * indexBits + 7) / 8
-        + (BPP9000_POPULATION_THRESHOLD + 4) / 5
-        + (BPP9000_POPULATION_THRESHOLD * 27 + 4) / 5;
+        + (BPP9000_POPULATION_THRESHOLD * 9 + 4) / 5;
     EXPECT_EQ(sizeof(AntColonyBpp9000T::PackedAnn), data + (8 - data % 8));
     EXPECT_EQ(sizeof(AntColonyBpp9000T::PackedAnn) % 8, 0u) << "ReplayEntry would gain an implicit gap";
     EXPECT_LT(sizeof(AntColonyBpp9000T::PackedAnn), sizeof(AntColonyBpp9000T::Ann));
@@ -534,6 +537,42 @@ TEST(TestAntColonySnapshot, RoundTripRestoresTheTree)
     // The tick index is derived too, so resolving a logical ref proves it was rebuilt.
     const SolutionRef ref = { TEST_PUBLISH_TICK,1 };
     EXPECT_EQ(colony->findIndexBySolutionRef(ref), 1LL);
+}
+
+// Without a child cap a full identity map rejects nobody: a new identity's root node is accepted without
+// an entry, its tree grows, identities already in the map keep their chains, and the state reloads.
+TEST(TestAntColonySnapshot, FullIdentityMapStillAcceptsANewIdentity)
+{
+    static_assert(ANT_MAX_CHILDREN_PER_PARENT == 0, "a full identity map rejects while a child cap is set");
+    static_assert(ANT_MAX_NODES_PER_EPOCH > ANT_CHILD_HEAD_BY_MINER_SIZE + 3, "the store must outgrow the identity map");
+    AntColonyBpp9000T* colony = freshColony();
+    ASSERT_NE(colony, nullptr) << colonyInitFailure();
+
+    const unsigned int mapSize = (unsigned int)ANT_CHILD_HEAD_BY_MINER_SIZE;
+    for (unsigned int i = 0; i < mapSize; i++)
+    {
+        ASSERT_NE(commitRootChild(colony, makeKey(10000 + i), 3800, i, 1), ANT_INVALID_INDEX) << "identity " << i;
+    }
+
+    const m256i late = makeKey(100000);
+    const long long lateRoot = commitRootChild(colony, late, 3800, mapSize, 1);
+    ASSERT_NE(lateRoot, ANT_INVALID_INDEX);
+    EXPECT_EQ(colony->stats().rejectMinerIndexFull, 0u);
+    EXPECT_EQ(colony->recordAt(lateRoot)->nextSiblingIdx, NO_SIBLING);
+    EXPECT_EQ(colony->childCountForQuery(ROOT_REF, late), 0u);
+
+    const SolutionRef lateRootRef = { TEST_PUBLISH_TICK, mapSize };
+    ASSERT_NE(commitChild(colony, late, lateRootRef, 3700, mapSize + 1, 2), ANT_INVALID_INDEX);
+
+    const long long second = commitRootChild(colony, makeKey(10000), 3790, mapSize + 2, 3);
+    ASSERT_NE(second, ANT_INVALID_INDEX);
+    EXPECT_EQ(colony->recordAt(second)->nextSiblingIdx, 0u);
+
+    const unsigned long long count = colony->solutionCount();
+    ASSERT_TRUE(saveWipeLoad(colony));
+    ASSERT_EQ(colony->solutionCount(), count);
+    EXPECT_EQ(colony->recordAt(lateRoot)->nextSiblingIdx, NO_SIBLING);
+    EXPECT_EQ(colony->recordAt(second)->nextSiblingIdx, 0u);
 }
 
 // The stored network must come back byte for byte, otherwise children score against a parent the
@@ -1076,3 +1115,5 @@ TEST(TestAntColonyExport, BeginEpochClearsIt)
     EXPECT_EQ(header.entryCount, 0u);
     EXPECT_EQ(header.solutionCount, 0u);
 }
+
+#endif

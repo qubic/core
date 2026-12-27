@@ -139,7 +139,7 @@ long long QPI::QpiContextProcedureCall::burn(long long amount, unsigned int cont
     return remainingAmount;
 }
 
-long long QPI::QpiContextProcedureCall::__transfer(const m256i& destination, long long amount, unsigned char transferType) const
+long long QPI::QpiContextProcedureCall::__transfer(const m256i& destination, long long amount, unsigned char transferType, const Asset& dividendAsset) const
 {
     // Transfer to contract is forbidden inside POST_INCOMING_TRANSFER to prevent nested callbacks
     if (contractCallbacksRunning & ContractCallbackPostIncomingTransfer
@@ -189,7 +189,7 @@ long long QPI::QpiContextProcedureCall::__transfer(const m256i& destination, lon
         if (!contractActionTracker.addQuTransfer(_currentContractId, destination, amount))
             __qpiAbort(ContractErrorTooManyActions);
 
-        __qpiNotifyPostIncomingTransfer(_currentContractId, destination, amount, transferType);
+        __qpiNotifyPostIncomingTransfer(_currentContractId, destination, amount, transferType, dividendAsset);
 
         const QuTransfer quTransfer = { _currentContractId , destination , amount };
         logger.logQuTransfer(quTransfer);
@@ -201,6 +201,16 @@ long long QPI::QpiContextProcedureCall::__transfer(const m256i& destination, lon
 long long QPI::QpiContextProcedureCall::transfer(const m256i& destination, long long amount) const
 {
     return __transfer(destination, amount, TransferType::qpiTransfer);
+}
+
+long long QPI::QpiContextProcedureCall::payDividend(const m256i& destination, long long amount, const Asset& asset) const
+{
+    if (!isAssetIssued(asset.issuer, asset.assetName))
+    {
+        return INVALID_AMOUNT;
+    }
+
+    return __transfer(destination, amount, TransferType::qpiTransfer, asset);
 }
 
 m256i QPI::QpiContextFunctionCall::nextId(const m256i& currentId) const

@@ -137,7 +137,7 @@ TEST(TestTritPack, OutOfRangeByteCannotDisturbItsNeighbours)
 }
 
 // ---------------------------------------------------------------------------------------------
-// PackedBase3: the start state and the LUTs, five trits to a byte
+// PackedBase3: the LUTs, five trits to a byte
 
 using score_engine::PackedBase3;
 

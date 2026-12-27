@@ -25,6 +25,11 @@ public:
     {
         return _ownerDealIndexes.population(pov);
     }
+
+    uint64_t getAcceptorDealsAmount(const id& pov)
+    {
+        return _acceptorDealIndexes.population(pov);
+    }
 };
 
 class ContractTestingEscrow : protected ContractTesting
@@ -64,6 +69,14 @@ public:
         ESCROW::AcceptDeal_input input{ dealIndex };
         ESCROW::AcceptDeal_output output;
         invokeUserProcedure(ESCROW_CONTRACT_INDEX, static_cast<unsigned short>(type), input, output, caller, quAmount);
+    }
+
+    sint64 getFreeAmount(const id& owner, const id& issuer)
+    {
+        ESCROW::GetFreeAssetAmount_input input{ owner, { issuer, assetNameFromString("TOKEN") } };
+        ESCROW::GetFreeAssetAmount_output output;
+        callFunction(ESCROW_CONTRACT_INDEX, 2, input, output);
+        return output.freeAmount;
     }
 
     ESCROW::GetDeals_output getDeals(const id& user, const int64_t& privateDealsOffset, const int64_t& publicDealsOffset)
@@ -125,6 +138,7 @@ TEST(ContractEscrow, CreateDeal)
     input.acceptorId = testAddress1;
     input.requestedQU = 0;
     input.offeredQU = 1000000;
+    input.offeredAssetsNumber = 0;
     input.offeredAssets.setAll(emptyAsset);
     input.requestedAssetsNumber = 1;
     input.requestedAssets.set(0, { testAddress1, assetNameFromString("TOKEN"), 500000 });
@@ -249,4 +263,282 @@ TEST(ContractEscrow, OperateDeal)
     system.epoch += 4;
     escrow.beginEpoch();
     EXPECT_EQ(escrow.getState()->getDealsAmount(), 0);
+}
+
+static sint64 escrowTokenBalance(const id& owner, const id& issuer)
+{
+    return numberOfPossessedShares(assetNameFromString("TOKEN"), issuer, owner, owner, ESCROW_CONTRACT_INDEX, ESCROW_CONTRACT_INDEX);
+}
+
+TEST(ContractEscrow, ZeroAmountAssetsAreRejected)
+{
+    system.epoch = 190;
+    ContractTestingEscrow escrow;
+    escrow.beginEpoch();
+
+    increaseEnergy(testAddress1, 100000000000LL);
+    int issuanceIndex;
+    int ownershipIndex;
+    int possessionIndex;
+    issueAsset(testAddress1, "TOKEN", 0, "000000", 1000000, ESCROW_CONTRACT_INDEX, &issuanceIndex, &ownershipIndex, &possessionIndex);
+    issueAsset(testAddress2, "TOKEN", 0, "000000", 1000000, ESCROW_CONTRACT_INDEX, &issuanceIndex, &ownershipIndex, &possessionIndex);
+
+    ESCROW::AssetWithAmount emptyAsset = { {NULL_ID}, 0, 0 };
+
+    // requested assets: a valuable token plus a trailing entry with amount 0
+    ESCROW::CreateDeal_input input{};
+    input.acceptorId = NULL_ID;
+    input.offeredQU = 10000000000LL;
+    input.offeredAssetsNumber = 0;
+    input.offeredAssets.setAll(emptyAsset);
+    input.requestedQU = 0;
+    input.requestedAssetsNumber = 2;
+    input.requestedAssets.setAll(emptyAsset);
+    input.requestedAssets.set(0, { testAddress2, assetNameFromString("TOKEN"), 1000000 });
+    input.requestedAssets.set(1, { testAddress2, assetNameFromString("OTHER"), 0 });
+
+    int64_t balance = getBalance(testAddress1);
+    escrow.createDeal(testAddress1, input, 10000250000LL);
+    EXPECT_EQ(escrow.getState()->getDealsAmount(), 0);
+    EXPECT_EQ(getBalance(testAddress1), balance);
+
+    // offered assets with an entry with amount 0
+    input.offeredQU = 0;
+    input.offeredAssetsNumber = 2;
+    input.offeredAssets.set(0, { testAddress1, assetNameFromString("TOKEN"), 1000 });
+    input.offeredAssets.set(1, { testAddress1, assetNameFromString("TOKEN"), 0 });
+    input.requestedQU = 1000000;
+    input.requestedAssetsNumber = 0;
+    input.requestedAssets.setAll(emptyAsset);
+    balance = getBalance(testAddress1);
+    escrow.createDeal(testAddress1, input, 250000);
+    EXPECT_EQ(escrow.getState()->getDealsAmount(), 0);
+    EXPECT_EQ(getBalance(testAddress1), balance);
+
+    // the same deals without the zero entries are fine
+    input.offeredAssetsNumber = 1;
+    escrow.createDeal(testAddress1, input, 250000);
+    EXPECT_EQ(escrow.getState()->getDealsAmount(), 1);
+}
+
+// A deal with a zero-amount entry that already exists in the state (e.g. created before the fix) must not be settled:
+// otherwise the acceptor loses the requested tokens and the creator gets the offered qus back.
+TEST(ContractEscrow, AcceptRejectsDealWithZeroAmountAsset)
+{
+    system.epoch = 190;
+    ContractTestingEscrow escrow;
+    escrow.beginEpoch();
+
+    const id attacker = testAddress1;
+    const id victim = testAddress2;
+    increaseEnergy(attacker, 100000000000LL);
+    increaseEnergy(victim, 100000000LL);
+    int issuanceIndex;
+    int ownershipIndex;
+    int possessionIndex;
+    issueAsset(victim, "TOKEN", 0, "000000", 1000000, ESCROW_CONTRACT_INDEX, &issuanceIndex, &ownershipIndex, &possessionIndex);
+
+    ESCROW::AssetWithAmount emptyAsset = { {NULL_ID}, 0, 0 };
+    ESCROW::CreateDeal_input input{};
+    input.acceptorId = victim;
+    input.offeredQU = 10000000000LL;
+    input.offeredAssetsNumber = 0;
+    input.offeredAssets.setAll(emptyAsset);
+    input.requestedQU = 0;
+    input.requestedAssetsNumber = 1;
+    input.requestedAssets.setAll(emptyAsset);
+    input.requestedAssets.set(0, { victim, assetNameFromString("TOKEN"), 1000000 });
+    escrow.createDeal(attacker, input, 10000250000LL);
+    ASSERT_EQ(escrow.getState()->getDealsAmount(), 1);
+
+    // turn it into the malicious deal: trailing requested entry with amount 0
+    ESCROW::Deal deal;
+    ASSERT_TRUE(escrow.getState()->_deals.get(1, deal));
+    deal.requestedAssetsNumber = 2;
+    deal.requestedAssets.set(1, { victim, assetNameFromString("OTHER"), 0 });
+    ASSERT_TRUE(escrow.getState()->_deals.replace(1, deal));
+
+    const int64_t attackerBalance = getBalance(attacker);
+    const int64_t victimBalance = getBalance(victim);
+    escrow.operateDeal(victim, 1, EscrowOperation::AcceptDeal, 0);
+
+    // nothing is settled: the victim keeps its tokens, the attacker gets neither tokens nor qus
+    EXPECT_EQ(escrowTokenBalance(victim, victim), 1000000);
+    EXPECT_EQ(escrowTokenBalance(attacker, victim), 0);
+    EXPECT_EQ(getBalance(attacker), attackerBalance);
+    EXPECT_EQ(getBalance(victim), victimBalance);
+    EXPECT_EQ(escrow.getState()->getDealsAmount(), 1);
+
+    // the creator can still cancel the deal and gets the offered qus back
+    escrow.operateDeal(attacker, 1, EscrowOperation::CancelDeal, 0);
+    EXPECT_EQ(escrow.getState()->getDealsAmount(), 0);
+    EXPECT_EQ(getBalance(attacker) - attackerBalance, 10000000000LL);
+}
+
+TEST(ContractEscrow, AcceptedPublicDealRemovedFromAcceptorIndex)
+{
+    system.epoch = 190;
+    ContractTestingEscrow escrow;
+    escrow.beginEpoch();
+
+    increaseEnergy(testAddress1, 100000000LL);
+    increaseEnergy(testAddress2, 100000000LL);
+    int issuanceIndex;
+    int ownershipIndex;
+    int possessionIndex;
+    issueAsset(testAddress2, "TOKEN", 0, "000000", 1000000, ESCROW_CONTRACT_INDEX, &issuanceIndex, &ownershipIndex, &possessionIndex);
+    const id escrowId(ESCROW_CONTRACT_INDEX, 0, 0, 0);
+
+    ESCROW::AssetWithAmount emptyAsset = { {NULL_ID}, 0, 0 };
+    ESCROW::CreateDeal_input input{};
+    input.acceptorId = NULL_ID;   // public deal
+    input.offeredQU = 1000000;
+    input.offeredAssetsNumber = 0;
+    input.offeredAssets.setAll(emptyAsset);
+    input.requestedQU = 0;
+    input.requestedAssetsNumber = 1;
+    input.requestedAssets.setAll(emptyAsset);
+    input.requestedAssets.set(0, { testAddress2, assetNameFromString("TOKEN"), 500 });
+    escrow.createDeal(testAddress1, input, 1250000);
+    ASSERT_EQ(escrow.getState()->getDealsAmount(), 1);
+    EXPECT_EQ(escrow.getState()->getAcceptorDealsAmount(escrowId), 1);
+
+    escrow.operateDeal(testAddress2, 1, EscrowOperation::AcceptDeal, 0);
+    EXPECT_EQ(escrow.getState()->getDealsAmount(), 0);
+    EXPECT_EQ(escrowTokenBalance(testAddress1, testAddress2), 495);
+    EXPECT_EQ(escrow.getState()->getAcceptorDealsAmount(escrowId), 0);   // no stale entry left
+    EXPECT_EQ(escrow.getDeals(testAddress2, 0, 0).publicDealsAmount, 0);
+}
+
+// Create a public deal offering TOKEN (issued by the owner) for 1000000 qus
+static void escrowOfferToken(ContractTestingEscrow& escrow, const id& owner, uint64 amount)
+{
+    ESCROW::CreateDeal_input input{};
+    input.acceptorId = NULL_ID;
+    input.offeredAssetsNumber = 1;
+    input.offeredAssets.set(0, { owner, assetNameFromString("TOKEN"), amount });
+    input.requestedQU = 1000000;
+    escrow.createDeal(owner, input, 250000);
+}
+
+// Issue 1000000 TOKEN and create two deals (1: 300 TOKEN, 2: 1000 TOKEN)
+static void escrowSetupTwoOffers(ContractTestingEscrow& escrow, const id& owner)
+{
+    increaseEnergy(owner, 100000000LL);
+    int issuanceIndex, ownershipIndex, possessionIndex;
+    issueAsset(owner, "TOKEN", 0, "000000", 1000000, ESCROW_CONTRACT_INDEX, &issuanceIndex, &ownershipIndex, &possessionIndex);
+    escrowOfferToken(escrow, owner, 300);
+    escrowOfferToken(escrow, owner, 1000);
+    EXPECT_EQ(escrow.getState()->getDealsAmount(owner), 2);
+    EXPECT_EQ(escrow.getFreeAmount(owner, owner), 1000000 - 1300);
+}
+
+// Replace the reservations of the owner by the given entries (duplicates could be created by zero-amount deals)
+static void escrowSetReservations(ContractTestingEscrow& escrow, const id& owner, const std::vector<uint64>& amounts)
+{
+    auto& reserved = escrow.getState()->_reservedAssets;
+    while (reserved.headIndex(owner) != NULL_INDEX)
+    {
+        reserved.remove(reserved.headIndex(owner));
+    }
+    for (const uint64 amount : amounts)
+    {
+        ASSERT_NE(reserved.add(owner, { owner, assetNameFromString("TOKEN"), amount }, 0), NULL_INDEX);
+    }
+}
+
+TEST(ContractEscrow, ReservationsAreReleasedOnCancel)
+{
+    system.epoch = 190;
+    ContractTestingEscrow escrow;
+    escrow.beginEpoch();
+    escrowSetupTwoOffers(escrow, testAddress1);
+
+    escrow.operateDeal(testAddress1, 2, EscrowOperation::CancelDeal, 0);
+    EXPECT_EQ(escrow.getFreeAmount(testAddress1, testAddress1), 1000000 - 300);
+    escrow.operateDeal(testAddress1, 1, EscrowOperation::CancelDeal, 0);
+    EXPECT_EQ(escrow.getFreeAmount(testAddress1, testAddress1), 1000000);
+    EXPECT_EQ(escrow.getState()->_reservedAssets.population(), 0);
+}
+
+TEST(ContractEscrow, DuplicateReservationsCancel)
+{
+    system.epoch = 190;
+    ContractTestingEscrow escrow;
+    escrow.beginEpoch();
+    escrowSetupTwoOffers(escrow, testAddress1);
+    escrowSetReservations(escrow, testAddress1, { 0, 300, 1000 });
+
+    // the released amount is bigger than the first entries: free amount must never exceed the real balance
+    escrow.operateDeal(testAddress1, 2, EscrowOperation::CancelDeal, 0);
+    EXPECT_EQ(escrow.getFreeAmount(testAddress1, testAddress1), 1000000 - 300);
+    escrow.operateDeal(testAddress1, 1, EscrowOperation::CancelDeal, 0);
+    EXPECT_EQ(escrow.getFreeAmount(testAddress1, testAddress1), 1000000);
+    EXPECT_EQ(escrow.getState()->_reservedAssets.population(), 0);
+}
+
+TEST(ContractEscrow, DuplicateReservationsExpire)
+{
+    system.epoch = 190;
+    ContractTestingEscrow escrow;
+    escrow.beginEpoch();
+    escrowSetupTwoOffers(escrow, testAddress1);
+    escrowSetReservations(escrow, testAddress1, { 200, 1100 });
+
+    system.epoch += ESCROW_DEAL_EXISTENCE_EPOCH_COUNT;
+    escrow.beginEpoch();
+    EXPECT_EQ(escrow.getState()->getDealsAmount(), 0);
+    EXPECT_EQ(escrow.getFreeAmount(testAddress1, testAddress1), 1000000);
+    EXPECT_EQ(escrow.getState()->_reservedAssets.population(), 0);
+}
+
+TEST(ContractEscrow, DuplicateReservationsAccept)
+{
+    system.epoch = 190;
+    ContractTestingEscrow escrow;
+    escrow.beginEpoch();
+    escrowSetupTwoOffers(escrow, testAddress1);
+    escrowSetReservations(escrow, testAddress1, { 300, 1000 });
+    increaseEnergy(testAddress2, 100000000LL);
+
+    escrow.operateDeal(testAddress2, 2, EscrowOperation::AcceptDeal, 1000000);
+    EXPECT_EQ(escrowTokenBalance(testAddress2, testAddress1), 990);
+    EXPECT_EQ(escrowTokenBalance(testAddress1, testAddress1), 999000);
+    EXPECT_EQ(escrow.getFreeAmount(testAddress1, testAddress1), 999000 - 300);
+}
+
+// A reservation entry with amount 0 in front of the real one must not hide it, otherwise tokens can be offered twice
+TEST(ContractEscrow, ZeroReservationDoesNotHideOthers)
+{
+    system.epoch = 190;
+    ContractTestingEscrow escrow;
+    escrow.beginEpoch();
+    increaseEnergy(testAddress1, 100000000LL);
+    int issuanceIndex, ownershipIndex, possessionIndex;
+    issueAsset(testAddress1, "TOKEN", 0, "000000", 1000000, ESCROW_CONTRACT_INDEX, &issuanceIndex, &ownershipIndex, &possessionIndex);
+    escrowSetReservations(escrow, testAddress1, { 0, 1000000 });
+
+    EXPECT_EQ(escrow.getFreeAmount(testAddress1, testAddress1), 0);
+    escrowOfferToken(escrow, testAddress1, 1000000);
+    EXPECT_EQ(escrow.getState()->getDealsAmount(), 0);
+}
+
+// An entry that already wrapped below zero (before the fix) is ignored and removed
+TEST(ContractEscrow, NegativeReservationIsIgnored)
+{
+    system.epoch = 190;
+    ContractTestingEscrow escrow;
+    escrow.beginEpoch();
+    escrowSetupTwoOffers(escrow, testAddress1);
+    escrowSetReservations(escrow, testAddress1, { (uint64)-700LL, 1300 });
+
+    EXPECT_EQ(escrow.getFreeAmount(testAddress1, testAddress1), 1000000 - 1300);
+    escrowOfferToken(escrow, testAddress1, 500);
+    EXPECT_EQ(escrow.getFreeAmount(testAddress1, testAddress1), 1000000 - 1800);
+    for (int dealIndex = 1; dealIndex <= 3; dealIndex++)
+    {
+        escrow.operateDeal(testAddress1, dealIndex, EscrowOperation::CancelDeal, 0);
+    }
+    EXPECT_EQ(escrow.getFreeAmount(testAddress1, testAddress1), 1000000);
+    EXPECT_EQ(escrow.getState()->_reservedAssets.population(), 0);
 }

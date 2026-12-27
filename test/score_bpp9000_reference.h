@@ -13,10 +13,6 @@
 namespace score_bpp9000_reference
 {
 
-static constexpr unsigned char BPP9000_MODE_START = 1;
-static constexpr unsigned char BPP9000_MODE_WIRING = 2;
-static constexpr unsigned char BPP9000_MODE_LUT = 3;
-
 template <typename Params>
 struct Miner
 {
@@ -37,14 +33,16 @@ struct Miner
     static constexpr unsigned char TRIT_UNKNOWN = 2;
     static constexpr unsigned int INFINITE_ERROR = 0xFFFFFFFFU;
     static constexpr unsigned int INVALID_SCORE_VALUE = 0xFFFFFFFFU;
-    static constexpr unsigned long long lutSize = 27;
+    static constexpr unsigned long long lutSize = 9;   // 3^numberOfNeighbors, base-3 index t0 + 3*t1
+    // The graded neuron. A tick on which it is not UNKNOWN is an emit.
+    static constexpr unsigned long long outputNeuron = 0;
     static constexpr unsigned int MAX_CHANGES_PER_STEP = 10;
+    static constexpr unsigned char BPP9000_MODE_WIRING = 2;
     static constexpr unsigned long long numberOfLinks = populationThreshold * numberOfNeighbors;
     // shift advances while the frame error stays <= this value.
     static constexpr unsigned int advanceThreshold = BPP9000_ADVANCE_THRESHOLD;
 
-    static_assert(numberOfNeighbors == 3, "the LUT index is hardcoded for 3 neighbors");
-    static_assert(populationThreshold % 16 == 0, "populationThreshold must be a multiple of 16 so sizeof(RootMaterial) stays a multiple of 64 for the random2 draw");
+    static_assert(numberOfNeighbors == 2, "the LUT index is hardcoded for 2 neighbors");
     static_assert(numberOfOutputNeurons == 1, "score() grades only output neuron 0");
     static_assert(numberOfWindows >= 1 && numberOfWindows < sequenceLength, "the emit count must be positive and within the target sequence");
     static_assert(maxNumberOfTicks > shiftCap + windowWidth, "maxNumberOfTicks must exceed the deepest emit count so all emits can fit");
@@ -55,13 +53,11 @@ struct Miner
     struct RootMaterial
     {
         unsigned char lut[maxNumberOfNeurons * lutSize];
-        unsigned char start[maxNumberOfNeurons];
         unsigned long long wire[numberOfLinks];
     };
     static_assert(sizeof(RootMaterial)
-            == maxNumberOfNeurons * lutSize + maxNumberOfNeurons + numberOfLinks * sizeof(unsigned long long),
+            == maxNumberOfNeurons * lutSize + numberOfLinks * sizeof(unsigned long long),
         "RootMaterial must be padding-free");
-    static_assert(sizeof(RootMaterial) % 64 == 0, "root-material draw must be 64-byte aligned for random2");
 
     static constexpr unsigned long long mutationSeedCount = numberOfMutations * MAX_CHANGES_PER_STEP;
     static constexpr unsigned long long mutationSeedPaddedCount =
@@ -69,25 +65,20 @@ struct Miner
 
     std::vector<unsigned char> poolVec;
 
-    // Global control (self-clock) and graded output neuron: from the digest, shared by every identity.
-    unsigned int controlIndex;
-    unsigned int outputIndex;
     unsigned char targetOutputs[sequenceLength];
 
     // Working state the walk mutates and scores.
-    unsigned char curInitial[maxNumberOfNeurons];
     unsigned int neighborIndices[numberOfLinks];
     unsigned char curLut[maxNumberOfNeurons * lutSize];
 
-    unsigned char prevInitial[maxNumberOfNeurons];
     unsigned int prevNeighborIndices[numberOfLinks];
     unsigned char prevLut[maxNumberOfNeurons * lutSize];
-    unsigned char bestInitial[maxNumberOfNeurons];
     unsigned int bestNeighborIndices[numberOfLinks];
     unsigned char bestLut[maxNumberOfNeurons * lutSize];
 
+    // A tick updates the neurons in place in ascending index order, so neuron n reads this tick's
+    // values of the neurons below it and the previous tick's values of the others.
     unsigned char neuronOut[maxNumberOfNeurons];
-    unsigned char neuronPrev[maxNumberOfNeurons];
 
     // Rolling-frame position; every score() grades [shift, shift + windowWidth).
     unsigned long long shift = 0;
@@ -100,12 +91,11 @@ struct Miner
     RootMaterial rootMaterial;
     unsigned long long mutationSeed[mutationSeedPaddedCount];
 
-    // Build the pool and derive the epoch's control/output from the mining seed (once, before scoring).
+    // Build the pool from the mining seed (once, before scoring).
     void initialize(const unsigned char miningSeed[32])
     {
         poolVec.resize(score_reference::POOL_VEC_PADDING_SIZE);
         score_reference::generateRandom2Pool(miningSeed, poolVec.data());
-        deriveControlOutput(miningSeed);
     }
 
     // The network is derived, so only the target output column of each data row is read here.
@@ -128,27 +118,13 @@ struct Miner
         return true;
     }
 
-    void deriveControlOutput(const unsigned char* digest)
-    {
-        unsigned char seedHash[32];
-        KangarooTwelve(digest, 32, seedHash, 32);
-        unsigned long long material[8];
-        score_reference::random2(seedHash, poolVec.data(), (unsigned char*)material, sizeof(material));
-        controlIndex = (unsigned int)(material[0] % populationThreshold);
-        unsigned int output = (unsigned int)(material[1] % populationThreshold);
-        if (output == controlIndex)
-        {
-            output = (unsigned int)((output + 1) % populationThreshold);
-        }
-        outputIndex = output;
-    }
-
-    // Autonomous rollout from the start state; the control neuron gates a graded emit, timeout at maxNumberOfTicks.
+    // Autonomous rollout from every neuron at UNKNOWN, a tick on which the output neuron is not UNKNOWN is a
+    // graded emit, timeout at maxNumberOfTicks.
     unsigned int score()
     {
         for (unsigned long long n = 0; n < populationThreshold; ++n)
         {
-            neuronOut[n] = curInitial[n];
+            neuronOut[n] = TRIT_UNKNOWN;
         }
 
         unsigned int failures = 0;
@@ -161,18 +137,16 @@ struct Miner
                 return INFINITE_ERROR;
             }
 
-            memcpy(neuronPrev, neuronOut, sizeof(neuronPrev));
             for (unsigned long long n = 0; n < populationThreshold; ++n)
             {
-                const unsigned long long t0 = neuronPrev[neighborIndices[n * numberOfNeighbors + 0]];
-                const unsigned long long t1 = neuronPrev[neighborIndices[n * numberOfNeighbors + 1]];
-                const unsigned long long t2 = neuronPrev[neighborIndices[n * numberOfNeighbors + 2]];
-                neuronOut[n] = curLut[n * lutSize + (t0 + 3 * t1 + 9 * t2)];
+                const unsigned long long t0 = neuronOut[neighborIndices[n * numberOfNeighbors + 0]];
+                const unsigned long long t1 = neuronOut[neighborIndices[n * numberOfNeighbors + 1]];
+                neuronOut[n] = curLut[n * lutSize + (t0 + 3 * t1)];
             }
 
-            if (neuronOut[controlIndex] != TRIT_UNKNOWN)
+            if (neuronOut[outputNeuron] != TRIT_UNKNOWN)
             {
-                if (counter >= shift && neuronOut[outputIndex] != targetOutputs[counter])
+                if (counter >= shift && neuronOut[outputNeuron] != targetOutputs[counter])
                 {
                     failures++;
                 }
@@ -182,13 +156,7 @@ struct Miner
         return failures;
     }
 
-    void mutateStartState(unsigned long long seed)
-    {
-        const unsigned long long delta = seed & 1ULL;
-        const unsigned long long n = (seed >> 1) % populationThreshold;
-        curInitial[n] = (unsigned char)((curInitial[n] + 1 + delta) % 3);
-    }
-
+    // One rewiring per seed: the link moves to a different neuron.
     void mutateWiring(unsigned long long seed)
     {
         const unsigned long long flatSlot = seed % numberOfLinks;
@@ -199,29 +167,6 @@ struct Miner
             target = (unsigned int)((target + 1) % populationThreshold);
         }
         neighborIndices[flatSlot] = target;
-    }
-
-    void mutateLut(unsigned long long seed)
-    {
-        const unsigned long long delta = seed & 1ULL;
-        const unsigned long long flatIdx = (seed >> 1) % (maxNumberOfNeurons * lutSize);
-        curLut[flatIdx] = (unsigned char)((curLut[flatIdx] + 1 + delta) % 3);
-    }
-
-    void mutate(unsigned char mode, unsigned long long seed)
-    {
-        if (mode == BPP9000_MODE_START)
-        {
-            mutateStartState(seed);
-        }
-        else if (mode == BPP9000_MODE_WIRING)
-        {
-            mutateWiring(seed);
-        }
-        else if (mode == BPP9000_MODE_LUT)
-        {
-            mutateLut(seed);
-        }
     }
 
     void deriveRootMaterial(const unsigned char* seed)
@@ -256,10 +201,6 @@ struct Miner
         {
             curLut[i] = (unsigned char)(rootMaterial.lut[i] % 3);
         }
-        for (unsigned long long n = 0; n < populationThreshold; ++n)
-        {
-            curInitial[n] = (unsigned char)(rootMaterial.start[n] % 3);
-        }
         for (unsigned long long i = 0; i < numberOfLinks; ++i)
         {
             neighborIndices[i] = (unsigned int)(rootMaterial.wire[i] % populationThreshold);
@@ -268,33 +209,42 @@ struct Miner
 
     void snapshotPrev()
     {
-        memcpy(prevInitial, curInitial, sizeof(prevInitial));
         memcpy(prevNeighborIndices, neighborIndices, sizeof(prevNeighborIndices));
         memcpy(prevLut, curLut, sizeof(prevLut));
     }
 
     void rollbackPrev()
     {
-        memcpy(curInitial, prevInitial, sizeof(curInitial));
         memcpy(neighborIndices, prevNeighborIndices, sizeof(neighborIndices));
         memcpy(curLut, prevLut, sizeof(curLut));
     }
 
     void snapshotBest()
     {
-        memcpy(bestInitial, curInitial, sizeof(bestInitial));
         memcpy(bestNeighborIndices, neighborIndices, sizeof(bestNeighborIndices));
         memcpy(bestLut, curLut, sizeof(bestLut));
     }
 
+    // nonce[1] layout: bits 0-3 = L in [1, MAX_CHANGES_PER_STEP], bits 4-5 = BPP9000_MODE_WIRING, bits 6-7 = 0.
     static unsigned int changesPerStep(const unsigned char* nonce)
     {
         return nonce[1] & 0x0F;
     }
 
-    static unsigned char modeOf(const unsigned char* nonce)
+    static bool isCanonicalNonceCommon(const unsigned char* nonce)
     {
-        return (unsigned char)((nonce[1] >> 4) & 0x03);
+        const unsigned int L = nonce[1] & 0x0F;
+        const unsigned char mode = (unsigned char)((nonce[1] >> 4) & 0x03);
+        return (nonce[0] == score_engine::AlgoType::Bpp9000)
+            && (L >= 1)
+            && (L <= MAX_CHANGES_PER_STEP)
+            && (mode == BPP9000_MODE_WIRING)
+            && ((nonce[1] & 0xC0) == 0);
+    }
+
+    static bool isCanonicalStandaloneNonce(const unsigned char* nonce)
+    {
+        return isCanonicalNonceCommon(nonce) && (nonce[2] == 0);
     }
 
     // Slides the frame while this fixed network holds it; stops when it cannot, or at shiftLimit.
@@ -318,7 +268,7 @@ struct Miner
     // Anti-attractor walk: L mutations/step, explore for K steps then exploit, one-step rollback of the
     // network and the shift. Explore compares error and records nothing; exploit compares the rating.
     // Returns the committed rating, leaving that network in best*.
-    score_engine::Rating computeScoreFromCurrent(unsigned int L, unsigned long long K, unsigned char mode)
+    score_engine::Rating computeScoreFromCurrent(unsigned int L, unsigned long long K)
     {
         score_engine::Rating cur = advanceShift();
         score_engine::Rating best = cur;
@@ -332,7 +282,7 @@ struct Miner
 
             for (unsigned int i = 0; i < L; ++i)
             {
-                mutate(mode, mutationSeed[s * MAX_CHANGES_PER_STEP + i]);
+                mutateWiring(mutationSeed[s * MAX_CHANGES_PER_STEP + i]);
             }
 
             const score_engine::Rating r = advanceShift();
@@ -379,7 +329,7 @@ struct Miner
 
     // Ant colony walk from the parent in cur*. No score if limit > shiftCap or parentShift > limit.
     score_engine::Rating computeScoreFromParentShift(unsigned long long parentShift, unsigned long long limit, unsigned int L,
-        unsigned long long K, unsigned char mode)
+        unsigned long long K)
     {
         parentRating = score_engine::Rating::worst();
         if (limit > shiftCap || parentShift > limit)
@@ -388,21 +338,26 @@ struct Miner
         }
         shiftLimit = limit;
         shift = parentShift;
-        return computeScoreFromCurrent(L, K, mode);
+        return computeScoreFromCurrent(L, K);
     }
 
-    // Standalone: root from the pubkey, walk with K = 0 (no explore). control/output already set by initialize.
+    // Standalone: root from the pubkey, walk with K = 0 (no explore). A non-canonical nonce rates worst.
     score_engine::Rating computeScore(const unsigned char* publicKey, const unsigned char* nonce)
     {
+        if (!isCanonicalStandaloneNonce(nonce))
+        {
+            parentRating = score_engine::Rating::worst();
+            return score_engine::Rating::worst();
+        }
         const unsigned int L = changesPerStep(nonce);
-        const unsigned char mode = modeOf(nonce);
 
         deriveRootMaterial(publicKey);
         deriveMutationSeeds(publicKey, nonce, nullptr);
         applyRootMaterial();
 
         shift = 0;   // standalone has no parent, so the frame starts at the first window
-        return computeScoreFromCurrent(L, 0, mode);
+        shiftLimit = shiftCap;
+        return computeScoreFromCurrent(L, 0);
     }
 };
 

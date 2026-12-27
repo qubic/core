@@ -109,6 +109,14 @@ public:
 	};
 	typedef NoData QpiDistributeDividends_output;
 
+	struct QpiPayDividend_input
+	{
+		id destinationPublicKey;
+		sint64 amount;
+		Asset asset;
+	};
+	typedef sint64 QpiPayDividend_output;
+
 protected:
 
 	PUBLIC_FUNCTION(IncomingTransferAmounts)
@@ -170,6 +178,11 @@ protected:
 	PUBLIC_PROCEDURE(QpiDistributeDividends)
 	{
 		qpi.distributeDividends(input.amountPerShare);
+	}
+
+	PUBLIC_PROCEDURE(QpiPayDividend)
+	{
+		output = qpi.payDividend(input.destinationPublicKey, input.amount, input.asset);
 	}
 
 	//---------------------------------------------------------------
@@ -476,6 +489,7 @@ public:
 		REGISTER_USER_PROCEDURE(GetTestExampleAShareManagementRights, 7);
 		REGISTER_USER_PROCEDURE(QpiTransfer, 20);
 		REGISTER_USER_PROCEDURE(QpiDistributeDividends, 21);
+		REGISTER_USER_PROCEDURE(QpiPayDividend, 22);
 		REGISTER_USER_PROCEDURE(QpiBidInIpo, 30);
 
 		REGISTER_USER_PROCEDURE(QueryPriceOracle, 100);

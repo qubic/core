@@ -1104,21 +1104,66 @@ public:
             addDebugMessage(dbgMsg);
 #endif
 
-            // Gather subscriber indices for this query and update their nextQueryTimestamp
+            // Gather subscriber indices for this query (due subscribers are the head of the sorted list).
+            // Subscribers are only advanced after the query has been started, so a failed start is retried later.
             uint64_t subscriberIndicesBytes = subscription.subscriberCount * sizeof(int32_t);
             __ScopedScratchpad scratchpad(subscriberIndicesBytes, /*initZero=*/false);
             uint16_t subscriberCount = 0;
             auto* subscriberIndices = (int32_t*)scratchpad.ptr;
-            while (subscription.firstSubscriberIndex >= 0 && subscriberCount < subscription.subscriberCount)
+            int32_t subscriberIdx = subscription.firstSubscriberIndex;
+            while (subscriberIdx >= 0 && subscriberCount < subscription.subscriberCount)
             {
                 // add subscriber indices with timestamp <= queryTimestamp to query
-                const int32_t subscriberIdx = subscription.firstSubscriberIndex;
-                OracleSubscriber& subscriber = subscribers[subscriberIdx];
+                const OracleSubscriber& subscriber = subscribers[subscriberIdx];
                 ASSERT(subscriber.subscriptionId == subscriptionId);
                 ASSERT(subscriber.nextQueryTimestamp >= queryTimestamp);
                 if (subscriber.nextQueryTimestamp > queryTimestamp)
                     break;
                 subscriberIndices[subscriberCount++] = subscriberIdx;
+                subscriberIdx = subscriber.nextSubscriberIdx;
+            }
+            if (subscriberCount == 0)
+            {
+                // schedule is out of sync with the subscriber list: resync instead of creating a query without subscribers
+                if (subscription.firstSubscriberIndex >= 0 && subscription.subscriberCount)
+                {
+                    subscription.nextQueryTimestamp = subscribers[subscription.firstSubscriberIndex].nextQueryTimestamp;
+                    nextSubscriptionIdQueue.replace(subscriptionId, subscriptionId);
+                }
+                else
+                {
+                    subscription.nextQueryTimestamp.setInvalid();
+                    nextSubscriptionIdQueue.drop();
+                }
+                continue;
+            }
+            subscriberIndicesBytes = subscriberCount * sizeof(int32_t);
+
+            // Timeout for subscriptions is always 1 minute
+            QPI::DateAndTime timeout = queryTimestamp;
+            timeout.add(0, 0, 0, 0, 1, 0);
+
+            // Generate new query ID
+            const int64_t queryId = getNewNonTxQueryId();
+            if (queryId < 0)
+                break;
+
+            // run common part of starting query and init query metadata
+            ASSERT(subscription.interfaceIndex < OI::oracleInterfacesCount);
+            const uint16_t querySize = (int16_t)OI::oracleInterfaces[subscription.interfaceIndex].querySize;
+            OracleQueryMetadata* oqm = startQuery(queryId, ORACLE_QUERY_TYPE_CONTRACT_SUBSCRIPTION,
+                                                  subscription.interfaceIndex, timeout,
+                                                  querySize + subscriberIndicesBytes);
+            if (!oqm)
+                break;
+
+            // Update nextQueryTimestamp of notified subscribers (always at the head of the list in gathered order,
+            // because advanced subscribers are inserted behind the remaining ones with queryTimestamp)
+            for (uint16_t i = 0; i < subscriberCount; ++i)
+            {
+                subscriberIdx = subscription.firstSubscriberIndex;
+                ASSERT(subscriberIdx == subscriberIndices[i]);
+                OracleSubscriber& subscriber = subscribers[subscriberIdx];
 
                 // update timestamp, potentially skipping some periods if network was stuck for a while
                 // (planned query with queryTimestamp is still generated to inform the contracts via timeout)
@@ -1139,26 +1184,7 @@ public:
                 subscription.firstSubscriberIndex = subscriber.nextSubscriberIdx;
                 addSubscriberToSubscriptionsSortedList(subscriptionId, subscriberIdx);
             }
-            ASSERT(subscriberCount >= 1);
-            subscriberIndicesBytes = subscriberCount * sizeof(int32_t);
 
-            // Timeout for subscriptions is always 1 minute
-            QPI::DateAndTime timeout = queryTimestamp;
-            timeout.add(0, 0, 0, 0, 1, 0);
-
-            // Generate new query ID
-            const int64_t queryId = getNewNonTxQueryId();
-            if (queryId < 0)
-                break;
-
-            // run common part of starting query and init query metadata
-            ASSERT(subscription.interfaceIndex < OI::oracleInterfacesCount);
-            const uint16_t querySize = (int16_t)OI::oracleInterfaces[subscription.interfaceIndex].querySize;
-            OracleQueryMetadata* oqm = startQuery(queryId, ORACLE_QUERY_TYPE_CONTRACT_SUBSCRIPTION,
-                                                  subscription.interfaceIndex, timeout,
-                                                  querySize + subscriberIndicesBytes);
-            if (!oqm)
-                break;
             oqm->typeVar.subscription.subscriptionId = subscriptionId;
             oqm->typeVar.subscription.queryStorageOffset = queryStorageBytesUsed;
             oqm->typeVar.subscription.subscriberCount = subscriberCount;
@@ -2237,9 +2263,17 @@ public:
         // lock for accessing engine data
         LockGuard lockGuard(lock);
 
-        // get index and update list
+        // get index and drop subscription queries without (further) subscribers to notify
         uint32_t queryIndex;
-        notificationQueryIndexQueue.peek(queryIndex);
+        while (notificationQueryIndexQueue.peek(queryIndex)
+               && queries[queryIndex].type == ORACLE_QUERY_TYPE_CONTRACT_SUBSCRIPTION
+               && notificationCurrentSubscriberIdx >= queries[queryIndex].typeVar.subscription.subscriberCount)
+        {
+            notificationQueryIndexQueue.drop();
+            notificationCurrentSubscriberIdx = 0;
+        }
+        if (!notificationQueryIndexQueue.size())
+            return nullptr;
 
         // get query metadata
         const OracleQueryMetadata& oqm = queries[queryIndex];
@@ -2262,7 +2296,7 @@ public:
 
             // update state for next call of getNotification()
             ++notificationCurrentSubscriberIdx;
-            if (notificationCurrentSubscriberIdx == oqm.typeVar.subscription.subscriberCount)
+            if (notificationCurrentSubscriberIdx >= oqm.typeVar.subscription.subscriberCount)
             {
                 notificationQueryIndexQueue.drop();
                 notificationCurrentSubscriberIdx = 0;

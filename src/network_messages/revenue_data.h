@@ -33,8 +33,9 @@ struct RespondRevenueData
     unsigned long long txScore[NUMBER_OF_COMPUTORS];
     unsigned long long oracleScore[NUMBER_OF_COMPUTORS];
     unsigned long long dogeScore[NUMBER_OF_COMPUTORS];
+    unsigned long long tickTxFactor[NUMBER_OF_COMPUTORS];   // sum of the TX factors of the ticks led so far / number of such ticks, in [0, REVENUE_SCALE]
 };
 #pragma pack(pop)
 
-static_assert(sizeof(RespondRevenueData) == 4 + 2 + 8 + 3 * 8 * NUMBER_OF_COMPUTORS,
+static_assert(sizeof(RespondRevenueData) == 4 + 2 + 8 + 4 * 8 * NUMBER_OF_COMPUTORS,
     "Something is wrong with the struct size of RespondRevenueData.");

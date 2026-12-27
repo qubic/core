@@ -1,6 +1,9 @@
 #pragma once
 
 #include "qpi/qpi.h"
+
+#if defined(__AVX512F__) || !defined(NO_UEFI)
+
 #include "score.h"
 
 static ScoreFunction<1>* score_qpi = nullptr; // NOTE: SC is single-threaded
@@ -21,3 +24,13 @@ m256i QPI::QpiContextFunctionCall::computeMiningFunction(const m256i miningSeed,
     (*score_qpi)(0, publicKey, miningSeed, bpp9000Nonce);
     return score_qpi->getLastOutput(0);
 }
+
+#else
+
+// A test build without AVX-512 has no score engine, the mining function returns zero there.
+m256i QPI::QpiContextFunctionCall::computeMiningFunction(const m256i miningSeed, const m256i publicKey, const m256i nonce) const
+{
+    return m256i::zero();
+}
+
+#endif
