@@ -797,7 +797,7 @@ struct QPOOL : public ContractBase
     // Shareholder proposals and votes on the settings above: core's default implementation, except that
     // SetShareholderProposal also checks the votable range and SetShareholderVotes refuses non-voters
     // before touching state (it is free, so anyone could otherwise make QPOOL's state dirty every tick).
-    typedef ProposalDataT SetShareholderProposal_input;
+    typedef ProposalDataYesNo SetShareholderProposal_input;   // = ProposalDataT; spelled out for contract-verify
     typedef uint16 SetShareholderProposal_output;
     PUBLIC_PROCEDURE(SetShareholderProposal)
     {
@@ -825,15 +825,41 @@ struct QPOOL : public ContractBase
         }
     }
 
+    // The vote itself. Private, so its input can be core's ProposalMultiVoteDataV1: core's
+    // IMPLEMENT_SET_SHAREHOLDER_VOTES calls it for votes cast by contracts, and CastShareholderVotes
+    // (procedure 65535) for everyone else.
     typedef ProposalMultiVoteDataV1 SetShareholderVotes_input;
     typedef bit SetShareholderVotes_output;
-    PUBLIC_PROCEDURE(SetShareholderVotes)
+    PRIVATE_PROCEDURE(SetShareholderVotes)
     {
         // Voting is free: any QU sent along goes back.
         if (qpi.invocationReward() > 0) qpi.transfer(qpi.invocator(), qpi.invocationReward());
         output = 0;
         if (qpi(state.get().proposals).voteIndex(qpi.invocator(), input.proposalIndex) == INVALID_VOTE_INDEX) return;
         output = qpi(state.mut().proposals).vote(qpi.invocator(), input);
+    }
+
+public:
+    // Procedure 65535, the standard shareholder vote. Same layout as ProposalMultiVoteDataV1, spelled out in
+    // types contract-verify allows as input.
+    struct CastShareholderVotes_input
+    {
+        uint16 proposalIndex;
+        uint16 proposalType;
+        uint32 proposalTick;
+        Array<sint64, 8> voteValues;
+        Array<uint32, 8> voteCounts;
+    };
+    typedef bit CastShareholderVotes_output;
+    struct CastShareholderVotes_locals { SetShareholderVotes_input vote; };
+    PUBLIC_PROCEDURE_WITH_LOCALS(CastShareholderVotes)
+    {
+        locals.vote.proposalIndex = input.proposalIndex;
+        locals.vote.proposalType = input.proposalType;
+        locals.vote.proposalTick = input.proposalTick;
+        locals.vote.voteValues = input.voteValues;
+        locals.vote.voteCounts = input.voteCounts;
+        CALL(SetShareholderVotes, locals.vote, output);
     }
 
     IMPLEMENT_GetShareholderProposal()
@@ -7259,7 +7285,14 @@ struct QPOOL : public ContractBase
         REGISTER_USER_PROCEDURE(RescaleHolding, 26);
         REGISTER_USER_PROCEDURE(PayDividend, 27);
 
-        REGISTER_SHAREHOLDER_PROPOSAL_VOTING();
+        // Core's shareholder voting (REGISTER_SHAREHOLDER_PROPOSAL_VOTING), with CastShareholderVotes at 65535.
+        REGISTER_GetShareholderProposalFees();
+        REGISTER_GetShareholderProposalIndices();
+        REGISTER_GetShareholderProposal();
+        REGISTER_GetShareholderVotes();
+        REGISTER_GetShareholderVotingResults();
+        REGISTER_SetShareholderProposal();
+        REGISTER_USER_PROCEDURE(CastShareholderVotes, 65535);
     }
 
     INITIALIZE()
@@ -8335,7 +8368,6 @@ struct QPOOL : public ContractBase
         Entity ent; uint64 contractBalance; uint64 amount; uint64 repay; sint64 reserve; uint64 missing;
         uint64 shareholderCut; uint64 qpayhubCut; uint64 potCut; uint64 burnCut; uint64 perShare; uint64 paid; uint64 distributed;
         uint64 qtreatCut; uint64 qdogeCut; uint64 devCut; id devWallet;
-        QTREAT::DepositDividends_input qtIn; QTREAT::DepositDividends_output qtOut;
         BuyAndBurnOnQswap_input bbIn; BuyAndBurnOnQswap_output bbOut;
         // the IPO snapshot
         IpoTarget row; uint64 t; uint64 i; sint64 price; uint64 px; uint64 finalPrice;
@@ -8542,17 +8574,16 @@ struct QPOOL : public ContractBase
             state.mut().totalDistributedToShareholders = sadd(state.get().totalDistributedToShareholders, locals.paid);
         }
 
-        // 20%: QTREAT's fund via DepositDividends (a plain transfer wouldn't register).
+        // 20%: QTREAT's dividend fund. QTREAT's POST_INCOMING_TRANSFER books a qpiTransfer into dividendFund,
+        // the same as its DepositDividends; contract-verify doesn't allow the QTREAT:: scope needed to invoke
+        // that (as in QPUMP). QTREAT (index 30) constructs before QPOOL, so it is live here.
         if (locals.qtreatCut > 0 && locals.qtreatCut <= locals.contractBalance
-            && qpi.isContractId(id(QPOOL_QTREAT_CONTRACT_INDEX, 0, 0, 0)))
+            && qpi.isContractId(id(QPOOL_QTREAT_CONTRACT_INDEX, 0, 0, 0))
+            && qpi.transfer(id(QPOOL_QTREAT_CONTRACT_INDEX, 0, 0, 0), (sint64)locals.qtreatCut) >= 0)
         {
-            INVOKE_OTHER_CONTRACT_PROCEDURE_E(QTREAT, DepositDividends, locals.qtIn, locals.qtOut, (sint64)locals.qtreatCut, qtErr);
-            if (qtErr == NoCallError)
-            {
-                locals.distributed = sadd(locals.distributed, locals.qtreatCut);
-                locals.contractBalance -= locals.qtreatCut;
-                state.mut().totalQtreatDeposited = sadd(state.get().totalQtreatDeposited, locals.qtreatCut);
-            }
+            locals.distributed = sadd(locals.distributed, locals.qtreatCut);
+            locals.contractBalance -= locals.qtreatCut;
+            state.mut().totalQtreatDeposited = sadd(state.get().totalQtreatDeposited, locals.qtreatCut);
         }
 
         // 18%: plain transfer to QPAYHUB; isContractId guards against sending into a void.

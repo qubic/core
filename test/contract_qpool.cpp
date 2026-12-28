@@ -518,6 +518,49 @@ public:
         return output;
     }
 
+    // A full ProposalMultiVoteDataV1-format vote (what wallets send): all of the voter's votes on voteValue.
+    bool voteSettingMulti(const id& from, uint16 proposalIndex, sint64 voteValue)
+    {
+        QPOOL::GetShareholderProposal_input gin{ proposalIndex };
+        QPOOL::GetShareholderProposal_output gout;
+        callFunction(QPOOL_CONTRACT_INDEX, 65533, gin, gout);
+        QPOOL::CastShareholderVotes_input v;
+        setMemory(v, 0);
+        v.proposalIndex = proposalIndex;
+        v.proposalType = gout.proposal.type;
+        v.proposalTick = gout.proposal.tick;
+        v.voteValues.set(0, voteValue);
+        for (int i = 1; i < 8; ++i) v.voteValues.set(i, NO_VOTE_VALUE);
+        QPOOL::CastShareholderVotes_output out = 0;
+        invokeUserProcedure(QPOOL_CONTRACT_INDEX, 65535, v, out, from, 0);
+        return out;
+    }
+
+    void initTestExA()
+    {
+        INIT_CONTRACT(TESTEXA);
+        callSystemProcedure(TESTEXA_CONTRACT_INDEX, INITIALIZE);
+    }
+    // TESTEXA, as a QPOOL shareholder, votes through qpi.setShareholderVotes (QPOOL's SET_SHAREHOLDER_VOTES).
+    bool contractVoteSetting(uint16 proposalIndex, sint64 voteValue)
+    {
+        QPOOL::GetShareholderProposal_input gin{ proposalIndex };
+        QPOOL::GetShareholderProposal_output gout;
+        callFunction(QPOOL_CONTRACT_INDEX, 65533, gin, gout);
+        TESTEXA::SetVotesInOtherContractAsShareholder_input in;
+        setMemory(in, 0);
+        in.voteData.proposalIndex = proposalIndex;
+        in.voteData.proposalType = gout.proposal.type;
+        in.voteData.proposalTick = gout.proposal.tick;
+        in.voteData.voteValues.set(0, voteValue);
+        for (int i = 1; i < 8; ++i) in.voteData.voteValues.set(i, NO_VOTE_VALUE);
+        in.otherContractIndex = QPOOL_CONTRACT_INDEX;
+        TESTEXA::SetVotesInOtherContractAsShareholder_output out;
+        out.success = 0;
+        invokeUserProcedure(TESTEXA_CONTRACT_INDEX, 41, in, out, OUTSIDER, 0);
+        return out.success;
+    }
+
     QPOOL::GetStats_output getStats()
     {
         QPOOL::GetStats_input input;
@@ -1298,6 +1341,8 @@ TEST(TestQPool, EndEpochSplitsRevenueThirtyTwentyEighteenTenTenTenTwo)
     EXPECT_EQ(t.createPool(CREATOR, POOL_NAME, 0).returnCode, QPOOL_OK);
     EXPECT_EQ(t.createPool(ALICE, POOL_NAME + 1, 0).returnCode, QPOOL_OK);
     EXPECT_EQ(t.getStats().pendingRevenue, 2 * QPOOL_CREATE_POOL_FEE);
+    const QTREAT::StateData* qtreat = (const QTREAT::StateData*)contractStates[QTREAT_CONTRACT_INDEX];
+    const uint64 qtreatFund0 = qtreat->dividendFund;
 
     t.endEpoch();
 
@@ -1305,6 +1350,7 @@ TEST(TestQPool, EndEpochSplitsRevenueThirtyTwentyEighteenTenTenTenTwo)
     EXPECT_EQ(t.getStats().totalDistributedToShareholders, 14999764ULL);
     // 20% into QTREAT's dividend fund, 18% to QPAYHUB, 10% earmarked for the QPAY buy-and-burn.
     EXPECT_EQ(t.getState()->totalQtreatDeposited, 10000000ULL);
+    EXPECT_EQ(qtreat->dividendFund - qtreatFund0, 10000000ULL);           // booked in QTREAT's fund
     EXPECT_EQ(t.getState()->totalQpayhubDeposited, 9000000ULL);
     EXPECT_EQ(t.getState()->qpayBuyPot, 5000000ULL);
     // 10% to the dev wallet.
@@ -1518,7 +1564,7 @@ TEST(TestQPool, LostIpoReturnsCapitalAndRetiresHolding)
     uint64 hid = t.fabricateIpoHolding(pid, target, { 1000 }, 0, 1000000);
     // Snapshot: the IPO failed (finalPrice 0), already reconciled; the epoch has moved on.
     t.fabricateIpoTarget(target, bidEpoch, bidEpoch, 0, 1);
-    system.epoch = bidEpoch + 1;
+    system.epoch = (unsigned short)(bidEpoch + 1);
 
     auto s = t.settleIpo(CREATOR, hid);
     EXPECT_EQ(s.returnCode, QPOOL_OK);
@@ -1555,7 +1601,7 @@ TEST(TestQPool, SettleIpoRefusesWhileCapitalStillAtRisk)
 
     // Next epoch, but BEGIN_EPOCH hasn't checked the snapshot yet: contracts with a lower index
     // could still bid after QPOOL's snapshot, so it isn't final until ReconcileIpoTarget ran.
-    system.epoch = bidEpoch + 1;
+    system.epoch = (unsigned short)(bidEpoch + 1);
     EXPECT_EQ(t.settleIpo(CREATOR, hid).returnCode, QPOOL_ERR_WINDOW_OPEN);
 }
 
@@ -1587,7 +1633,7 @@ TEST(TestQPool, IpoReconcileCorrectsSnapshotOutbidByLowerIndexContract)
     t.getState()->indexNames.set(target, name);
     t.getState()->contractNames.set(name, target);
 
-    system.epoch = bidEpoch + 1;
+    system.epoch = (unsigned short)(bidEpoch + 1);
     t.beginEpoch();
 
     QPOOL::IpoTarget row = t.ipoTargetOf(target);
@@ -1626,7 +1672,7 @@ TEST(TestQPool, IpoReconcileRewritesSeatRows)
     t.getState()->indexNames.set(target, name);
     t.getState()->contractNames.set(name, target);
 
-    system.epoch = bidEpoch + 1;
+    system.epoch = (unsigned short)(bidEpoch + 1);
     t.beginEpoch();
 
     QPOOL::IpoTarget row = t.getState()->ipoTargets.get(rowIdx);
@@ -1662,7 +1708,7 @@ TEST(TestQPool, IpoReconcileFindsWinAfterEmptySnapshotAndPairsName)
     t.getState()->nameBaselineDone = 1;       // as after QPOOL's first BEGIN_EPOCH
     issueAndGive(NULL_ID, "IPOTGT", NUMBER_OF_COMPUTORS, QX_CONTRACT_INDEX, QPOOL_ID, 10);
 
-    system.epoch = bidEpoch + 1;
+    system.epoch = (unsigned short)(bidEpoch + 1);
     t.beginEpoch();
 
     QPOOL::IpoTarget row = t.getState()->ipoTargets.get(rowIdx);
@@ -1695,7 +1741,7 @@ TEST(TestQPool, IpoReconcileKeepsSnapshotWhenRefundsDontAddUp)
     t.getState()->indexNames.set(target, name);
     t.getState()->contractNames.set(name, target);
 
-    system.epoch = bidEpoch + 1;
+    system.epoch = (unsigned short)(bidEpoch + 1);
     t.beginEpoch();
 
     QPOOL::IpoTarget row = t.getState()->ipoTargets.get(rowIdx);
@@ -1733,7 +1779,7 @@ TEST(TestQPool, IpoReconcileTrimsSeatsToHeldSharesWhenRefundsDontAddUp)
     t.getState()->indexNames.set(target, name);
     t.getState()->contractNames.set(name, target);
 
-    system.epoch = bidEpoch + 1;
+    system.epoch = (unsigned short)(bidEpoch + 1);
     t.beginEpoch();
 
     EXPECT_EQ(t.getState()->ipoReconcileFallbacks, 1ULL);
@@ -1767,7 +1813,7 @@ TEST(TestQPool, SettleIpoCapsAtTheSharesReallyHeld)
     issueAndGive(NULL_ID, "IPOTGT", NUMBER_OF_COMPUTORS, QX_CONTRACT_INDEX, QPOOL_ID, 12);
     t.getState()->indexNames.set(target, name);
     t.getState()->contractNames.set(name, target);
-    system.epoch = bidEpoch + 1;
+    system.epoch = (unsigned short)(bidEpoch + 1);
 
     auto r = t.settleIpo(OUTSIDER, hid);
     EXPECT_EQ(r.returnCode, QPOOL_OK);
@@ -3033,6 +3079,43 @@ TEST(TestQPool, ShareholdersVoteANewReserveTargetAndTheRefillUsesIt)
     t.endEpoch();
     EXPECT_EQ(t.getStats().feeReserveTarget, 20000000LL);
     EXPECT_EQ(t.getStats().totalDistributedToShareholders - paid0, 2499848ULL);
+}
+
+// CastShareholderVotes' input (procedure 65535) is spelled out for contract-verify; it must stay byte for byte the ProposalMultiVoteDataV1
+// that wallets and core send.
+static_assert(sizeof(QPOOL::CastShareholderVotes_input) == sizeof(ProposalMultiVoteDataV1));
+static_assert(offsetof(QPOOL::CastShareholderVotes_input, proposalIndex) == offsetof(ProposalMultiVoteDataV1, proposalIndex));
+static_assert(offsetof(QPOOL::CastShareholderVotes_input, proposalType) == offsetof(ProposalMultiVoteDataV1, proposalType));
+static_assert(offsetof(QPOOL::CastShareholderVotes_input, proposalTick) == offsetof(ProposalMultiVoteDataV1, proposalTick));
+static_assert(offsetof(QPOOL::CastShareholderVotes_input, voteValues) == offsetof(ProposalMultiVoteDataV1, voteValues));
+static_assert(offsetof(QPOOL::CastShareholderVotes_input, voteCounts) == offsetof(ProposalMultiVoteDataV1, voteCounts));
+
+// A full multi-vote (the format wallets send) passes a target; a contract holding QPOOL shares votes through
+// core's SET_SHAREHOLDER_VOTES path, here TESTEXA with 451 of the 676 shares.
+TEST(TestQPool, MultiVoteAndContractShareholderVotesAreCounted)
+{
+    {
+        ContractTestingQPool t;
+        giveQpoolShares({ { ALICE, 451 }, { BOB, 225 } });
+        increaseEnergy(ALICE, QPOOL_SHAREHOLDER_PROPOSAL_FEE);
+        uint16 p = t.proposeSetting(ALICE, 0, 20000000);
+        ASSERT_NE(p, INVALID_PROPOSAL_INDEX);
+        EXPECT_TRUE(t.voteSettingMulti(ALICE, p, 1));
+        EXPECT_FALSE(t.voteSettingMulti(OUTSIDER, p, 1));                 // no shares: refused
+        t.endEpoch();
+        EXPECT_EQ(t.getStats().feeReserveTarget, 20000000LL);
+    }
+    {
+        ContractTestingQPool t;
+        t.initTestExA();
+        giveQpoolShares({ { id(TESTEXA_CONTRACT_INDEX, 0, 0, 0), 451 }, { BOB, 225 } });
+        increaseEnergy(BOB, QPOOL_SHAREHOLDER_PROPOSAL_FEE);
+        uint16 p = t.proposeSetting(BOB, 0, 30000000);
+        ASSERT_NE(p, INVALID_PROPOSAL_INDEX);
+        EXPECT_TRUE(t.contractVoteSetting(p, 1));
+        t.endEpoch();
+        EXPECT_EQ(t.getStats().feeReserveTarget, 30000000LL);
+    }
 }
 
 // A "no" majority leaves the setting as it is.
