@@ -16,6 +16,13 @@
 #include "mining/mining.h"
 #include "mining/trit_pack.h"
 
+// Nodes the store holds at most when a solution of the given tick is processed.
+static unsigned int antStoreLimit(unsigned int tick)
+{
+    return (tick < ANT_STORE_EXTENSION_TICK && ANT_MAX_NODES_BEFORE_EXTENSION < ANT_MAX_NODES_PER_EPOCH)
+        ? ANT_MAX_NODES_BEFORE_EXTENSION : ANT_MAX_NODES_PER_EPOCH;
+}
+
 // Both tables are rounded up to the power of two the hash containers require. Dedup load stays at or below 80%.
 static constexpr unsigned long long ANT_DEDUP_SIZE =
     math_lib::findNextPowerOf2(ANT_MAX_NODES_PER_EPOCH + ANT_MAX_NODES_PER_EPOCH / 4);
@@ -93,6 +100,34 @@ struct AntDedupKey
         return (pubkey == other.pubkey) && (nonce == other.nonce) && (parentRef == other.parentRef);
     }
 };
+static_assert(sizeof(AntDedupKey) == 2 * sizeof(m256i) + sizeof(SolutionRef), "AntDedupKey must be padding-free, it is hashed");
+
+// K12 digest of an AntDedupKey. The full keys would exceed the 2 GB MSVC allows for one array.
+struct AntDedupDigest
+{
+    unsigned long long low;
+    unsigned long long high;
+
+    bool operator==(const AntDedupDigest& other) const
+    {
+        return (low == other.low) && (high == other.high);
+    }
+};
+
+struct AntDedupDigestHash
+{
+    static unsigned long long hash(const AntDedupDigest& digest)
+    {
+        return digest.low;
+    }
+};
+
+static AntDedupDigest getAntDedupDigest(const AntDedupKey& key)
+{
+    AntDedupDigest digest;
+    KangarooTwelve(&key, sizeof(key), &digest, sizeof(digest));
+    return digest;
+}
 
 struct AntSolutionRecord
 {
@@ -368,9 +403,10 @@ public:
     // Slots a miner can still claim. Reaching zero does not stop acceptance, a valid solution is
     // still scored, folded, refunded and ranked, but no NEW branch point can be created, which is
     // what a miner needs to know before planning a lineage.
-    unsigned int freeAnnSlotsCount() const
+    unsigned int freeAnnSlotsCount(unsigned int tick) const
     {
-        return (_solutionCount < ANT_MAX_NODES_PER_EPOCH) ? (ANT_MAX_NODES_PER_EPOCH - _solutionCount) : 0;
+        const unsigned int limit = antStoreLimit(tick);
+        return (_solutionCount < limit) ? (limit - _solutionCount) : 0;
     }
 
     const AntColonyDiagnostics& stats() const
@@ -388,6 +424,8 @@ public:
     // the tick index, both head maps and the dedup set are DERIVED and are
     // rebuilt from the records on load
     bool saveSnapshot(unsigned short epoch, CHAR16* directory, unsigned int initialTick) const;
+    // Reads the header only, so an unusable snapshot can be skipped before other node state is loaded
+    bool checkSnapshotVersion(unsigned short epoch, CHAR16* directory) const;
     // rootSeed and errorThreshold are the NODE's values, not the file's. The snapshot must agree
     // with them or it is refused
     bool loadSnapshot(unsigned short epoch, CHAR16* directory,
@@ -572,7 +610,7 @@ private:
     AnchorRing* _anchors;
 
     // Solutions already committed this epoch, so a resend is rejected instead of re-added.
-    QPI::HashSet<AntDedupKey, ANT_DEDUP_SIZE>* _dedup;
+    QPI::HashSet<AntDedupDigest, ANT_DEDUP_SIZE, AntDedupDigestHash>* _dedup;
     ExportSet* _exportSet;
 
     // The two head maps have no reader/writer protocol of their own: QPI::HashMap::set() makes a
@@ -646,7 +684,7 @@ inline bool AntColony<ScoreT>::init()
         return false;
     }
     if (!allocPoolWithErrorLog(L"AntColony::_dedup",
-        sizeof(QPI::HashSet<AntDedupKey, ANT_DEDUP_SIZE>),
+        sizeof(QPI::HashSet<AntDedupDigest, ANT_DEDUP_SIZE, AntDedupDigestHash>),
         (void**)&_dedup, __LINE__))
     {
         return false;
@@ -1164,8 +1202,8 @@ inline ValidityResult AntColony<ScoreT>::commit(const AntCommitInput& in, const 
         return result;
     }
 
-    const AntDedupKey dedupKey{ in.pubkey, in.nonce, in.parentRef };
-    if (_dedup->contains(dedupKey))
+    const AntDedupDigest dedupDigest = getAntDedupDigest({ in.pubkey, in.nonce, in.parentRef });
+    if (_dedup->contains(dedupDigest))
     {
         recordReject(ValidityResult::RejectReplay);
         return ValidityResult::RejectReplay;
@@ -1173,7 +1211,7 @@ inline ValidityResult AntColony<ScoreT>::commit(const AntCommitInput& in, const 
     // Store full. Every rule above already passed, so the solution is honest work and its score is
     // in the digest whatever happens here - rejecting it would burn the deposit for a valid answer.
     // Honour it and stop storing: the tree freezes, the leaderboard does not.
-    if (_solutionCount >= ANT_MAX_NODES_PER_EPOCH)
+    if (_solutionCount >= antStoreLimit(in.publishTick))
     {
         // The record is dropped, the network is not, still note this sols for end of epoch exppot
         noteExportCandidate(in.pubkey, rating, (parentRec != nullptr) ? (parentRec->depth + 1) : 1, childAnn);
@@ -1188,7 +1226,7 @@ inline ValidityResult AntColony<ScoreT>::commit(const AntCommitInput& in, const 
     }
     // never commit a solution without recording its replay key. Cannot fire under the
     // cap (population <= ANT_MAX_NODES_PER_EPOCH, at most 80% of ANT_DEDUP_SIZE), kept as a defensive check
-    if (_dedup->add(dedupKey) == QPI::NULL_INDEX)
+    if (_dedup->add(dedupDigest) == QPI::NULL_INDEX)
     {
         recordReject(ValidityResult::RejectDedupFull);
         return ValidityResult::RejectDedupFull;
@@ -1218,7 +1256,7 @@ inline ValidityResult AntColony<ScoreT>::commit(const AntCommitInput& in, const 
         // the identity's children uncounted and silently disable its cap. With no cap the count is
         // never read, so the node is accepted without a head. Released first: this touches _dedup,
         // which must not be reached under the head-map lock.
-        _dedup->remove(dedupKey);
+        _dedup->remove(dedupDigest);
         recordReject(ValidityResult::RejectMinerIndexFull);
         return ValidityResult::RejectMinerIndexFull;
     }
@@ -1289,7 +1327,10 @@ struct AntColonySnapshotMeta
     m256i rootSeed;
 
     static constexpr unsigned int MAGIC = 0x414E5443;   // "ANTC"
-    static constexpr unsigned int VERSION = 1;   // SolutionRef holds absolute ticks
+    // Version 1 is written by builds with the smaller store. The layout is the same, so it still loads here,
+    // while those builds refuse version 2.
+    static constexpr unsigned int VERSION = 2;
+    static constexpr unsigned int VERSION_BEFORE_EXTENSION = 1;
 };
 static_assert(sizeof(AntColonySnapshotMeta) == 40 + 32, "AntColonySnapshotMeta unexpected padding");
 
@@ -1317,6 +1358,47 @@ static void antSnapshotNameForEpoch(unsigned short epoch)
     addEpochToFileName(ANT_SNAPSHOT_HEADER_FILENAME, sizeof(ANT_SNAPSHOT_HEADER_FILENAME) / sizeof(ANT_SNAPSHOT_HEADER_FILENAME[0]), epoch);
     addEpochToFileName(ANT_SNAPSHOT_RECORDS_FILENAME, sizeof(ANT_SNAPSHOT_RECORDS_FILENAME) / sizeof(ANT_SNAPSHOT_RECORDS_FILENAME[0]), epoch);
     addEpochToFileName(ANT_SNAPSHOT_POOL_FILENAME, sizeof(ANT_SNAPSHOT_POOL_FILENAME) / sizeof(ANT_SNAPSHOT_POOL_FILENAME[0]), epoch);
+}
+
+static_assert(offsetof(AnchorRing, ticks) == 0, "the snapshot check reads the ticks at the start of the ring");
+
+// True if this build can use a snapshot with this header. A build with the smaller store drops the nodes that come after
+// the extension once its store is full, so its snapshot is incomplete if it has processed one of those ticks.
+static bool antSnapshotVersionUsable(const AntColonySnapshotMeta& meta, const unsigned int* anchorTicks)
+{
+    if (meta.magic != AntColonySnapshotMeta::MAGIC
+        || (meta.version != AntColonySnapshotMeta::VERSION && meta.version != AntColonySnapshotMeta::VERSION_BEFORE_EXTENSION))
+    {
+        antSnapshotFailure(L"bad magic/version", meta.magic, meta.version);
+        return false;
+    }
+    if (meta.version == AntColonySnapshotMeta::VERSION_BEFORE_EXTENSION && meta.solutionCount >= ANT_MAX_NODES_BEFORE_EXTENSION)
+    {
+        for (unsigned int i = 0; i < ANT_ANCHOR_RING_SIZE; i++)
+        {
+            if (anchorTicks[i] != ANT_ANCHOR_TICK_NONE && anchorTicks[i] >= ANT_STORE_EXTENSION_TICK)
+            {
+                antSnapshotFailure(L"saved by an old version after the store extension, tick/extension", anchorTicks[i], ANT_STORE_EXTENSION_TICK);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+template<typename ScoreT>
+inline bool AntColony<ScoreT>::checkSnapshotVersion(unsigned short epoch, CHAR16* directory) const
+{
+    antSnapshotNameForEpoch(epoch);
+    const unsigned long long headerBytes = sizeof(AntColonySnapshotMeta) + sizeof(AnchorRing);
+    if (load(ANT_SNAPSHOT_HEADER_FILENAME, headerBytes, _snapshotScratch, directory) != (long long)headerBytes)
+    {
+        logToConsole(L"[ant-colony] failed to load snapshot header");
+        return false;
+    }
+    AntColonySnapshotMeta meta;
+    copyMem(&meta, _snapshotScratch, sizeof(meta));
+    return antSnapshotVersionUsable(meta, (const unsigned int*)(_snapshotScratch + sizeof(meta)));
 }
 
 template<typename ScoreT>
@@ -1401,9 +1483,8 @@ inline bool AntColony<ScoreT>::loadSnapshot(unsigned short epoch, CHAR16* direct
 
     AntColonySnapshotMeta meta;
     copyMem(&meta, headerBuffer, sizeof(meta));
-    if (meta.magic != AntColonySnapshotMeta::MAGIC || meta.version != AntColonySnapshotMeta::VERSION)
+    if (!antSnapshotVersionUsable(meta, (const unsigned int*)(headerBuffer + sizeof(meta))))
     {
-        antSnapshotFailure(L"bad magic/version", meta.magic, meta.version);
         return false;
     }
     if (meta.epoch != epoch)
@@ -1624,13 +1705,13 @@ inline bool AntColony<ScoreT>::rebuildDerivedState()
             return false;
         }
 
-        const AntDedupKey key{ rec.pubkey, rec.nonce, rec.parentRef };
-        if (_dedup->contains(key))
+        const AntDedupDigest dedupDigest = getAntDedupDigest({ rec.pubkey, rec.nonce, rec.parentRef });
+        if (_dedup->contains(dedupDigest))
         {
             antSnapshotFailure(L"duplicate solution, record", i, 0);
             return false;
         }
-        if (_dedup->add(key) == QPI::NULL_INDEX)
+        if (_dedup->add(dedupDigest) == QPI::NULL_INDEX)
         {
             antSnapshotFailure(L"dedup set full, record", i, 0);
             return false;
