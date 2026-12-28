@@ -209,8 +209,8 @@ static constexpr unsigned int ANT_PUBLISH_WINDOW_TICKS = 1600;
 static constexpr unsigned int ANT_MAX_CHILDREN_PER_PARENT = 0;
 
 // Ant colony: tree nodes recorded per epoch; one per accepted solution.
-// Testnet: 524288 solutions per epoch, 4.68 GiB of ANN.
-static constexpr unsigned int ANT_MAX_NODES_PER_EPOCH = 1u << 19;
+// Testnet: a store that the miners fill early in the epoch.
+static constexpr unsigned int ANT_MAX_NODES_PER_EPOCH = 100;
 
 // Ant colony: replay-cache entries, scores this node already computed so a restart does not
 // recompute them. Node-local, not consensus; a miss only costs time.
@@ -233,7 +233,7 @@ static constexpr long long NEURON_VALUE_LIMIT = 1LL;
 // include commonly needed definitions
 #include "network_messages/common_def.h"
 
-#define TESTNET_EPOCH_DURATION 3000
+#define TESTNET_EPOCH_DURATION 6000
 
 #define MAX_NUMBER_OF_TICKS_PER_EPOCH (((TESTNET_EPOCH_DURATION + NUMBER_OF_COMPUTORS - 1) / NUMBER_OF_COMPUTORS) * NUMBER_OF_COMPUTORS) // this has to be % NUMBER_OF_COMPUTORS == 0 for snapshot saving/loading to work properly
 #define FIRST_TICK_TRANSACTION_OFFSET sizeof(unsigned long long)
