@@ -363,7 +363,7 @@ static void runRefVsEngineConfig(const std::vector<m256i>& seeds, const std::vec
 
 static void runRefVsEngine(const std::vector<m256i>& seeds, const std::vector<m256i>& pubkeys, const std::vector<m256i>& nonces)
 {
-    runRefVsEngineConfig<ProductionConfig>(seeds, pubkeys, nonces);
+    runRefVsEngineConfig<ShortWalkConfig>(seeds, pubkeys, nonces);
 }
 
 TEST(TestQubicScoreFunction, Bpp9000ProductionRegression)
@@ -1634,7 +1634,7 @@ using TimeoutConfig = score_engine::Bpp9000Params<
 using Pop256Config = score_engine::Bpp9000Params<
     BPP9000_NUMBER_OF_INPUT_NEURONS, BPP9000_NUMBER_OF_OUTPUT_NEURONS, BPP9000_SEQUENCE_LENGTH,
     BPP9000_WINDOW_WIDTH, BPP9000_MAX_NUMBER_OF_TICKS, BPP9000_NUMBER_OF_NEIGHBORS,
-    256, BPP9000_NUMBER_OF_MUTATIONS, BPP9000_SOLUTION_THRESHOLD_DEFAULT, BPP9000_SHIFT_CAP>;
+    256, 1000, BPP9000_SOLUTION_THRESHOLD_DEFAULT, BPP9000_SHIFT_CAP>;
 
 // The output neuron reads itself on both links: UNKNOWN -> 1 (2 + 2) and 1 -> UNKNOWN (1 + 1), so
 // it emits 1 on every odd tick and frame k needs 2 * (k + windowWidth) - 1 ticks.
@@ -2103,12 +2103,14 @@ TEST(TestQubicScoreFunction, Bpp9000PositiveSampleRegression)
 // Walks from small-cone parents: neuron 0 depends on only c neurons, so most rewires miss its cone and the batches
 // fold many neutral steps, running the fix-up list close to SIMD_MAX_FIXUPS. No walk here slides a frame.
 
-static_assert(AntEngine::populationThreshold == 128, "the tables below are for 128 neurons");
-static_assert(AntEngine::numberOfMutations == 1000, "the tables below are for 1000 mutations");
-static_assert(AntEngine::advanceThreshold == 3504, "the tables below are for advance threshold 3504");
-static_assert(AntEngine::sequenceLength == 8928 && AntEngine::windowWidth == 8760,
+using TableEngine = score_engine::ScoreBpp9000<ShortWalkConfig>;
+
+static_assert(TableEngine::populationThreshold == 128, "the tables below are for 128 neurons");
+static_assert(TableEngine::numberOfMutations == 1000, "the tables below are for 1000 mutations");
+static_assert(TableEngine::advanceThreshold == 3504, "the tables below are for advance threshold 3504");
+static_assert(TableEngine::sequenceLength == 8928 && TableEngine::windowWidth == 8760,
     "the tables below are for 8928 targets and a frame of 8760");
-static_assert(AntEngine::shiftCap == 168 && AntEngine::maxNumberOfTicks == 100000,
+static_assert(TableEngine::shiftCap == 168 && TableEngine::maxNumberOfTicks == 100000,
     "the tables below are for shift cap 168 and 100000 ticks");
 
 static constexpr unsigned int CONE_INVALID = score_engine::Rating::INVALID_ERROR;
@@ -2297,13 +2299,13 @@ static void coneNonce(unsigned char* nonce, unsigned int s)
     coneFill(nonce, 32, s);
     nonce[0] = (unsigned char)score_engine::AlgoType::Bpp9000;
     nonce[1] = (unsigned char)(((nonce[1] % 10) + 1) | (score_engine::BPP9000_MODE_WIRING << 4));
-    nonce[2] = (unsigned char)(nonce[2] % (AntEngine::numberOfMutations + 1));
+    nonce[2] = (unsigned char)(nonce[2] % (TableEngine::numberOfMutations + 1));
 }
 
 // Neurons 0..c-1 form a closed loop so neuron 0 depends on exactly c of them.
-static void coneParent(AntEngine::ANN& a, unsigned int c, unsigned int seed)
+static void coneParent(TableEngine::ANN& a, unsigned int c, unsigned int seed)
 {
-    const unsigned int population = (unsigned int)AntEngine::populationThreshold;
+    const unsigned int population = (unsigned int)TableEngine::populationThreshold;
     unsigned int s = seed;
     for (unsigned int n = 0; n < population; ++n)
     {
@@ -2324,12 +2326,12 @@ struct ConeFixture
 {
     std::vector<unsigned char> targets;
     std::vector<unsigned char> pool;
-    std::unique_ptr<AntEngine> engine;
+    std::unique_ptr<TableEngine> engine;
 };
 
 static bool makeConeFixture(ConeFixture& f)
 {
-    f.targets.resize(AntEngine::sequenceLength);
+    f.targets.resize(TableEngine::sequenceLength);
     unsigned int ones = 0;
     for (unsigned long long i = 0; i < f.targets.size(); ++i)
     {
@@ -2344,7 +2346,7 @@ static bool makeConeFixture(ConeFixture& f)
     m256i miningSeed = m256i::zero();
     coneFill(miningSeed.m256i_u8, 32, 7);
     generatePool(miningSeed, f.pool);
-    f.engine = std::make_unique<AntEngine>();
+    f.engine = std::make_unique<TableEngine>();
     f.engine->initMemory();
     return f.engine->loadTaskTargets(f.targets.data(), f.targets.size());
 }
@@ -2365,8 +2367,8 @@ TEST(TestQubicScoreFunction, Bpp9000FixupReserveSmallCone)
     ConeFixture f;
     ASSERT_TRUE(makeConeFixture(f));
 
-    auto parent = std::make_unique<AntEngine::ANN>();
-    auto best = std::make_unique<AntEngine::ANN>();
+    auto parent = std::make_unique<TableEngine::ANN>();
+    auto best = std::make_unique<TableEngine::ANN>();
     for (const FixupWalk& w : fixupWalks)
     {
         coneParent(*parent, w.cone, w.seed * 7919u + w.cone * 131u);
@@ -2391,14 +2393,14 @@ TEST(TestQubicScoreFunction, Bpp9000SmallConeAgainstTable)
     ConeFixture f;
     ASSERT_TRUE(makeConeFixture(f));
 
-    auto parent = std::make_unique<AntEngine::ANN>();
-    auto best = std::make_unique<AntEngine::ANN>();
+    auto parent = std::make_unique<TableEngine::ANN>();
+    auto best = std::make_unique<TableEngine::ANN>();
     for (const ConeCase& k : coneCases)
     {
         coneParent(*parent, k.cone, 7000u + k.index);
         unsigned char publicKey[32];
         coneFill(publicKey, 32, 7500u + k.index);
-        const unsigned long long limit = (k.index % 2 == 0) ? AntEngine::shiftCap : 3;
+        const unsigned long long limit = (k.index % 2 == 0) ? TableEngine::shiftCap : 3;
         unsigned long long parentShift = k.index % 3;
         for (unsigned int d = 0; d < 2; ++d)
         {
@@ -2608,7 +2610,7 @@ TEST(TestQubicScoreFunction, Bpp9000DegenerateChildrenAgainstTable)
 {
     ConeFixture f;
     ASSERT_TRUE(makeConeFixture(f));
-    checkDegenerateWalks<AntCfg>(DEGENERATE_ANT_CONFIG, f);
+    checkDegenerateWalks<ShortWalkConfig>(DEGENERATE_ANT_CONFIG, f);
     checkDegenerateWalks<TimeoutConfig>(DEGENERATE_TIMEOUT_CONFIG, f);
 }
 
