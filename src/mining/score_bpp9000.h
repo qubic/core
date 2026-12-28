@@ -2336,9 +2336,12 @@ struct ScoreBpp9000
     {
         const __m512i sel = _mm512_set1_epi64((long long)(1ULL << lane));
         const unsigned int words = (terms + 63) / 64;
+        const unsigned int end = ((terms + 511) / 512) * 8;
         for (unsigned int p = 0; p < 2; ++p)
         {
             unsigned long long* s = lrsP[p][0] + lrsGuard;
+            // The words past terms in the last chunk are zero.
+            _mm512_storeu_si512((void*)(s + end - 8), _mm512_setzero_si512());
             for (unsigned int w = 0; w < words; ++w)
             {
                 unsigned long long m = 0;
@@ -2352,11 +2355,6 @@ struct ScoreBpp9000
                     m &= (1ULL << (terms - w * 64)) - 1;
                 }
                 s[w] = m;
-            }
-            const unsigned int end = ((terms + 511) / 512) * 8;
-            for (unsigned int w = words; w < end; ++w)
-            {
-                s[w] = 0;
             }
         }
     }
