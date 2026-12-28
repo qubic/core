@@ -730,6 +730,33 @@ TEST(TestAntColonySnapshot, EmptyColonyWritesTheFullFileSet)
     EXPECT_EQ(colony->solutionCount(), 0u);
 }
 
+// A snapshot from before the store was extended has the same layout and loads, an unknown version is refused.
+TEST(TestAntColonySnapshot, LoadsTheVersionBeforeTheExtension)
+{
+    AntColonyBpp9000T* colony = freshColony();
+    ASSERT_NE(colony, nullptr) << colonyInitFailure();
+    ASSERT_NE(commitRootChild(colony, makeKey(6), 3800, 0, 1000), ANT_INVALID_INDEX);
+    ASSERT_TRUE(colony->saveSnapshot(TEST_EPOCH, NULL, TEST_INITIAL_TICK));
+
+    const unsigned long long headerBytes = sizeof(AntColonySnapshotMeta) + sizeof(AnchorRing) + sizeof(AntColonyBpp9000T::ExportSet);
+    std::vector<unsigned char> header(headerBytes);
+    ASSERT_EQ(load(ANT_SNAPSHOT_HEADER_FILENAME, headerBytes, header.data()), (long long)headerBytes);
+    AntColonySnapshotMeta meta;
+    copyMem(&meta, header.data(), sizeof(meta));
+    EXPECT_EQ(meta.version, AntColonySnapshotMeta::VERSION);
+
+    meta.version = AntColonySnapshotMeta::VERSION_BEFORE_EXTENSION;
+    copyMem(header.data(), &meta, sizeof(meta));
+    ASSERT_EQ(save(ANT_SNAPSHOT_HEADER_FILENAME, headerBytes, header.data()), (long long)headerBytes);
+    EXPECT_TRUE(colony->loadSnapshot(TEST_EPOCH, NULL, TEST_ROOT_SEED, TEST_THRESHOLD, TEST_INITIAL_TICK));
+    EXPECT_EQ(colony->solutionCount(), 1u);
+
+    meta.version = AntColonySnapshotMeta::VERSION + 1;
+    copyMem(header.data(), &meta, sizeof(meta));
+    ASSERT_EQ(save(ANT_SNAPSHOT_HEADER_FILENAME, headerBytes, header.data()), (long long)headerBytes);
+    EXPECT_FALSE(colony->loadSnapshot(TEST_EPOCH, NULL, TEST_ROOT_SEED, TEST_THRESHOLD, TEST_INITIAL_TICK));
+}
+
 // childAnnHash is the only thing tying a record to its stored network, so it is the only check on
 // the pool file. Overwrite the pool behind the colony's back and the load must refuse.
 TEST(TestAntColonySnapshot, CorruptedPoolIsRefused)
