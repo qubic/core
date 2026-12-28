@@ -53,6 +53,12 @@ static void issueAndGive(const id& issuer, const char* name, long long total, un
     }
 }
 static constexpr uint64 TOKEN_NAME = 1413629259ULL; // "KOIN"
+static const id DEV_WALLET = ID(
+    _B, _O, _Z, _Z, _A, _T, _A, _L, _H, _M, _J, _D, _P, _F, _H, _P, _L, _H, _S, _M, _A, _Q, _D, _F, _J, _O, _X, _C,
+    _L, _T, _T, _U, _R, _Q, _C, _G, _P, _M, _M, _N, _Y, _D, _P, _I, _G, _J, _H, _S, _P, _M, _F, _Y, _J, _A, _J, _E);
+static const id QDOGE_ISSUER = ID(
+    _Q, _D, _O, _G, _E, _E, _E, _S, _K, _Y, _P, _A, _I, _C, _E, _C, _H, _E, _A, _H, _O, _X, _P, _U, _L, _E, _O, _A,
+    _D, _T, _K, _G, _E, _J, _H, _A, _V, _Y, _P, _F, _K, _H, _L, _E, _W, _G, _X, _X, _Z, _Q, _U, _G, _I, _G, _M, _B);
 
 enum QPoolProcIds
 {
@@ -76,9 +82,8 @@ enum QPoolProcIds
     QP_REGISTER_DIVIDEND_PAYER = 24,
     QP_RESCALE_HOLDING = 26,
     QP_PAY_DIVIDEND = 27,
-    QP_CLAIM_PAYOUT_FOR = 28,
+    QP_CLAIM_PAYOUT_FOR = 20,
     QP_CANCEL_QX_BID = 21,
-    QP_BUY_AND_BURN_QPAY = 20,
     QP_CANCEL_QX_ASK = 23,
 };
 
@@ -131,6 +136,8 @@ public:
     }
 
     void endEpoch() { callSystemProcedure(QPOOL_CONTRACT_INDEX, END_EPOCH); }
+    // An END_EPOCH, then the next epoch: QSWAP pools seen here become the reference for the next buy.
+    void endEpochAndNext() { endEpoch(); ++system.epoch; }
     void beginEpoch() { callSystemProcedure(QPOOL_CONTRACT_INDEX, BEGIN_EPOCH); }
     void advanceTicks(uint64 n) { system.tick += (unsigned int)n; }
 
@@ -316,12 +323,13 @@ public:
         return out.quAmountOut;
     }
 
-    QPOOL::BuyAndBurnQpay_output buyAndBurnQpay(const id& from, uint64 maxLevels)
+    // Someone swaps qu QU into a's QSWAP pool (moves its price).
+    void qswapSwapQuIn(const id& from, const Asset& a, sint64 qu)
     {
-        QPOOL::BuyAndBurnQpay_input input{ maxLevels };
-        QPOOL::BuyAndBurnQpay_output output;
-        invokeUserProcedure(QPOOL_CONTRACT_INDEX, QP_BUY_AND_BURN_QPAY, input, output, from, actionFee(from));
-        return output;
+        QSWAP::SwapExactQuForAsset_input in{ a.issuer, a.assetName, 0 };
+        QSWAP::SwapExactQuForAsset_output out;
+        increaseEnergy(from, qu);
+        invokeUserProcedure(QSWAP_CONTRACT_INDEX, 6, in, out, from, qu);
     }
 
     // TESTEXD (index above QPOOL's) as a live IPO: an empty 676-slot book. Its IPO runs only in the epoch
@@ -466,6 +474,47 @@ public:
         QPOOL::GetProposal_input input{ proposalId };
         QPOOL::GetProposal_output output;
         callFunction(QPOOL_CONTRACT_INDEX, QP_GET_PROPOSAL, input, output);
+        return output;
+    }
+
+    // A contract that pays QPOOL with qpi.payDividend() (TESTEXC, a core test contract).
+    void initTestExC()
+    {
+        INIT_CONTRACT(TESTEXC);
+        callSystemProcedure(TESTEXC_CONTRACT_INDEX, INITIALIZE);
+    }
+    sint64 contractPayDividend(const Asset& asset, sint64 amount)
+    {
+        increaseEnergy(id(TESTEXC_CONTRACT_INDEX, 0, 0, 0), amount);
+        TESTEXC::QpiPayDividend_input input{ QPOOL_ID, amount, asset };
+        TESTEXC::QpiPayDividend_output output = 0;
+        invokeUserProcedure(TESTEXC_CONTRACT_INDEX, 22, input, output, OUTSIDER, 0);
+        return output;
+    }
+
+    // Core's default shareholder voting (procedures 65534/65535, functions 65531-65533).
+    uint16 proposeSetting(const id& from, uint64 variable, sint64 value, sint64 fee = QPOOL_SHAREHOLDER_PROPOSAL_FEE)
+    {
+        QPOOL::SetShareholderProposal_input input;
+        setMemory(input, 0);
+        input.epoch = (uint16)system.epoch;
+        input.type = ProposalTypes::VariableYesNo;
+        input.data.variableOptions.variable = variable;
+        input.data.variableOptions.value = value;
+        QPOOL::SetShareholderProposal_output output = INVALID_PROPOSAL_INDEX;
+        invokeUserProcedure(QPOOL_CONTRACT_INDEX, 65534, input, output, from, fee);
+        return output;
+    }
+
+    // All of the voter's shares vote yes (1) or no (0).
+    bool voteSetting(const id& from, uint16 proposalIndex, sint64 voteValue)
+    {
+        QPOOL::GetShareholderProposal_input gin{ proposalIndex };
+        QPOOL::GetShareholderProposal_output gout;
+        callFunction(QPOOL_CONTRACT_INDEX, 65533, gin, gout);
+        ProposalSingleVoteDataV1 input{ proposalIndex, gout.proposal.type, gout.proposal.tick, voteValue };
+        QPOOL::SetShareholderVotes_output output = 0;
+        invokeUserProcedure(QPOOL_CONTRACT_INDEX, 65535, input, output, from, 0, false);
         return output;
     }
 
@@ -1242,7 +1291,7 @@ TEST(TestQPool, HoldingsPerPoolCapacityRaisedTo64AndStillEnforced)
 
 // ======================== Revenue distribution ========================
 
-TEST(TestQPool, EndEpochSplitsRevenueFortyTwentyEighteenTenTenTwo)
+TEST(TestQPool, EndEpochSplitsRevenueThirtyTwentyEighteenTenTenTenTwo)
 {
     ContractTestingQPool t;
     // Two pool registrations put 2 x 25,000,000 QU of revenue on the books.
@@ -1252,21 +1301,25 @@ TEST(TestQPool, EndEpochSplitsRevenueFortyTwentyEighteenTenTenTwo)
 
     t.endEpoch();
 
-    // 40% = 20,000,000 -> 29,585 per share x 676 = 19,999,460 to QPOOL's shareholders.
-    EXPECT_EQ(t.getStats().totalDistributedToShareholders, 19999460ULL);
+    // 30% = 15,000,000 -> 22,189 per share x 676 = 14,999,764 to QPOOL's shareholders.
+    EXPECT_EQ(t.getStats().totalDistributedToShareholders, 14999764ULL);
     // 20% into QTREAT's dividend fund, 18% to QPAYHUB, 10% earmarked for the QPAY buy-and-burn.
     EXPECT_EQ(t.getState()->totalQtreatDeposited, 10000000ULL);
     EXPECT_EQ(t.getState()->totalQpayhubDeposited, 9000000ULL);
     EXPECT_EQ(t.getState()->qpayBuyPot, 5000000ULL);
-    // 10% QDOGE leg: no QDOGE pool on QSWAP here, so nothing is bought and that QU is burned
-    // with the 2% and the rounding: 2,000,000 + 5,000,000 + 540.
+    // 10% to the dev wallet.
+    EXPECT_EQ(getBalance(DEV_WALLET), 5000000);
+    EXPECT_EQ(t.getStats().totalDevPaid, 5000000ULL);
+    // 10% QDOGE leg: no QDOGE pool on QSWAP here, so nothing is bought and the QU waits in the pot.
     EXPECT_EQ(t.getState()->totalQdogeBought, 0ULL);
-    EXPECT_EQ(t.getState()->qdogeUnburned, 0ULL);
-    EXPECT_EQ(t.getStats().totalBurned, 6000540ULL);
+    EXPECT_EQ(t.getState()->qdogeBuyPot, 5000000ULL);
+    EXPECT_EQ(t.getStats().qdogeBuyPot, 5000000ULL);
+    // Only the 2% and the rounding are burned: 1,000,000 + 236.
+    EXPECT_EQ(t.getStats().totalBurned, 1000236ULL);
     EXPECT_EQ(t.getStats().pendingRevenue, 0ULL);
 }
 
-// A low execution-fee reserve is refilled first: the shareholders' 40% goes to the burn, up to what the
+// A low execution-fee reserve is refilled first: the shareholders' 30% goes to the burn, up to what the
 // reserve misses below QPOOL_FEE_RESERVE_TARGET.
 TEST(TestQPool, EndEpochRefillsALowFeeReserveFromTheShareholderPart)
 {
@@ -1274,21 +1327,22 @@ TEST(TestQPool, EndEpochRefillsALowFeeReserveFromTheShareholderPart)
     EXPECT_EQ(t.createPool(CREATOR, POOL_NAME, 0).returnCode, QPOOL_OK);
     EXPECT_EQ(t.createPool(ALICE, POOL_NAME + 1, 0).returnCode, QPOOL_OK);
 
-    // Missing 5,000,000: the shareholders get 20,000,000 - 5,000,000 = 15,000,000 -> 22,189 x 676 = 14,999,764.
+    // Missing 5,000,000: the shareholders get 15,000,000 - 5,000,000 = 10,000,000 -> 14,792 x 676 = 9,999,392.
     setContractFeeReserve(QPOOL_CONTRACT_INDEX, QPOOL_FEE_RESERVE_TARGET - 5000000);
     t.endEpoch();
-    EXPECT_EQ(t.getStats().totalDistributedToShareholders, 14999764ULL);
-    // The other legs are unchanged; the burn takes the 5,000,000 plus the usual 6,000,000 and rounding.
+    EXPECT_EQ(t.getStats().totalDistributedToShareholders, 9999392ULL);
+    // The other legs are unchanged; the burn takes the 5,000,000 plus the usual 2% and rounding.
     EXPECT_EQ(t.getState()->totalQtreatDeposited, 10000000ULL);
     EXPECT_EQ(t.getState()->totalQpayhubDeposited, 9000000ULL);
-    EXPECT_EQ(t.getStats().totalBurned, 50000000ULL - 14999764ULL - 10000000ULL - 9000000ULL - 5000000ULL);
+    EXPECT_EQ(t.getStats().totalBurned,
+        50000000ULL - 9999392ULL - 10000000ULL - 9000000ULL - 5000000ULL - 5000000ULL - 5000000ULL);
     EXPECT_EQ(getContractFeeReserve(QPOOL_CONTRACT_INDEX), QPOOL_FEE_RESERVE_TARGET - 5000000 + (sint64)t.getStats().totalBurned);
 
     // An empty reserve takes the whole shareholder part.
     EXPECT_EQ(t.createPool(BOB, POOL_NAME + 2, 0).returnCode, QPOOL_OK);
     setContractFeeReserve(QPOOL_CONTRACT_INDEX, 0);
     t.endEpoch();
-    EXPECT_EQ(t.getStats().totalDistributedToShareholders, 14999764ULL);
+    EXPECT_EQ(t.getStats().totalDistributedToShareholders, 9999392ULL);
 }
 
 TEST(TestQPool, EndEpochSmallRevenueSkipsOnlyTheShareholderLeg)
@@ -1305,8 +1359,10 @@ TEST(TestQPool, EndEpochSmallRevenueSkipsOnlyTheShareholderLeg)
     uint64 qtreatBefore = t.getState()->totalQtreatDeposited;
     uint64 qpayhubBefore = t.getState()->totalQpayhubDeposited;
     uint64 potBefore = t.getState()->qpayBuyPot;
+    uint64 qdPotBefore = t.getState()->qdogeBuyPot;
+    uint64 devBefore = t.getStats().totalDevPaid;
 
-    // A 100,000 dividend yields a 1,000 fee. 40% of it is less than one QU per share, so the
+    // A 100,000 dividend yields a 1,000 fee. 30% of it is less than one QU per share, so the
     // shareholder leg pays nothing; the other legs still run and the rest is burned.
     t.creditPayout(hid, 100000);
     EXPECT_EQ(t.getStats().pendingRevenue, 1000ULL);
@@ -1315,9 +1371,95 @@ TEST(TestQPool, EndEpochSmallRevenueSkipsOnlyTheShareholderLeg)
     EXPECT_EQ(t.getState()->totalQtreatDeposited - qtreatBefore, 200ULL);
     EXPECT_EQ(t.getState()->totalQpayhubDeposited - qpayhubBefore, 180ULL);
     EXPECT_EQ(t.getState()->qpayBuyPot - potBefore, 100ULL);
-    // 400 (shareholders, unpaid) + 100 (QDOGE, below QSWAP's fee) + 20 (the 2%) burned.
-    EXPECT_EQ(t.getStats().totalBurned - burnedBefore, 520ULL);
+    EXPECT_EQ(t.getStats().totalDevPaid - devBefore, 100ULL);
+    // QDOGE's 100 is kept in the pot, not burned.
+    EXPECT_EQ(t.getState()->qdogeBuyPot - qdPotBefore, 100ULL);
+    // 300 (shareholders, unpaid) + 20 (the 2%) burned.
+    EXPECT_EQ(t.getStats().totalBurned - burnedBefore, 320ULL);
     EXPECT_EQ(t.getStats().pendingRevenue, 0ULL);
+}
+
+// The dev wallet constant is the identity profitphil gave, checksum included.
+TEST(TestQPool, DevWalletIsTheGivenIdentity)
+{
+    CHAR16 w[61];
+    getIdentity(DEV_WALLET.m256i_u8, w, false);
+    char c[61];
+    for (int i = 0; i < 61; ++i) c[i] = (char)w[i];
+    EXPECT_STREQ(c, "BOZZATALHMJDPFHPLHSMAQDFJOXCLTTURQCGPMMNYDPIGJHSPMFYJAJEMEED");
+}
+
+// The QDOGE cut is never burned as QU: it waits in qdogeBuyPot while there is no pool or the pot is under
+// 10x QSWAP's fee, and the whole pot is swapped (then the QDOGE burned) once it can buy, even in an epoch
+// with no new revenue.
+TEST(TestQPool, QdogePotWaitsUntilItCanBuyAndIsNeverBurnedAsQu)
+{
+    ContractTestingQPool t;
+    uint64 pid = t.poolWith6040();
+    uint64 hid = t.fabricateHolding(pid, 1000000);
+    const uint64 rev = t.getStats().pendingRevenue;                        // pool fee and join fees
+    t.endEpoch();
+    const uint64 pot0 = t.getState()->qdogeBuyPot;
+    EXPECT_EQ(pot0, rev / 10);                                             // no QDOGE pool yet: kept
+    ASSERT_GE(pot0, 10 * (uint64)QPOOL_QSWAP_SELL_FEE);
+    EXPECT_EQ(t.getState()->totalQdogeSpent, 0ULL);
+    // Everything else was paid out or burned; the QDOGE part was not burned.
+    EXPECT_EQ(t.getStats().totalBurned, rev - t.getStats().totalDistributedToShareholders
+        - t.getState()->totalQtreatDeposited - t.getState()->totalQpayhubDeposited - t.getState()->qpayBuyPot
+        - t.getStats().totalDevPaid - pot0);
+
+    issueAndGive(QDOGE_ISSUER, "QDOGE", 1000000000LL, QSWAP_CONTRACT_INDEX, QDOGE_ISSUER, 0);
+    const Asset qdoge{ QDOGE_ISSUER, QPOOL_QDOGE_ASSET_NAME };
+    ASSERT_EQ(assetNameOf("QDOGE"), QPOOL_QDOGE_ASSET_NAME);
+    t.qswapPool(QDOGE_ISSUER, qdoge, 100000000LL, 100000000LL);
+    // The END_EPOCH that first sees the pool only reads it; nothing is bought.
+    t.endEpochAndNext();
+    EXPECT_EQ(t.getState()->qdogeBuyPot, pot0);
+    EXPECT_EQ(t.getState()->qdogeRefQu, 100000000ULL);
+
+    // No new revenue this epoch; the carried pot still buys, but only 1% of the pool's 100,000,000 QU.
+    const uint64 spend = 100000000ULL / QPOOL_QSWAP_POOL_SHARE_DIV;
+    ASSERT_GT(pot0, spend);
+    const sint64 quote = t.qswapQuoteQuIn(qdoge, (sint64)spend - QSWAP_ADDITIONAL_FEE);
+    ASSERT_GT(quote, 0);
+    const sint64 bal0 = getBalance(QPOOL_ID);
+    const uint64 burned0 = t.getStats().totalBurned;
+    t.endEpoch();
+    EXPECT_EQ(t.getState()->qdogeBuyPot, pot0 - spend);                    // the rest waits
+    EXPECT_EQ(t.getState()->totalQdogeSpent, spend);
+    EXPECT_EQ(t.getState()->totalQdogeBought, (uint64)quote);
+    EXPECT_EQ(t.getState()->totalQdogeBurned, (uint64)quote);
+    EXPECT_EQ(t.getState()->qdogeUnburned, 0ULL);
+    EXPECT_EQ(getBalance(QPOOL_ID), bal0 - (sint64)spend);
+    EXPECT_EQ(t.getStats().totalBurned, burned0);                          // no QU burned
+
+    // The next epoch buys the next slice.
+    ++system.epoch;
+    t.endEpoch();
+    EXPECT_GT(t.getState()->totalQdogeSpent, spend);
+    EXPECT_LT(t.getState()->qdogeBuyPot, pot0 - spend);
+}
+
+// A shallow QDOGE pool gets nothing even once it is the reference: 1% of its 5,000,000 QU is under 10x
+// QSWAP's fee, so the pot waits and nothing is swapped.
+TEST(TestQPool, ShallowQdogePoolCannotTakeThePot)
+{
+    ContractTestingQPool t;
+    uint64 pid = t.poolWith6040();
+    t.fabricateHolding(pid, 1000000);
+    t.endEpoch();
+    const uint64 pot0 = t.getState()->qdogeBuyPot;
+    ASSERT_GT(pot0, 1000000ULL);
+
+    issueAndGive(QDOGE_ISSUER, "QDOGE", 1000000000LL, QSWAP_CONTRACT_INDEX, QDOGE_ISSUER, 0);
+    const Asset qdoge{ QDOGE_ISSUER, QPOOL_QDOGE_ASSET_NAME };
+    t.qswapPool(QDOGE_ISSUER, qdoge, 1000LL, 5000000LL);                   // QDOGE priced at 5,000 QU
+    const sint64 bal0 = getBalance(QPOOL_ID);
+    t.endEpochAndNext();                                                   // read as the reference
+    t.endEpoch();
+    EXPECT_EQ(t.getState()->qdogeBuyPot, pot0);
+    EXPECT_EQ(t.getState()->totalQdogeSpent, 0ULL);
+    EXPECT_EQ(getBalance(QPOOL_ID), bal0);
 }
 
 // ======================== IPO accounting ========================
@@ -1942,8 +2084,8 @@ TEST(TestQPool, OffersHaveAMinimumParcel)
     EXPECT_EQ(t.offerPosition(ALICE, hid, 600000, 1000), QPOOL_OK);
 }
 
-// #4: CreatePool's QPAY payment is the mainnet QPAY token, not a look-alike from another issuer.
-TEST(TestQPool, CreatePoolInQpayNeedsTheRealQpayIssuer)
+// CreatePool is paid in QU only: QPAY under QPOOL's management is not taken in place of the fee.
+TEST(TestQPool, CreatePoolIsPaidInQuOnly)
 {
     ContractTestingQPool t;
     const id QPAY_ISSUER = ID(
@@ -1951,18 +2093,12 @@ TEST(TestQPool, CreatePoolInQpayNeedsTheRealQpayIssuer)
         _E, _V, _J, _X, _G, _Z, _A, _V, _S, _H, _A, _B, _A, _Z, _D, _D,
         _B, _D, _I, _H, _T, _E, _B, _O, _P, _C, _O, _G, _H, _R, _G, _B,
         _C, _Y, _C, _U, _Z, _O, _H, _C);
-
-    // A look-alike QPAY is not accepted.
-    issueAndGive(OUTSIDER, "QPAY", 1000000, QPOOL_CONTRACT_INDEX, ALICE, 1000000);
-    EXPECT_EQ(t.createPool(ALICE, POOL_NAME, 0, 0).returnCode, QPOOL_ERR_INSUFFICIENT_FEE);
-
-    // The real one is taken and burned.
     issueAndGive(QPAY_ISSUER, "QPAY", 1000000, QPOOL_CONTRACT_INDEX, CREATOR, 1000000);
     Asset qpay{ QPAY_ISSUER, assetNameOf("QPAY") };
-    EXPECT_EQ(t.createPool(CREATOR, POOL_NAME, 0, 0).returnCode, QPOOL_OK);
-    EXPECT_EQ(numberOfShares(qpay, AssetOwnershipSelect::byOwner(CREATOR), AssetPossessionSelect::byPossessor(CREATOR)),
-        (long long)(1000000 - QPOOL_CREATE_POOL_FEE_QPAY));
-    EXPECT_EQ(t.getState()->totalQpayBurned, QPOOL_CREATE_POOL_FEE_QPAY);
+    EXPECT_EQ(t.createPool(CREATOR, POOL_NAME, 0, 0).returnCode, QPOOL_ERR_INSUFFICIENT_FEE);
+    EXPECT_EQ(numberOfShares(qpay, AssetOwnershipSelect::byOwner(CREATOR), AssetPossessionSelect::byPossessor(CREATOR)), 1000000);
+    EXPECT_EQ(t.getState()->totalQpayBurned, 0ULL);
+    EXPECT_EQ(t.getState()->poolCount, 0ULL);
 }
 
 // L1: QPUMP (index 31, below QPOOL) is in the embedded name table, so its shares need no pairing.
@@ -2136,50 +2272,167 @@ TEST(TestQPool, QxLimitSellRestsThenCancelAsk)
 
 // ======================== End to end: QPAY buy-and-burn ========================
 
-// The 10% QPAY pot buys QPAY on QX level by level, from the lowest ask, never above QPOOL_QPAY_MAX_PRICE, and
-// burns what it bought. Anyone may call it. The pot pays exactly what left QPOOL's balance.
-TEST(TestQPool, BuyAndBurnQpayBuysCheapestLevelsAndBurns)
+static id qpayIssuer()
+{
+    id issuer;
+    getPublicKeyFromIdentity((const unsigned char*)"QPAYNOWSWZMGHFEAEVJXGZAVSHABAZDDBDIHTEBOPCOGHRGBCYCUZOHCVLXG", issuer.m256i_u8);
+    return issuer;
+}
+
+// The 10% QPAY pot waits while there is no QPAY pool on QSWAP. Once there is one, END_EPOCH buys at the pool's
+// price for at most 1% of its QU reserve per epoch, burns the QPAY, and the rest of the pot waits. No QU is burned.
+TEST(TestQPool, QpayPotBuysOnQswapAndBurns)
 {
     ContractTestingQPool t;
     EXPECT_EQ(t.createPool(CREATOR, POOL_NAME, 0).returnCode, QPOOL_OK);   // 25,000,000 revenue
     t.endEpoch();
-    const uint64 pot = t.getState()->qpayBuyPot;
-    ASSERT_EQ(pot, 2500000ULL);                                           // its 10%
+    const uint64 pot0 = t.getState()->qpayBuyPot;
+    ASSERT_EQ(pot0, 2500000ULL);                                           // its 10%, kept: no pool yet
+    EXPECT_EQ(t.getState()->totalQpaySpent, 0ULL);
 
-    id qpayIssuer;
-    getPublicKeyFromIdentity((const unsigned char*)"QPAYNOWSWZMGHFEAEVJXGZAVSHABAZDDBDIHTEBOPCOGHRGBCYCUZOHCVLXG",
-        qpayIssuer.m256i_u8);
-    issueAndGive(qpayIssuer, "QPAY", 1000000, QX_CONTRACT_INDEX, DAVE, 1000000);
-    const Asset qpay{ qpayIssuer, QPOOL_QPAY_ASSET_NAME };
+    const Asset qpay{ qpayIssuer(), QPOOL_QPAY_ASSET_NAME };
     ASSERT_EQ(assetNameOf("QPAY"), QPOOL_QPAY_ASSET_NAME);
-    ASSERT_EQ(t.qxAsk(DAVE, qpay, 50, 1000), 1000);
-    ASSERT_EQ(t.qxAsk(DAVE, qpay, 60, 2000), 2000);
-    ASSERT_EQ(t.qxAsk(DAVE, qpay, (sint64)QPOOL_QPAY_MAX_PRICE + 1, 500), 500);   // above the ceiling: never bought
-    // Another ask at the same price adds to the 50 level.
-    ASSERT_EQ(t.qxAsk(DAVE, qpay, 50, 300), 300);
+    issueAndGive(qpay.issuer, "QPAY", 1000000000LL, QSWAP_CONTRACT_INDEX, qpay.issuer, 0);
+    t.qswapPool(qpay.issuer, qpay, 100000000LL, 100000000LL);
+    t.endEpochAndNext();                                                   // first sight of the pool: read only
+    EXPECT_EQ(t.getState()->qpayBuyPot, pot0);
 
-    sint64 bal0 = getBalance(QPOOL_ID);
-    auto r = t.buyAndBurnQpay(OUTSIDER, 0);
-    EXPECT_EQ(r.returnCode, QPOOL_OK);
-    EXPECT_EQ(r.bought, 3300ULL);
-    EXPECT_EQ(r.spent, 1300ULL * 50 + 2000ULL * 60);                     // 185,000
-    EXPECT_EQ(r.burned, 3300ULL);
-    EXPECT_EQ(r.unburned, 0ULL);
-    const uint64 left = (uint64)(bal0 - getBalance(QPOOL_ID));             // purchases + QX's hand-over fee
-    EXPECT_GE(left, 185000ULL);
-    EXPECT_LE(left, 185000ULL + (uint64)QPOOL_QX_TRANSFER_FEE);
-    EXPECT_EQ(r.potLeft, pot - left);
-    EXPECT_EQ(t.getState()->qpayBuyPot, pot - left);
-    EXPECT_EQ(t.getState()->totalQpayBurned, 3300ULL);
-    // Burned for real: QPOOL holds none, and the supply outside it went down by what was bought.
+    const uint64 spend = 100000000ULL / QPOOL_QSWAP_POOL_SHARE_DIV;     // 1,000,000
+    const sint64 quote = t.qswapQuoteQuIn(qpay, (sint64)spend - QSWAP_ADDITIONAL_FEE);
+    ASSERT_GT(quote, 0);
+    const sint64 bal0 = getBalance(QPOOL_ID);
+    const uint64 burned0 = t.getStats().totalBurned;
+    t.endEpoch();
+    EXPECT_EQ(t.getState()->qpayBuyPot, pot0 - spend);
+    EXPECT_EQ(t.getState()->totalQpaySpent, spend);
+    EXPECT_EQ(t.getStats().totalQpayBought, (uint64)quote);
+    EXPECT_EQ(t.getState()->totalQpayBurned, (uint64)quote);
+    EXPECT_EQ(t.getState()->qpayUnburned, 0ULL);
+    EXPECT_EQ(getBalance(QPOOL_ID), bal0 - (sint64)spend);
+    EXPECT_EQ(t.getStats().totalBurned, burned0);
+    // Burned for real: QPOOL holds no QPAY.
     EXPECT_EQ(numberOfShares(qpay, AssetOwnershipSelect::byOwner(QPOOL_ID), AssetPossessionSelect::byPossessor(QPOOL_ID)), 0);
-    EXPECT_EQ(numberOfShares(qpay, AssetOwnershipSelect::byOwner(DAVE), AssetPossessionSelect::byPossessor(DAVE)),
-              1000000 - 3300);
 
-    // Only the ask above the ceiling is left: nothing to buy, and nothing is charged to the pot.
-    auto r2 = t.buyAndBurnQpay(OUTSIDER, 0);
-    EXPECT_EQ(r2.returnCode, QPOOL_ERR_NOTHING_TO_BUY);
-    EXPECT_EQ(t.getState()->qpayBuyPot, pot - left);
+    // The next epoch buys the next slice.
+    ++system.epoch;
+    t.endEpoch();
+    EXPECT_GT(t.getState()->totalQpaySpent, spend);
+    EXPECT_LT(t.getState()->qpayBuyPot, pot0 - spend);
+}
+
+// With both pools live, QDOGE and QPAY each buy their own slice from their own pot in the same END_EPOCH,
+// and QPOOL's balance goes down by exactly the two spends.
+TEST(TestQPool, QdogeAndQpayPotsBuyFromTheirOwnPots)
+{
+    ContractTestingQPool t;
+    EXPECT_EQ(t.createPool(CREATOR, POOL_NAME, 0).returnCode, QPOOL_OK);
+    t.endEpoch();
+    const uint64 qpayPot0 = t.getState()->qpayBuyPot;
+    const uint64 qdogePot0 = t.getState()->qdogeBuyPot;
+    ASSERT_EQ(qpayPot0, 2500000ULL);
+    ASSERT_EQ(qdogePot0, 2500000ULL);
+
+    const Asset qpay{ qpayIssuer(), QPOOL_QPAY_ASSET_NAME };
+    issueAndGive(qpay.issuer, "QPAY", 1000000000LL, QSWAP_CONTRACT_INDEX, qpay.issuer, 0);
+    t.qswapPool(qpay.issuer, qpay, 100000000LL, 100000000LL);              // 1% = 1,000,000
+    const Asset qdoge{ QDOGE_ISSUER, QPOOL_QDOGE_ASSET_NAME };
+    issueAndGive(QDOGE_ISSUER, "QDOGE", 1000000000LL, QSWAP_CONTRACT_INDEX, QDOGE_ISSUER, 0);
+    t.qswapPool(QDOGE_ISSUER, qdoge, 100000000LL, 200000000LL);            // 1% = 2,000,000
+    t.endEpochAndNext();
+
+    const sint64 bal0 = getBalance(QPOOL_ID);
+    t.endEpoch();
+    EXPECT_EQ(t.getState()->qpayBuyPot, qpayPot0 - 1000000ULL);
+    EXPECT_EQ(t.getState()->qdogeBuyPot, qdogePot0 - 2000000ULL);
+    EXPECT_EQ(getBalance(QPOOL_ID), bal0 - 3000000);
+    EXPECT_GT(t.getState()->totalQpayBurned, 0ULL);
+    EXPECT_GT(t.getState()->totalQdogeBurned, 0ULL);
+}
+
+// A shallow QPAY pool gets nothing even once it is the reference: 1% of its 5,000,000 QU is under 10x
+// QSWAP's fee, so the pot waits.
+TEST(TestQPool, ShallowQpayPoolCannotTakeThePot)
+{
+    ContractTestingQPool t;
+    EXPECT_EQ(t.createPool(CREATOR, POOL_NAME, 0).returnCode, QPOOL_OK);
+    t.endEpoch();
+    const uint64 pot0 = t.getState()->qpayBuyPot;
+    const Asset qpay{ qpayIssuer(), QPOOL_QPAY_ASSET_NAME };
+    issueAndGive(qpay.issuer, "QPAY", 1000000000LL, QSWAP_CONTRACT_INDEX, qpay.issuer, 0);
+    t.qswapPool(qpay.issuer, qpay, 1000LL, 5000000LL);                    // QPAY priced at 5,000 QU
+    const sint64 bal0 = getBalance(QPOOL_ID);
+    t.endEpochAndNext();
+    t.endEpoch();
+    EXPECT_EQ(t.getState()->qpayBuyPot, pot0);
+    EXPECT_EQ(t.getState()->totalQpaySpent, 0ULL);
+    EXPECT_EQ(getBalance(QPOOL_ID), bal0);
+}
+
+// The audit's attack: in an epoch's last tick a seller opens the QPAY pool with a few QPAY and 100x the pot
+// in QU (QPAY at ~833,000 QU), so 1% of the reserve covers the whole pot, then pulls the liquidity next
+// tick. A pool with no reading from an earlier END_EPOCH is never bought from.
+TEST(TestQPool, FreshQpayPoolAtAnyPriceCannotTakeThePot)
+{
+    ContractTestingQPool t;
+    EXPECT_EQ(t.createPool(CREATOR, POOL_NAME, 0).returnCode, QPOOL_OK);
+    t.endEpochAndNext();
+    const uint64 pot0 = t.getState()->qpayBuyPot;
+    ASSERT_EQ(pot0, 2500000ULL);
+    const Asset qpay{ qpayIssuer(), QPOOL_QPAY_ASSET_NAME };
+    issueAndGive(qpay.issuer, "QPAY", 1000000000LL, QSWAP_CONTRACT_INDEX, qpay.issuer, 0);
+    t.qswapPool(qpay.issuer, qpay, 300LL, 250000000LL);
+    const sint64 bal0 = getBalance(QPOOL_ID);
+    t.endEpoch();
+    EXPECT_EQ(t.getState()->totalQpaySpent, 0ULL);
+    EXPECT_EQ(t.getState()->qpayBuyPot, pot0);
+    EXPECT_EQ(getBalance(QPOOL_ID), bal0);
+}
+
+// A last-tick pump of a pool that was fair at the previous END_EPOCH: the cap stays 1% of the reference
+// reserve, and the pumped price returns far under 90% of what the reference gives, so nothing is swapped.
+TEST(TestQPool, LastTickPumpCannotLiftTheCapOrThePrice)
+{
+    ContractTestingQPool t;
+    EXPECT_EQ(t.createPool(CREATOR, POOL_NAME, 0).returnCode, QPOOL_OK);
+    const Asset qpay{ qpayIssuer(), QPOOL_QPAY_ASSET_NAME };
+    issueAndGive(qpay.issuer, "QPAY", 1000000000LL, QSWAP_CONTRACT_INDEX, qpay.issuer, 0);
+    t.qswapPool(qpay.issuer, qpay, 100000000LL, 100000000LL);
+    t.endEpochAndNext();                                                   // pot 2,500,000; reference 100M/100M
+    const uint64 pot0 = t.getState()->qpayBuyPot;
+    ASSERT_EQ(pot0, 2500000ULL);
+    ASSERT_EQ(t.getState()->qpayRefQu, 100000000ULL);
+
+    t.qswapSwapQuIn(DAVE, qpay, 300000000LL);                              // QU reserve 4x, price ~16x
+    const sint64 bal0 = getBalance(QPOOL_ID);
+    t.endEpoch();
+    EXPECT_EQ(t.getState()->totalQpaySpent, 0ULL);
+    EXPECT_EQ(t.getState()->qpayBuyPot, pot0);
+    EXPECT_EQ(getBalance(QPOOL_ID), bal0);
+}
+
+// A full source table (QPOOL_SOURCE_SOFT_CAP ledgers, which deposits of cheap self-issued tokens could fill)
+// must not stop the burn: QPOOL's own shares handed over by QSWAP need no ledger.
+TEST(TestQPool, FullSourceTableDoesNotStopTheBurn)
+{
+    ContractTestingQPool t;
+    EXPECT_EQ(t.createPool(CREATOR, POOL_NAME, 0).returnCode, QPOOL_OK);
+    const Asset qpay{ qpayIssuer(), QPOOL_QPAY_ASSET_NAME };
+    issueAndGive(qpay.issuer, "QPAY", 1000000000LL, QSWAP_CONTRACT_INDEX, qpay.issuer, 0);
+    t.qswapPool(qpay.issuer, qpay, 100000000LL, 100000000LL);
+    t.endEpochAndNext();
+
+    alignas(QPOOL::SourceLedger) static unsigned char zero[sizeof(QPOOL::SourceLedger)] = {};
+    const QPOOL::SourceLedger& led = *reinterpret_cast<const QPOOL::SourceLedger*>(zero);
+    for (uint64 i = 0; t.getState()->sources.population() < QPOOL_SOURCE_SOFT_CAP; ++i)
+    {
+        QPOOL::SourceKey k{ OUTSIDER, QPOOL_SOURCE_TOKEN, 1000000 + i };
+        t.getState()->sources.set(k, led);
+    }
+    t.endEpoch();
+    EXPECT_GT(t.getState()->totalQpayBought, 0ULL);
+    EXPECT_EQ(t.getState()->totalQpayBurned, t.getState()->totalQpayBought);
+    EXPECT_EQ(t.getState()->qpayUnburned, 0ULL);
+    EXPECT_EQ(numberOfShares(qpay, AssetOwnershipSelect::byOwner(QPOOL_ID), AssetPossessionSelect::byPossessor(QPOOL_ID)), 0);
 }
 
 // ======================== End to end: one token held by ten pools ========================
@@ -2473,7 +2726,7 @@ TEST(TestQPool, IpoMinimumBidExecuteRefusals)
     EXPECT_EQ(getBalance(QPOOL_ID), qpoolBefore);                 // net of the burned action fee: nothing moved
     EXPECT_EQ(t.getState()->holdingCount, holdingsBefore);
     // FAILED like an unfunded buy: the YES voters' locks go, and the proposer may propose again.
-    EXPECT_EQ(t.getState()->proposals.get(pr.proposalId).status, QPOOL_PROP_FAILED);
+    EXPECT_EQ(t.getState()->poolProposals.get(pr.proposalId).status, QPOOL_PROP_FAILED);
     EXPECT_EQ(t.ipoTargetOf(target).ipoContractIndex, 0ULL);      // no row opened
     EXPECT_EQ(t.getMember(pid, ALICE).uncommitted, aliceBefore);
     EXPECT_EQ(t.getMember(pid, BOB).uncommitted, bobBefore);
@@ -2706,4 +2959,198 @@ TEST(TestQPool, ClaimPayoutForFreesRetiredHoldingAndPaysTheOwner)
 
     // Nothing left to close.
     EXPECT_EQ(t.claimPayoutFor(OUTSIDER, BOB, hid).returnCode, QPOOL_ERR_NOT_FOUND);
+}
+
+// ======================== Shareholder votes on settings ========================
+
+static void giveQpoolShares(const std::vector<std::pair<m256i, unsigned int>>& owners)
+{
+    std::vector<std::pair<m256i, unsigned int>> copy = owners;
+    issueContractShares(QPOOL_CONTRACT_INDEX, copy);
+}
+
+TEST(TestQPool, VotableReserveTargetStartsAtTheAgreedValue)
+{
+    ContractTestingQPool t;
+    EXPECT_EQ(t.getStats().feeReserveTarget, 10000000LL);
+}
+
+// Only holders of QPOOL shares can propose, only the reserve target, only values in range. The fee is burned into the
+// reserve; a refused proposal gets everything back.
+TEST(TestQPool, SettingProposalsAreCheckedAndTheFeeGoesToTheReserve)
+{
+    ContractTestingQPool t;
+    giveQpoolShares({ { ALICE, 451 }, { BOB, 225 } });
+    increaseEnergy(ALICE, 10 * QPOOL_SHAREHOLDER_PROPOSAL_FEE);
+    increaseEnergy(OUTSIDER, 10 * QPOOL_SHAREHOLDER_PROPOSAL_FEE);
+    const sint64 reserve0 = getContractFeeReserve(QPOOL_CONTRACT_INDEX);
+
+    const sint64 outsider0 = getBalance(OUTSIDER);
+    EXPECT_EQ(t.proposeSetting(OUTSIDER, 0, 20000000), INVALID_PROPOSAL_INDEX);   // no shares
+    EXPECT_EQ(getBalance(OUTSIDER), outsider0);
+
+    const sint64 alice0 = getBalance(ALICE);
+    EXPECT_EQ(t.proposeSetting(ALICE, 1, 20000000), INVALID_PROPOSAL_INDEX);      // not a votable setting
+    EXPECT_EQ(t.proposeSetting(ALICE, 0, -1), INVALID_PROPOSAL_INDEX);            // negative
+    EXPECT_EQ(t.proposeSetting(ALICE, 0, 20000000, QPOOL_SHAREHOLDER_PROPOSAL_FEE - 1), INVALID_PROPOSAL_INDEX); // fee short
+    EXPECT_EQ(getBalance(ALICE), alice0);
+    EXPECT_EQ(getContractFeeReserve(QPOOL_CONTRACT_INDEX), reserve0);
+
+    // Overpaying: the fee is burned, the rest comes back.
+    EXPECT_NE(t.proposeSetting(ALICE, 0, 20000000, QPOOL_SHAREHOLDER_PROPOSAL_FEE + 777), INVALID_PROPOSAL_INDEX);
+    EXPECT_EQ(getBalance(ALICE), alice0 - QPOOL_SHAREHOLDER_PROPOSAL_FEE);
+    EXPECT_EQ(getContractFeeReserve(QPOOL_CONTRACT_INDEX), reserve0 + QPOOL_SHAREHOLDER_PROPOSAL_FEE);
+}
+
+// Without a quorum (451 of 676 votes) the target stays; with it, it changes at the END_EPOCH that closes
+// the vote, and that END_EPOCH's refill already uses it.
+TEST(TestQPool, ShareholdersVoteANewReserveTargetAndTheRefillUsesIt)
+{
+    ContractTestingQPool t;
+    giveQpoolShares({ { ALICE, 451 }, { BOB, 225 } });
+    increaseEnergy(BOB, QPOOL_SHAREHOLDER_PROPOSAL_FEE);
+    increaseEnergy(ALICE, QPOOL_SHAREHOLDER_PROPOSAL_FEE);
+
+    // 225 yes votes: no quorum, nothing changes.
+    uint16 p1 = t.proposeSetting(BOB, 0, 20000000);
+    ASSERT_NE(p1, INVALID_PROPOSAL_INDEX);
+    EXPECT_TRUE(t.voteSetting(BOB, p1, 1));
+    t.endEpoch();
+    EXPECT_EQ(t.getStats().feeReserveTarget, QPOOL_FEE_RESERVE_TARGET);
+
+    // Next epoch: 451 yes votes. Not applied before the epoch ends.
+    ++system.epoch;
+    uint16 p2 = t.proposeSetting(ALICE, 0, 20000000);
+    ASSERT_NE(p2, INVALID_PROPOSAL_INDEX);
+    EXPECT_TRUE(t.voteSetting(ALICE, p2, 1));
+    EXPECT_EQ(t.getStats().feeReserveTarget, QPOOL_FEE_RESERVE_TARGET);
+
+    // 25,000,000 revenue: shareholders 7,500,000. Reserve 15,000,000 is fine for the old 10m target but misses
+    // 5,000,000 below the new 20m one, so the shareholders get 2,500,000 -> 3,698 x 676 = 2,499,848.
+    EXPECT_EQ(t.createPool(CREATOR, POOL_NAME, 0).returnCode, QPOOL_OK);
+    setContractFeeReserve(QPOOL_CONTRACT_INDEX, 15000000);
+    const uint64 paid0 = t.getStats().totalDistributedToShareholders;
+    t.endEpoch();
+    EXPECT_EQ(t.getStats().feeReserveTarget, 20000000LL);
+    EXPECT_EQ(t.getStats().totalDistributedToShareholders - paid0, 2499848ULL);
+}
+
+// A "no" majority leaves the setting as it is.
+TEST(TestQPool, ANoMajorityKeepsTheSetting)
+{
+    ContractTestingQPool t;
+    giveQpoolShares({ { ALICE, 451 }, { BOB, 225 } });
+    increaseEnergy(BOB, QPOOL_SHAREHOLDER_PROPOSAL_FEE);
+    uint16 p = t.proposeSetting(BOB, 0, QPOOL_VOTE_RESERVE_MIN);
+    ASSERT_NE(p, INVALID_PROPOSAL_INDEX);
+    EXPECT_TRUE(t.voteSetting(BOB, p, 1));
+    EXPECT_TRUE(t.voteSetting(ALICE, p, 0));
+    t.endEpoch();
+    EXPECT_EQ(t.getStats().feeReserveTarget, QPOOL_FEE_RESERVE_TARGET);
+}
+
+// ======================== qpi.payDividend (#1111) ========================
+
+// A contract's qpi.payDividend() names the token, so it reaches that token's holders even when the
+// payer's plain transfers would be ambiguous (here: TOKEN_ISSUER's two tracked tokens). A label for a
+// token QPOOL doesn't hold is revenue, like any other unmatched contract payment.
+TEST(TestQPool, ContractPayDividendIsCreditedToTheTokenItNames)
+{
+    ContractTestingQPool t;
+    t.initTestExC();
+    auto c = t.createPool(CREATOR, POOL_NAME, 0);
+    issueAndGive(TOKEN_ISSUER, "TOKA", 1000000, QPOOL_CONTRACT_INDEX, CREATOR, 1000000);
+    issueAndGive(TOKEN_ISSUER, "TOKB", 1000000, QPOOL_CONTRACT_INDEX, CREATOR, 1000000);
+    issueAndGive(TOKEN_ISSUER, "NOPE", 1000000, QPOOL_CONTRACT_INDEX, CREATOR, 1000000);
+    Asset tokA{ TOKEN_ISSUER, assetNameOf("TOKA") };
+    Asset tokB{ TOKEN_ISSUER, assetNameOf("TOKB") };
+    auto dA = t.depositAsset(CREATOR, c.poolId, tokA, 1000, 1000);
+    auto dB = t.depositAsset(CREATOR, c.poolId, tokB, 10, 10);
+    ASSERT_EQ(dA.returnCode, QPOOL_OK);
+    ASSERT_EQ(dB.returnCode, QPOOL_OK);
+
+    // Paid by a contract that is neither issuer nor declared payer: the label alone picks the ledger.
+    sint64 qpool0 = getBalance(QPOOL_ID);
+    EXPECT_GE(t.contractPayDividend(tokB, 100000), 0);
+    EXPECT_EQ(getBalance(QPOOL_ID) - qpool0, 100000);
+    EXPECT_EQ(t.getHolding(dB.holdingId).totalPayouts, 99000ULL);    // less the 1% management fee
+    EXPECT_EQ(t.getHolding(dA.holdingId).totalPayouts, 0ULL);
+
+    EXPECT_GE(t.contractPayDividend(tokA, 50000), 0);
+    EXPECT_EQ(t.getHolding(dA.holdingId).totalPayouts, 49500ULL);
+    EXPECT_EQ(t.getHolding(dB.holdingId).totalPayouts, 99000ULL);
+
+    // Same name, another issuer: not TOKA's ledger.
+    issueAndGive(OUTSIDER, "TOKA", 1000, QPOOL_CONTRACT_INDEX, OUTSIDER, 1000);
+    uint64 revenue0 = t.getStats().pendingRevenue;
+    EXPECT_GE(t.contractPayDividend(Asset{ OUTSIDER, assetNameOf("TOKA") }, 20000), 0);
+    EXPECT_EQ(t.getHolding(dA.holdingId).totalPayouts, 49500ULL);
+    EXPECT_EQ(t.getStats().pendingRevenue, revenue0 + 20000ULL);
+
+    // An issued token QPOOL doesn't hold: revenue.
+    EXPECT_GE(t.contractPayDividend(Asset{ TOKEN_ISSUER, assetNameOf("NOPE") }, 30000), 0);
+    EXPECT_EQ(t.getStats().pendingRevenue, revenue0 + 50000ULL);
+    EXPECT_EQ(t.getHolding(dA.holdingId).totalPayouts, 49500ULL);
+    EXPECT_EQ(t.getHolding(dB.holdingId).totalPayouts, 99000ULL);
+}
+
+// The label follows the token's accepted payer, as PayDividend does: the ledger lives under that payer.
+TEST(TestQPool, ContractPayDividendFindsTheLedgerOfADeclaredPayer)
+{
+    ContractTestingQPool t;
+    t.initTestExC();
+    auto c = t.createPool(CREATOR, POOL_NAME, 0);
+    issueAndGive(TOKEN_ISSUER, "TOKA", 1000000, QPOOL_CONTRACT_INDEX, CREATOR, 1000000);
+    Asset tokA{ TOKEN_ISSUER, assetNameOf("TOKA") };
+    ASSERT_EQ(t.registerDividendPayer(TOKEN_ISSUER, tokA, CAROL), QPOOL_OK);
+    ASSERT_EQ(t.registerDividendPayer(CAROL, tokA, CAROL), QPOOL_OK);
+    auto dA = t.depositAsset(CREATOR, c.poolId, tokA, 1000, 1000);
+    ASSERT_EQ(dA.returnCode, QPOOL_OK);
+
+    EXPECT_GE(t.contractPayDividend(tokA, 100000), 0);
+    EXPECT_EQ(t.getHolding(dA.holdingId).totalPayouts, 99000ULL);
+}
+
+// Proposals outside the votable range are refused (and refunded): a majority can't vote the reserve
+// target to nothing.
+TEST(TestQPool, SettingProposalsOutsideTheRangesAreRefused)
+{
+    ContractTestingQPool t;
+    giveQpoolShares({ { ALICE, 676 } });
+    increaseEnergy(ALICE, 10 * QPOOL_SHAREHOLDER_PROPOSAL_FEE);
+    const sint64 alice0 = getBalance(ALICE);
+    EXPECT_EQ(t.proposeSetting(ALICE, 0, QPOOL_VOTE_RESERVE_MIN - 1), INVALID_PROPOSAL_INDEX);
+    EXPECT_EQ(t.proposeSetting(ALICE, 0, QPOOL_VOTE_RESERVE_MAX + 1), INVALID_PROPOSAL_INDEX);
+    EXPECT_EQ(getBalance(ALICE), alice0);
+    // The edges are allowed.
+    EXPECT_NE(t.proposeSetting(ALICE, 0, QPOOL_VOTE_RESERVE_MAX), INVALID_PROPOSAL_INDEX);
+    EXPECT_NE(t.proposeSetting(ALICE, 0, QPOOL_VOTE_RESERVE_MIN), INVALID_PROPOSAL_INDEX);
+}
+
+// Voting is free, so a non-voter is refused before QPOOL's state is touched; QU sent along comes back.
+TEST(TestQPool, NonShareholderVoteDoesNotTouchState)
+{
+    ContractTestingQPool t;
+    giveQpoolShares({ { ALICE, 676 } });
+    increaseEnergy(ALICE, QPOOL_SHAREHOLDER_PROPOSAL_FEE);
+    uint16 p = t.proposeSetting(ALICE, 0, 20000000);
+    ASSERT_NE(p, INVALID_PROPOSAL_INDEX);
+
+    contractStateChangeFlags[QPOOL_CONTRACT_INDEX >> 6] &= ~(1ULL << (QPOOL_CONTRACT_INDEX & 63));
+    EXPECT_FALSE(t.voteSetting(OUTSIDER, p, 1));
+    EXPECT_EQ(contractStateChangeFlags[QPOOL_CONTRACT_INDEX >> 6] & (1ULL << (QPOOL_CONTRACT_INDEX & 63)), 0ULL);
+    EXPECT_TRUE(t.voteSetting(ALICE, p, 1));
+}
+
+// A negative reserve is refilled by its full gap to the target, not just by the target.
+TEST(TestQPool, NegativeReserveIsRefilledByTheWholeGap)
+{
+    ContractTestingQPool t;
+    EXPECT_EQ(t.createPool(CREATOR, POOL_NAME, 0).returnCode, QPOOL_OK);
+    EXPECT_EQ(t.createPool(ALICE, POOL_NAME + 1, 0).returnCode, QPOOL_OK);
+    // 50,000,000 revenue: shareholders' 15,000,000 is below the 30,000,000 gap, so none of it is paid.
+    setContractFeeReserve(QPOOL_CONTRACT_INDEX, -20000000);
+    t.endEpoch();
+    EXPECT_EQ(t.getStats().totalDistributedToShareholders, 0ULL);
+    EXPECT_EQ(getContractFeeReserve(QPOOL_CONTRACT_INDEX), -20000000 + (sint64)t.getStats().totalBurned);
 }
