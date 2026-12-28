@@ -18,12 +18,19 @@ TEST(TestAntColonyStore, RequiresAvx512)
 // The node's are too large for a test machine, need reduction
 #define ANT_MAX_NODES_PER_EPOCH ANT_MAX_NODES_PER_EPOCH_NODE
 #define ANT_REPLAY_CACHE_SIZE ANT_REPLAY_CACHE_SIZE_NODE
+#define ANT_STORE_EXTENSION_TICK ANT_STORE_EXTENSION_TICK_NODE
+#define ANT_MAX_NODES_BEFORE_EXTENSION ANT_MAX_NODES_BEFORE_EXTENSION_NODE
 #include "../src/public_settings.h"
 #undef ANT_MAX_NODES_PER_EPOCH
 #undef ANT_REPLAY_CACHE_SIZE
+#undef ANT_STORE_EXTENSION_TICK
+#undef ANT_MAX_NODES_BEFORE_EXTENSION
 // Room for more root nodes than the identity map has entries, so a test can fill that map.
 static constexpr unsigned int ANT_MAX_NODES_PER_EPOCH = 1u << 17;
 static constexpr unsigned int ANT_REPLAY_CACHE_SIZE = 1u << 19;
+// Before TEST_PUBLISH_TICK, so only the tests of the extension see the small store.
+static constexpr unsigned int ANT_STORE_EXTENSION_TICK = 99500;
+static constexpr unsigned int ANT_MAX_NODES_BEFORE_EXTENSION = 4;
 
 // The bound colony, not the bare template: these tests check bpp9000's binding as well as the rules.
 #include "../src/mining/ant_colony/ant_colony_bpp9000.h"
@@ -728,6 +735,102 @@ TEST(TestAntColonySnapshot, EmptyColonyWritesTheFullFileSet)
 
     EXPECT_TRUE(colony->loadSnapshot(TEST_EPOCH, NULL, TEST_ROOT_SEED, TEST_THRESHOLD, TEST_INITIAL_TICK));
     EXPECT_EQ(colony->solutionCount(), 0u);
+}
+
+// A snapshot from before the store was extended has the same layout and loads, an unknown version is refused.
+TEST(TestAntColonySnapshot, LoadsTheVersionBeforeTheExtension)
+{
+    AntColonyBpp9000T* colony = freshColony();
+    ASSERT_NE(colony, nullptr) << colonyInitFailure();
+    ASSERT_NE(commitRootChild(colony, makeKey(6), 3800, 0, 1000), ANT_INVALID_INDEX);
+    ASSERT_TRUE(colony->saveSnapshot(TEST_EPOCH, NULL, TEST_INITIAL_TICK));
+
+    const unsigned long long headerBytes = sizeof(AntColonySnapshotMeta) + sizeof(AnchorRing) + sizeof(AntColonyBpp9000T::ExportSet);
+    std::vector<unsigned char> header(headerBytes);
+    ASSERT_EQ(load(ANT_SNAPSHOT_HEADER_FILENAME, headerBytes, header.data()), (long long)headerBytes);
+    AntColonySnapshotMeta meta;
+    copyMem(&meta, header.data(), sizeof(meta));
+    EXPECT_EQ(meta.version, AntColonySnapshotMeta::VERSION);
+
+    meta.version = AntColonySnapshotMeta::VERSION_BEFORE_EXTENSION;
+    copyMem(header.data(), &meta, sizeof(meta));
+    ASSERT_EQ(save(ANT_SNAPSHOT_HEADER_FILENAME, headerBytes, header.data()), (long long)headerBytes);
+    EXPECT_TRUE(colony->loadSnapshot(TEST_EPOCH, NULL, TEST_ROOT_SEED, TEST_THRESHOLD, TEST_INITIAL_TICK));
+    EXPECT_EQ(colony->solutionCount(), 1u);
+
+    meta.version = AntColonySnapshotMeta::VERSION + 1;
+    copyMem(header.data(), &meta, sizeof(meta));
+    ASSERT_EQ(save(ANT_SNAPSHOT_HEADER_FILENAME, headerBytes, header.data()), (long long)headerBytes);
+    EXPECT_FALSE(colony->loadSnapshot(TEST_EPOCH, NULL, TEST_ROOT_SEED, TEST_THRESHOLD, TEST_INITIAL_TICK));
+}
+
+// Fills the store in the last tick before the extension.
+static void fillSmallStore(AntColonyBpp9000T* colony)
+{
+    for (unsigned int i = 0; i < ANT_MAX_NODES_BEFORE_EXTENSION; i++)
+    {
+        ASSERT_NE(commitRootChild(colony, makeKey(50 + i), 3800, i, 1100 + i, ANT_STORE_EXTENSION_TICK - 1), ANT_INVALID_INDEX);
+    }
+}
+
+TEST(TestAntColonyStore, GrowsAtTheExtensionTick)
+{
+    AntColonyBpp9000T* colony = freshColony();
+    ASSERT_NE(colony, nullptr) << colonyInitFailure();
+    fillSmallStore(colony);
+
+    const unsigned int smallStore = ANT_MAX_NODES_BEFORE_EXTENSION;
+    EXPECT_EQ(colony->freeAnnSlotsCount(ANT_STORE_EXTENSION_TICK - 1), 0u);
+    EXPECT_EQ(colony->freeAnnSlotsCount(ANT_STORE_EXTENSION_TICK), ANT_MAX_NODES_PER_EPOCH - smallStore);
+
+    // Full: valid, but not stored.
+    const unsigned long long notStored = colony->stats().acceptedNotStored;
+    EXPECT_EQ(commitRootChild(colony, makeKey(60), 3800, smallStore, 1200, ANT_STORE_EXTENSION_TICK - 1), ANT_INVALID_INDEX);
+    EXPECT_EQ(colony->stats().acceptedNotStored, notStored + 1);
+    EXPECT_EQ(colony->solutionCount(), smallStore);
+
+    // The same solution is stored in the next tick.
+    EXPECT_EQ(commitRootChild(colony, makeKey(60), 3800, 0, 1200, ANT_STORE_EXTENSION_TICK), (long long)smallStore);
+    EXPECT_EQ(colony->stats().acceptedNotStored, notStored + 1);
+}
+
+// A build with the small store misses nodes as soon as it has processed a tick of the extension with a full store.
+TEST(TestAntColonySnapshot, RefusesAnIncompleteTreeOfTheVersionBeforeTheExtension)
+{
+    AntColonyBpp9000T* colony = freshColony();
+    ASSERT_NE(colony, nullptr) << colonyInitFailure();
+
+    // Saves with the given version, then checks and loads it.
+    const auto usable = [colony](unsigned int version)
+    {
+        EXPECT_TRUE(colony->saveSnapshot(TEST_EPOCH, NULL, TEST_INITIAL_TICK));
+        const unsigned long long headerBytes = sizeof(AntColonySnapshotMeta) + sizeof(AnchorRing) + sizeof(AntColonyBpp9000T::ExportSet);
+        std::vector<unsigned char> header(headerBytes);
+        EXPECT_EQ(load(ANT_SNAPSHOT_HEADER_FILENAME, headerBytes, header.data()), (long long)headerBytes);
+        AntColonySnapshotMeta meta;
+        copyMem(&meta, header.data(), sizeof(meta));
+        meta.version = version;
+        copyMem(header.data(), &meta, sizeof(meta));
+        EXPECT_EQ(save(ANT_SNAPSHOT_HEADER_FILENAME, headerBytes, header.data()), (long long)headerBytes);
+        const bool checked = colony->checkSnapshotVersion(TEST_EPOCH, NULL);
+        EXPECT_EQ(colony->loadSnapshot(TEST_EPOCH, NULL, TEST_ROOT_SEED, TEST_THRESHOLD, TEST_INITIAL_TICK), checked);
+        return checked;
+    };
+
+    // A store that is not full has missed nothing.
+    ASSERT_NE(commitRootChild(colony, makeKey(49), 3800, 0, 1099, ANT_STORE_EXTENSION_TICK), ANT_INVALID_INDEX);
+    colony->recordAnchorDigest(ANT_STORE_EXTENSION_TICK, makeKey(1));
+    EXPECT_TRUE(usable(AntColonySnapshotMeta::VERSION_BEFORE_EXTENSION));
+
+    colony->beginEpoch(TEST_ROOT_SEED, TEST_INITIAL_TICK);
+    colony->setErrorThreshold(TEST_THRESHOLD);
+    fillSmallStore(colony);
+    colony->recordAnchorDigest(ANT_STORE_EXTENSION_TICK - 1, makeKey(1));
+    EXPECT_TRUE(usable(AntColonySnapshotMeta::VERSION_BEFORE_EXTENSION));
+
+    colony->recordAnchorDigest(ANT_STORE_EXTENSION_TICK, makeKey(2));
+    EXPECT_FALSE(usable(AntColonySnapshotMeta::VERSION_BEFORE_EXTENSION));
+    EXPECT_TRUE(usable(AntColonySnapshotMeta::VERSION));
 }
 
 // childAnnHash is the only thing tying a record to its stored network, so it is the only check on
