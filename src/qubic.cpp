@@ -6494,6 +6494,13 @@ static bool loadAllNodeStates()
         return false;
     }
 
+    // The same for the ant colony.
+    if (!gAntColony.checkSnapshotVersion(system.epoch, directory))
+    {
+        logToConsole(L"No usable ant colony snapshot. Skip using node states snapshot.");
+        return false;
+    }
+
     if (ts.tryLoadFromFile(system.epoch, directory) != 0)
     {
         logToConsole(L"Failed to load tick storage");

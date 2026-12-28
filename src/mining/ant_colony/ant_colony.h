@@ -424,6 +424,8 @@ public:
     // the tick index, both head maps and the dedup set are DERIVED and are
     // rebuilt from the records on load
     bool saveSnapshot(unsigned short epoch, CHAR16* directory, unsigned int initialTick) const;
+    // Reads the header only, so an unusable snapshot can be skipped before other node state is loaded
+    bool checkSnapshotVersion(unsigned short epoch, CHAR16* directory) const;
     // rootSeed and errorThreshold are the NODE's values, not the file's. The snapshot must agree
     // with them or it is refused
     bool loadSnapshot(unsigned short epoch, CHAR16* directory,
@@ -1358,6 +1360,47 @@ static void antSnapshotNameForEpoch(unsigned short epoch)
     addEpochToFileName(ANT_SNAPSHOT_POOL_FILENAME, sizeof(ANT_SNAPSHOT_POOL_FILENAME) / sizeof(ANT_SNAPSHOT_POOL_FILENAME[0]), epoch);
 }
 
+static_assert(offsetof(AnchorRing, ticks) == 0, "the snapshot check reads the ticks at the start of the ring");
+
+// True if this build can use a snapshot with this header. A build with the smaller store drops the nodes that come after
+// the extension once its store is full, so its snapshot is incomplete if it has processed one of those ticks.
+static bool antSnapshotVersionUsable(const AntColonySnapshotMeta& meta, const unsigned int* anchorTicks)
+{
+    if (meta.magic != AntColonySnapshotMeta::MAGIC
+        || (meta.version != AntColonySnapshotMeta::VERSION && meta.version != AntColonySnapshotMeta::VERSION_BEFORE_EXTENSION))
+    {
+        antSnapshotFailure(L"bad magic/version", meta.magic, meta.version);
+        return false;
+    }
+    if (meta.version == AntColonySnapshotMeta::VERSION_BEFORE_EXTENSION && meta.solutionCount >= ANT_MAX_NODES_BEFORE_EXTENSION)
+    {
+        for (unsigned int i = 0; i < ANT_ANCHOR_RING_SIZE; i++)
+        {
+            if (anchorTicks[i] != ANT_ANCHOR_TICK_NONE && anchorTicks[i] >= ANT_STORE_EXTENSION_TICK)
+            {
+                antSnapshotFailure(L"saved by an old version after the store extension, tick/extension", anchorTicks[i], ANT_STORE_EXTENSION_TICK);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+template<typename ScoreT>
+inline bool AntColony<ScoreT>::checkSnapshotVersion(unsigned short epoch, CHAR16* directory) const
+{
+    antSnapshotNameForEpoch(epoch);
+    const unsigned long long headerBytes = sizeof(AntColonySnapshotMeta) + sizeof(AnchorRing);
+    if (load(ANT_SNAPSHOT_HEADER_FILENAME, headerBytes, _snapshotScratch, directory) != (long long)headerBytes)
+    {
+        logToConsole(L"[ant-colony] failed to load snapshot header");
+        return false;
+    }
+    AntColonySnapshotMeta meta;
+    copyMem(&meta, _snapshotScratch, sizeof(meta));
+    return antSnapshotVersionUsable(meta, (const unsigned int*)(_snapshotScratch + sizeof(meta)));
+}
+
 template<typename ScoreT>
 inline bool AntColony<ScoreT>::saveSnapshot(unsigned short epoch, CHAR16* directory,
     unsigned int initialTick) const
@@ -1440,11 +1483,8 @@ inline bool AntColony<ScoreT>::loadSnapshot(unsigned short epoch, CHAR16* direct
 
     AntColonySnapshotMeta meta;
     copyMem(&meta, headerBuffer, sizeof(meta));
-    const bool knownVersion = (meta.version == AntColonySnapshotMeta::VERSION
-        || meta.version == AntColonySnapshotMeta::VERSION_BEFORE_EXTENSION);
-    if (meta.magic != AntColonySnapshotMeta::MAGIC || !knownVersion)
+    if (!antSnapshotVersionUsable(meta, (const unsigned int*)(headerBuffer + sizeof(meta))))
     {
-        antSnapshotFailure(L"bad magic/version", meta.magic, meta.version);
         return false;
     }
     if (meta.epoch != epoch)
