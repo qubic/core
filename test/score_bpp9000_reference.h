@@ -33,7 +33,6 @@ struct Miner
     static constexpr unsigned char TRIT_UNKNOWN = 2;
     static constexpr unsigned int INFINITE_ERROR = 0xFFFFFFFFU;
     static constexpr unsigned int INVALID_SCORE_VALUE = 0xFFFFFFFFU;
-    static constexpr unsigned long long lutSize = 9;   // 3^numberOfNeighbors, base-3 index t0 + 3*t1
     // The graded neuron. A tick on which it is not UNKNOWN is an emit.
     static constexpr unsigned long long outputNeuron = 0;
     static constexpr unsigned int MAX_CHANGES_PER_STEP = 10;
@@ -49,14 +48,13 @@ struct Miner
     static_assert(shiftCap >= 1 && shiftCap <= numberOfWindows, "shiftCap must keep the last frame inside the data");
     static_assert(populationThreshold <= 65536, "the transfer index is 16-bit");
 
-    // Root material drawn from the pubkey over the epoch pool: trit bytes plus one unsigned long long per link.
+    // Root material drawn from the pubkey over the epoch pool: one unsigned long long per link.
     struct RootMaterial
     {
-        unsigned char lut[maxNumberOfNeurons * lutSize];
         unsigned long long wire[numberOfLinks];
     };
     static_assert(sizeof(RootMaterial)
-            == maxNumberOfNeurons * lutSize + numberOfLinks * sizeof(unsigned long long),
+            == numberOfLinks * sizeof(unsigned long long),
         "RootMaterial must be padding-free");
 
     static constexpr unsigned long long mutationSeedCount = numberOfMutations * MAX_CHANGES_PER_STEP;
@@ -69,12 +67,9 @@ struct Miner
 
     // Working state the walk mutates and scores.
     unsigned int neighborIndices[numberOfLinks];
-    unsigned char curLut[maxNumberOfNeurons * lutSize];
 
     unsigned int prevNeighborIndices[numberOfLinks];
-    unsigned char prevLut[maxNumberOfNeurons * lutSize];
     unsigned int bestNeighborIndices[numberOfLinks];
-    unsigned char bestLut[maxNumberOfNeurons * lutSize];
 
     // A tick updates the neurons in place in ascending index order, so neuron n reads this tick's
     // values of the neurons below it and the previous tick's values of the others.
@@ -139,9 +134,9 @@ struct Miner
 
             for (unsigned long long n = 0; n < populationThreshold; ++n)
             {
-                const unsigned long long t0 = neuronOut[neighborIndices[n * numberOfNeighbors + 0]];
-                const unsigned long long t1 = neuronOut[neighborIndices[n * numberOfNeighbors + 1]];
-                neuronOut[n] = curLut[n * lutSize + (t0 + 3 * t1)];
+                const unsigned int a = neuronOut[neighborIndices[n * numberOfNeighbors + 0]];
+                const unsigned int b = neuronOut[neighborIndices[n * numberOfNeighbors + 1]];
+                neuronOut[n] = (unsigned char)((0b000100100000100100100100U >> ((a << 1U) | (b << 3U))) & 3U); // Same as "(a + b) % 3"
             }
 
             if (neuronOut[outputNeuron] != TRIT_UNKNOWN)
@@ -197,10 +192,6 @@ struct Miner
 
     void applyRootMaterial()
     {
-        for (unsigned long long i = 0; i < maxNumberOfNeurons * lutSize; ++i)
-        {
-            curLut[i] = (unsigned char)(rootMaterial.lut[i] % 3);
-        }
         for (unsigned long long i = 0; i < numberOfLinks; ++i)
         {
             neighborIndices[i] = (unsigned int)(rootMaterial.wire[i] % populationThreshold);
@@ -210,19 +201,16 @@ struct Miner
     void snapshotPrev()
     {
         memcpy(prevNeighborIndices, neighborIndices, sizeof(prevNeighborIndices));
-        memcpy(prevLut, curLut, sizeof(prevLut));
     }
 
     void rollbackPrev()
     {
         memcpy(neighborIndices, prevNeighborIndices, sizeof(neighborIndices));
-        memcpy(curLut, prevLut, sizeof(curLut));
     }
 
     void snapshotBest()
     {
         memcpy(bestNeighborIndices, neighborIndices, sizeof(bestNeighborIndices));
-        memcpy(bestLut, curLut, sizeof(bestLut));
     }
 
     // nonce[1] layout: bits 0-3 = L in [1, MAX_CHANGES_PER_STEP], bits 4-5 = BPP9000_MODE_WIRING, bits 6-7 = 0.

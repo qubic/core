@@ -102,33 +102,30 @@ struct ScoreBpp9000
 
     struct RootMaterial
     {
-        unsigned char lut[maxNumberOfNeurons * lutSize];
         unsigned long long wire[numberOfLinks];
     };
     static_assert(sizeof(RootMaterial)
-            == maxNumberOfNeurons * lutSize + numberOfLinks * sizeof(unsigned long long),
+            == numberOfLinks * sizeof(unsigned long long),
         "RootMaterial must be padding-free");
     static_assert(sizeof(RootMaterial) % 64 == 0, "root-material draw must be 64-byte aligned for random2");
     static constexpr unsigned long long mutationSeedCount = numberOfMutations * BPP9000_MAX_CHANGES_PER_STEP;
     static constexpr unsigned long long mutationSeedPaddedCount =
         ((mutationSeedCount * sizeof(unsigned long long) + 63) / 64) * 64 / sizeof(unsigned long long);
 
-    // Every neuron starts at UNKNOWN, so a network is its wiring and its LUTs.
+    // Every neuron starts at UNKNOWN and computes the same function, so a network is its wiring.
     struct ANN
     {
         unsigned short neighbor[numberOfLinks];
-        unsigned char lut[maxNumberOfNeurons * lutSize];
     };
-    static_assert(sizeof(ANN) == numberOfLinks * sizeof(unsigned short) + maxNumberOfNeurons * lutSize,
+    static_assert(sizeof(ANN) == numberOfLinks * sizeof(unsigned short),
         "ANN must be padding-free");
 
     // Stored wiring indices use only the bits the population needs.
     static constexpr unsigned int neighborIndexBits = bitsToIndex(populationThreshold);
 
     using StoredNeighbors = PackedIndices<numberOfLinks, neighborIndexBits>;
-    using StoredLut = PackedBase3<maxNumberOfNeurons * lutSize>;
 
-    static constexpr unsigned long long storedAnnDataBytes = sizeof(StoredNeighbors) + sizeof(StoredLut);
+    static constexpr unsigned long long storedAnnDataBytes = sizeof(StoredNeighbors);
     // Pads StoredAnn to a multiple of 8 bytes (at least 1) so a struct holding it has no implicit gap.
     static constexpr unsigned long long storedAnnPadBytes = 8 - (storedAnnDataBytes % 8);
 
@@ -136,7 +133,6 @@ struct ScoreBpp9000
     struct StoredAnn
     {
         StoredNeighbors neighbor;
-        StoredLut lut;
         unsigned char padding[storedAnnPadBytes];
     };
     static_assert(sizeof(StoredAnn) == storedAnnDataBytes + storedAnnPadBytes,
@@ -147,7 +143,6 @@ struct ScoreBpp9000
     static void store(const ANN& a, StoredAnn& out)
     {
         out.neighbor.pack(a.neighbor);
-        out.lut.pack(a.lut);
         for (unsigned long long i = 0; i < storedAnnPadBytes; ++i)
         {
             out.padding[i] = 0;
@@ -157,18 +152,16 @@ struct ScoreBpp9000
     static void load(const StoredAnn& s, ANN& out)
     {
         s.neighbor.unpack(out.neighbor);
-        s.lut.unpack(out.lut);
     }
 
     unsigned char targetOutputs[sequenceLength];
 
     unsigned int neighborIndices[numberOfLinks];
+    // Every neuron's LUT, the same function for all neurons, set by setNeuronLuts() when a network is loaded.
     unsigned char curLut[maxNumberOfNeurons * lutSize];
 
     unsigned int prevNeighborIndices[numberOfLinks];
-    unsigned char prevLut[maxNumberOfNeurons * lutSize];
     unsigned int bestNeighborIndices[numberOfLinks];
-    unsigned char bestLut[maxNumberOfNeurons * lutSize];
 
     unsigned long long shift = 0;
     // Last frame the walk in progress may reach, at most shiftCap. Set by the entry points.
@@ -180,7 +173,6 @@ struct ScoreBpp9000
     RootMaterial rootMaterial;
     unsigned long long mutationSeed[mutationSeedPaddedCount];
 
-    static constexpr unsigned long long speculationBatchCap = 80;
 
     void initMemory()
     {
@@ -216,19 +208,12 @@ struct ScoreBpp9000
         return true;
     }
 
-    // Rejects out-of-range wiring and non-trit LUT bytes: the tick indexes LUTs with them.
+    // Rejects out-of-range wiring: the tick indexes neurons with it.
     bool validateTopology()
     {
         for (unsigned long long i = 0; i < numberOfLinks; ++i)
         {
             if (neighborIndices[i] >= populationThreshold)
-            {
-                return false;
-            }
-        }
-        for (unsigned long long i = 0; i < maxNumberOfNeurons * lutSize; ++i)
-        {
-            if (curLut[i] > TRIT_UNKNOWN)
             {
                 return false;
             }
@@ -279,12 +264,24 @@ struct ScoreBpp9000
         random2(searchHash, pRandom2Pool, (unsigned char*)&mutationSeed, sizeof(mutationSeed));
     }
 
+    // Entry a + 3 * b of every neuron's LUT, a the trit of source 0 and b of source 1.
+    void setNeuronLuts()
+    {
+        for (unsigned long long n = 0; n < maxNumberOfNeurons; ++n)
+        {
+            for (unsigned int b = 0; b < 3; ++b)
+            {
+                for (unsigned int a = 0; a < 3; ++a)
+                {
+                    curLut[n * lutSize + a + 3 * b] = (unsigned char)((0b000100100000100100100100U >> ((a << 1U) | (b << 3U))) & 3U); // Same as "(a + b) % 3"
+                }
+            }
+        }
+    }
+
     void applyRootMaterial()
     {
-        for (unsigned long long i = 0; i < maxNumberOfNeurons * lutSize; ++i)
-        {
-            curLut[i] = (unsigned char)(rootMaterial.lut[i] % 3);
-        }
+        setNeuronLuts();
         for (unsigned long long i = 0; i < numberOfLinks; ++i)
         {
             neighborIndices[i] = (unsigned int)(rootMaterial.wire[i] % populationThreshold);
@@ -297,7 +294,6 @@ struct ScoreBpp9000
         {
             out.neighbor[i] = (unsigned short)neighborIndices[i];
         }
-        copyMem(out.lut, curLut, sizeof(out.lut));
     }
 
     void expand(const ANN& src)
@@ -306,7 +302,7 @@ struct ScoreBpp9000
         {
             neighborIndices[i] = src.neighbor[i];
         }
-        copyMem(curLut, src.lut, sizeof(curLut));
+        setNeuronLuts();
     }
 
     void getBestANN(ANN& out) const
@@ -315,25 +311,21 @@ struct ScoreBpp9000
         {
             out.neighbor[i] = (unsigned short)bestNeighborIndices[i];
         }
-        copyMem(out.lut, bestLut, sizeof(out.lut));
     }
 
     void snapshotPrev()
     {
         copyMem(prevNeighborIndices, neighborIndices, sizeof(prevNeighborIndices));
-        copyMem(prevLut, curLut, sizeof(prevLut));
     }
 
     void rollbackPrev()
     {
         copyMem(neighborIndices, prevNeighborIndices, sizeof(neighborIndices));
-        copyMem(curLut, prevLut, sizeof(curLut));
     }
 
     void snapshotBest()
     {
         copyMem(bestNeighborIndices, neighborIndices, sizeof(bestNeighborIndices));
-        copyMem(bestLut, curLut, sizeof(bestLut));
     }
 
     // The neurons the output neuron depends on through a wiring, marked in tickMark.
@@ -1125,17 +1117,6 @@ struct ScoreBpp9000
     static constexpr unsigned int SIMD_MAX_FIXUPS = SIMD_LANES * BPP9000_MAX_CHANGES_PER_STEP;
     static_assert(SIMD_MAX_FIXUPS <= 65536, "fix-up windows pack a pool index into 16 bits");
 
-    // A batch with at most npTailLanes lanes left that can change its outcome finishes them on the tail engine (byte
-    // engine sizes) or one at a time on the single-network engine, each from its current state.
-    static constexpr unsigned int npTailLanes = npBytes ? 6 : 4;
-    // An accept batch checks its first undecided lane for a projected timeout every handoffPeriod ticks from
-    // handoffStart on.
-    static constexpr unsigned long long handoffStart = 4096;
-    static constexpr unsigned long long handoffPeriod = 1024;
-    static_assert((handoffPeriod & (handoffPeriod - 1)) == 0, "handoffPeriod is a power of two");
-    // What acceptFrontier returns once a finished lane ends the batch.
-    static constexpr unsigned int batchEnded = 0xFFFFFFFFu;
-
     // bpLanes[row][l] is lane l's trit of the row's neuron in a 64-lane batch, bpLanes32 the same in a 32-lane batch.
     // Rows in ordNeuron order: the evaluated neurons in neuron order, then the others. A tick computes the evaluated
     // rows in order, each overwriting its trits, so a row reads this tick's trits of the rows before it and the
@@ -1144,6 +1125,11 @@ struct ScoreBpp9000
     // so no row load crosses a cache line.
     unsigned char bpLanesRaw[maxNumberOfNeurons * 64 + 64];
     unsigned char bpLanes32Raw[maxNumberOfNeurons * 32 + 64];
+
+    // Byte codes of trits 0, 1, 2: the GFNI product of the codes of a and b is the code of (a + b) % 3.
+    static constexpr unsigned char laneCode0 = 0x01;
+    static constexpr unsigned char laneCode1 = 0xBC;
+    static constexpr unsigned char laneCode2 = 0xBD;
 
     static unsigned char* alignLine(unsigned char* p)
     {
@@ -1159,8 +1145,6 @@ struct ScoreBpp9000
     {
         return (unsigned char (*)[32])(void*)alignLine(bpLanes32Raw);
     }
-    // LUT of each neuron by code = t0 | t1 << 2.
-    unsigned char bpTab[maxNumberOfNeurons][16];
     // Base sources of each row as row indices: s0 | s1 << 16.
     unsigned int bpRec[maxNumberOfNeurons];
     unsigned int ordNeuron[maxNumberOfNeurons];
@@ -1178,51 +1162,16 @@ struct ScoreBpp9000
         unsigned long long word;
     };
     BpFixWord bpFixWords[2 * SIMD_MAX_FIXUPS];
-    // Record of evaluated row i: the byte offsets of its base source rows in the lane state, the ends of its fix-up
-    // lists in bpFixWords (each list starts where the one before it ends: lanes 0-31 slot 0, lanes 0-31 slot 1, then
-    // in a 64-lane batch lanes 32-63 slot 0, lanes 32-63 slot 1), its LUT by code. Up to 256 neurons a record is one
-    // cache line and holds the list ends as pointers. Above that, where the records of a tick outgrow the L1 cache with
-    // the lane rows, it is half a line and holds them as indices.
-    struct BpRowRecLine
-    {
-        unsigned int offA;
-        unsigned int offB;
-        const BpFixWord* end[4];
-        unsigned char table[16];
-        unsigned long long pad;
-    };
-    struct BpRowRecHalf
+    // Evaluated row: byte offsets of its base source rows, then the ends of its fix-up lists as byte offsets into
+    // bpFixWords: lanes 0-31 slot 0, lanes 0-31 slot 1, lanes 32-63 slot 0, lanes 32-63 slot 1.
+    struct BpRowRec
     {
         unsigned int offA;
         unsigned int offB;
         unsigned short end[4];
-        unsigned char table[16];
     };
-    static_assert(sizeof(BpRowRecLine) == 64, "a line record is one cache line");
-    static_assert(sizeof(BpRowRecHalf) == 32, "two half-line records per cache line");
-    static_assert(2 * SIMD_MAX_FIXUPS <= 65535, "fix-up indices fit 16 bits");
-    using BpRowRec = typename PickBpp9000Type<maxNumberOfNeurons <= 256, BpRowRecLine, BpRowRecHalf>::type;
-
-    // Fix-up list end e of a record as a pointer into fix, and the list end of pos records in fix.
-    static const BpFixWord* listEnd(const BpFixWord*, const BpFixWord* e)
-    {
-        return e;
-    }
-
-    static const BpFixWord* listEnd(const BpFixWord* fix, unsigned short e)
-    {
-        return fix + e;
-    }
-
-    static void setListEnd(const BpFixWord*& e, const BpFixWord* fix, unsigned int pos)
-    {
-        e = fix + pos;
-    }
-
-    static void setListEnd(unsigned short& e, const BpFixWord*, unsigned int pos)
-    {
-        e = (unsigned short)pos;
-    }
+    static_assert(sizeof(BpRowRec) == 16, "four records per cache line");
+    static_assert(2 * SIMD_MAX_FIXUPS * sizeof(BpFixWord) <= 65535, "fix-up list ends fit 16 bits");
     // The records sit at a 64-byte aligned address inside their raw storage.
     unsigned char bpRowRecRaw[sizeof(BpRowRec) * maxNumberOfNeurons + 64];
 
@@ -1236,46 +1185,8 @@ struct ScoreBpp9000
         return (const BpRowRec*)(const void*)(((unsigned long long)(const void*)bpRowRecRaw + 63ULL) & ~63ULL);
     }
 
-    // Kept lanes as runs of consecutive lanes: run k moves bits from[k].. of a lane mask to bits to[k]..
-    struct LaneRuns
-    {
-        unsigned int from[32];
-        unsigned int to[32];
-        unsigned long long bits[32];
-        unsigned int count;
-
-        void build(unsigned long long keep)
-        {
-            count = 0;
-            unsigned int c = 0;
-            unsigned long long m = keep;
-            while (m != 0)
-            {
-                const unsigned int f = (unsigned int)_tzcnt_u64(m);
-                const unsigned int len = (unsigned int)_tzcnt_u64(~(m >> f));
-                from[count] = f;
-                to[count] = c;
-                bits[count] = (len >= 64) ? ~0ULL : ((1ULL << len) - 1ULL);
-                m &= ~(bits[count] << f);
-                c += len;
-                ++count;
-            }
-        }
-
-        unsigned long long pack(unsigned long long w) const
-        {
-            unsigned long long r = 0;
-            for (unsigned int k = 0; k < count; ++k)
-            {
-                r |= ((w >> from[k]) & bits[k]) << to[k];
-            }
-            return r;
-        }
-    };
-
-    // Batch width: 64 lanes (bpLanes) or 32 lanes (bpLanes32), and the lanes the state holds.
+    // Batch width: 64 or 32 lanes.
     unsigned int bpWidth;
-    unsigned int bpLanesHeld;
 
     // Backward reachability from the output neuron through the base wiring.
     unsigned char cone[maxNumberOfNeurons];
@@ -1312,75 +1223,8 @@ struct ScoreBpp9000
     unsigned char wireEvalSet[maxNumberOfNeurons];
     unsigned int batchNeighborIndices[numberOfLinks];
 
-    // Per lane: next emit index, frame error, last 64 wrong bits, ringBits keeps older bits for sliding lanes.
-    int laneCount[SIMD_LANES];
-    unsigned int laneSum[SIMD_LANES];
-    unsigned long long laneBits[SIMD_LANES];
-    static constexpr unsigned long long ringWords = (shiftCap + windowWidth) / 64 + 1;
-    static_assert(windowWidth >= 64, "a sliding lane reads the bit leaving its frame from ringBits");
-    unsigned long long ringBits[SIMD_LANES][ringWords];
-    unsigned long long slidingLanes;
-    // Batch clock tick on which each lane (as the state holds it) started, it times out maxNumberOfTicks ticks later.
-    unsigned long long laneBorn[SIMD_LANES];
-    // The first batch clock tick on which a running lane can time out.
-    unsigned long long bpDeadline;
-    // Stuck-lane drops and refills run only with the byte tail engine (npBytes), above 128 neurons they cost more
-    // batch work than they save.
-    static constexpr bool lanePolicy = npBytes;
-    // A refilling reject batch (bpRefill) keeps its lanes once at most refillAt can change its outcome and none is
-    // known accepted, and takes the next steps from bpStepCursor in the lanes freed, bpRetired counts the lanes it
-    // let go. bpL and bpCurValid are the walk's L and whether cur is valid.
-    static constexpr unsigned int refillAt = 56;
-    static constexpr unsigned int refillMin = 8;
-    bool bpRefill;
-    unsigned int bpL;
-    bool bpCurValid;
-    unsigned long long bpStepCursor;
-    unsigned int bpRetired;
-    // Batch clock tick of the last refill.
-    unsigned long long bpCheckEpoch;
-    // Row of each neuron before a refill rebuilds the rows.
-    unsigned short refillOldRow[lanePolicy ? maxNumberOfNeurons : 1];
-
-    // A batch stops once its outcome is fixed (batchDecided, acceptDecided).
-    bool bpEarlyStop;
-    bool bpAcceptMode;
-    // A walk's first batch rates the base network in lane 0 and runs every lane until that lane finishes.
-    bool bpBasePending;
-    unsigned int bpNumLanes;
-    unsigned long long bpF0;
-    unsigned long long bpScannedLanes;
-    unsigned long long bpLaneRange;
-    unsigned long long bpExploitLanes;
-    unsigned long long bpFinishedLanes;
-    unsigned long long bpAcceptLanes;
-    unsigned int bpDoomBound;
-    Rating bpCur;
-    unsigned long long bpK;
-    // targetOutputs packed 2 bits each, 16 per word, laneTgt[c] holds the targets of lane c from its next emit index
-    // up to the end of its word.
-    static constexpr unsigned long long targetWords = sequenceLength / 16 + 2;
-    unsigned int targetPack[targetWords];
-    unsigned int laneTgt[SIMD_LANES];
-    static_assert(shiftCap + windowWidth < 0x7FFFFFFFULL, "emit indices are 32-bit lanes");
-    unsigned int laneErr[SIMD_LANES];
-    unsigned int laneShift[SIMD_LANES];
-    // A 64-lane batch with at most 32 lanes left that can change its outcome continues as a 32-lane batch. Lane c of
-    // the 32-lane state is batch lane laneMap[c] while laneMapped is set.
-    unsigned int laneMap[32];
-    unsigned int bpNumKept;
-    bool laneMapped;
-    unsigned long long bpExploitKept;
-    unsigned long long bpRelevant;
+    static_assert(shiftCap + windowWidth < 0x7FFFFFFFULL, "emit indices and shifts fit 32 bits");
     unsigned int bpNumFix;
-    // Value sets, bit t for trit t. vsTab[n][a | b << 3] is the set neuron n's LUT gives for sources in sets a and b.
-    // vsRows holds one set per lane of each row, laid out as the batch state.
-    unsigned char vsTab[lanePolicy ? maxNumberOfNeurons : 1][64];
-    unsigned char vsRows[(lanePolicy ? maxNumberOfNeurons : 1) * 64];
-    // A reject batch looks for stuck lanes on the batch clock ticks that are powers of four from stuckCheckStart on,
-    // stuckCheckAfterRefill ticks after each refill, and before its tail.
-    static constexpr unsigned long long stuckCheckStart = 64;
-    static constexpr unsigned long long stuckCheckAfterRefill = 256;
 
     template<typename F>
     void diffU32(const unsigned int* a, const unsigned int* b, unsigned long long n, F&& onDiff)
@@ -1405,12 +1249,6 @@ struct ScoreBpp9000
                 onDiff(i);
             }
         }
-    }
-
-    // code = t0 | t1 << 2 of base-3 entry e = t0 + 3 * t1.
-    static unsigned int codeOfEntry(unsigned int e)
-    {
-        return (e % 3) | ((e / 3) << 2);
     }
 
     void buildCone()
@@ -1444,61 +1282,6 @@ struct ScoreBpp9000
         buildCone();
     }
 
-    // LUT tables by code, built once per walk, the LUTs never change.
-    void buildBpTab()
-    {
-        setMem(bpTab, sizeof(bpTab), 0);
-        for (unsigned long long n = 0; n < populationThreshold; ++n)
-        {
-            unsigned char* table = bpTab[n];
-            for (unsigned int e = 0; e < lutSize; ++e)
-            {
-                table[codeOfEntry(e)] = curLut[n * lutSize + e];
-            }
-        }
-    }
-
-    // Set tables by neuron, built once per walk.
-    void buildVsTab()
-    {
-        for (unsigned long long n = 0; n < populationThreshold; ++n)
-        {
-            const unsigned char* lut = curLut + n * lutSize;
-            auto& byRow = vsByRow;
-            for (unsigned int y = 0; y < 3; ++y)
-            {
-                for (unsigned int a = 0; a < 8; ++a)
-                {
-                    unsigned int s = 0;
-                    for (unsigned int x = 0; x < 3; ++x)
-                    {
-                        if (((a >> x) & 1u) != 0)
-                        {
-                            s |= 1u << lut[x + 3 * y];
-                        }
-                    }
-                    byRow[y][a] = (unsigned char)s;
-                }
-            }
-            for (unsigned int b = 0; b < 8; ++b)
-            {
-                for (unsigned int a = 0; a < 8; ++a)
-                {
-                    unsigned int s = 0;
-                    for (unsigned int y = 0; y < 3; ++y)
-                    {
-                        if (((b >> y) & 1u) != 0)
-                        {
-                            s |= byRow[y][a];
-                        }
-                    }
-                    vsTab[n][a | (b << 3)] = (unsigned char)s;
-                }
-            }
-        }
-    }
-
-    // Rows: the evaluated neurons in neuron order, then the others, their base sources and LUTs.
     void buildOrder(const unsigned char* evalSet)
     {
         unsigned int k = 0;
@@ -1521,32 +1304,30 @@ struct ScoreBpp9000
         {
             intIdx[ordNeuron[i]] = i;
         }
-        BpRowRec* const recs = bpRowRec();
         for (unsigned int i = 0; i < bpEvalRows; ++i)
         {
             const unsigned int n = ordNeuron[i];
             const unsigned int* w = &simdWire[n * numberOfNeighbors];
             bpRec[i] = intIdx[w[0]] | (intIdx[w[1]] << 16);
-            for (unsigned int k = 0; k < 16; ++k)
-            {
-                recs[i].table[k] = (unsigned char)(bpTab[n][k] * 5);
-            }
         }
     }
 
-    // laneLive of the evaluated neurons from the batch's base wiring and fix-ups. A lane's trits outside its own cone
-    // never reach its output, so its fix-ups there can be left out.
+    // laneLive from the batch's base wiring and fix-ups. coneStack is a ring of the neurons still waiting.
     void buildLaneLive()
     {
         setMem(laneLive, sizeof(laneLive), 0);
         setMem(evalMark, sizeof(evalMark), 0);
         laneLive[outputNeuron] = ~0ULL;
-        unsigned int sp = 0;
-        coneStack[sp++] = outputNeuron;
+        coneStack[0] = outputNeuron;
         evalMark[outputNeuron] = 1;
-        while (sp > 0)
+        unsigned int head = 0;
+        unsigned int tail = 1;
+        unsigned int waiting = 1;
+        while (waiting > 0)
         {
-            const unsigned int n = coneStack[--sp];
+            const unsigned int n = coneStack[head];
+            head = (head + 1 == (unsigned int)populationThreshold) ? 0 : head + 1;
+            --waiting;
             evalMark[n] = 0;
             const unsigned long long live = laneLive[n];
             for (unsigned int r = 0; r < (unsigned int)numberOfNeighbors; ++r)
@@ -1564,7 +1345,9 @@ struct ScoreBpp9000
                         if (!evalMark[alt])
                         {
                             evalMark[alt] = 1;
-                            coneStack[sp++] = alt;
+                            coneStack[tail] = alt;
+                            tail = (tail + 1 == (unsigned int)populationThreshold) ? 0 : tail + 1;
+                            ++waiting;
                         }
                     }
                 }
@@ -1576,25 +1359,19 @@ struct ScoreBpp9000
                     if (!evalMark[src])
                     {
                         evalMark[src] = 1;
-                        coneStack[sp++] = src;
+                        coneStack[tail] = src;
+                        tail = (tail + 1 == (unsigned int)populationThreshold) ? 0 : tail + 1;
+                        ++waiting;
                     }
                 }
             }
         }
     }
 
-    // Lane mask of a fix-up as the batch holds its lanes: through packing when set.
-    static unsigned long long fixMaskOf(unsigned long long laneMask, const LaneRuns* packing)
+    // Row records of the batch. A fix-up keeps only the lanes live at its neuron, it never reaches the others' output.
+    void buildFixRecords()
     {
-        return (packing == nullptr) ? laneMask : packing->pack(laneMask);
-    }
-
-    // Row offsets and fix-up records of the evaluated rows from the batch's fix-ups, for 32-lane rows when packing is
-    // set or the batch is 32 wide. Only the lanes of a fix-up live at its neuron (laneLive) take it, a fix-up whose
-    // lanes are all gone is left out.
-    void buildFixRecords(const LaneRuns* packing)
-    {
-        const unsigned int stride = (packing != nullptr || bpWidth == 32) ? 32u : 64u;
+        const unsigned int stride = (bpWidth == 32) ? 32u : 64u;
         const unsigned int halves = stride / 32;
         BpRowRec* const recs = bpRowRec();
         unsigned int pos = 0;
@@ -1613,7 +1390,7 @@ struct ScoreBpp9000
                         const unsigned int slot = n * (unsigned int)numberOfNeighbors + r;
                         for (int fk = wireFixupHead[slot]; fk >= 0; fk = wireFixups[fk].next)
                         {
-                            const unsigned long long m = (fixMaskOf(wireFixups[fk].laneMask & laneLive[n], packing) >> (32 * h)) & 0xFFFFFFFFULL;
+                            const unsigned long long m = ((wireFixups[fk].laneMask & laneLive[n]) >> (32 * h)) & 0xFFFFFFFFULL;
                             if (m != 0)
                             {
                                 const unsigned long long off = intIdx[wireFixups[fk].altOffset] * stride + 32 * h;
@@ -1622,7 +1399,7 @@ struct ScoreBpp9000
                             }
                         }
                     }
-                    setListEnd(rec.end[2 * h + r], bpFixWords, pos);
+                    rec.end[2 * h + r] = (unsigned short)(pos * sizeof(BpFixWord));
                 }
             }
         }
@@ -1634,10 +1411,10 @@ struct ScoreBpp9000
     {
         if (bpWidth == 32)
         {
-            setMem(bpLanes32(), (unsigned long long)bpEvalRows * 32, TRIT_UNKNOWN * 5);
+            setMem(bpLanes32(), (unsigned long long)bpEvalRows * 32, laneCode2);
             return;
         }
-        setMem(bpLanes(), (unsigned long long)bpEvalRows * 64, TRIT_UNKNOWN * 5);
+        setMem(bpLanes(), (unsigned long long)bpEvalRows * 64, laneCode2);
     }
 
     void undoWiringNeutralsBack(unsigned int marker)
@@ -1775,7 +1552,7 @@ struct ScoreBpp9000
         buildEvalSet();
         buildOrder(wireEvalSet);
         buildLaneLive();
-        buildFixRecords(nullptr);
+        buildFixRecords();
 
         buildBpStartState();
         return nLanes;
@@ -1819,327 +1596,11 @@ struct ScoreBpp9000
         }
     }
 
-    static __mmask64 laneMaskOf(unsigned int nLanes)
-    {
-        return (nLanes >= SIMD_LANES) ? ((__mmask64)~0ULL) : (__mmask64)((1ULL << nLanes) - 1ULL);
-    }
-
-    static unsigned int bitCount(unsigned long long m)
-    {
-        const unsigned long long m2 = m - ((m >> 1) & 0x5555555555555555ULL);
-        const unsigned long long m4 = (m2 & 0x3333333333333333ULL) + ((m2 >> 2) & 0x3333333333333333ULL);
-        const unsigned long long m8 = (m4 + (m4 >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
-        return (unsigned int)((m8 * 0x0101010101010101ULL) >> 56);
-    }
-
-    unsigned int batchLane(unsigned int c) const
-    {
-        return laneMapped ? laneMap[c] : c;
-    }
-
-    // One tick of emits for all lanes: grade, slide each lane's frame, finish the lanes that stop. Returns false when
-    // nothing batchDecided reads changed: no lane finished or began sliding, no lane's sum crossed the doom bound.
-    bool processEmits(unsigned long long ctrlPlane1, unsigned long long out0, unsigned long long out1, __mmask64& activeMask, unsigned long long f0)
-    {
-        const unsigned long long emit = ~ctrlPlane1 & (unsigned long long)activeMask;
-        if (!emit)
-        {
-            return false;
-        }
-        const __m512i f0v = _mm512_set1_epi32((int)f0);
-        const __m512i one = _mm512_set1_epi32(1);
-        const __m512i two = _mm512_set1_epi32(2);
-        const __m512i low6 = _mm512_set1_epi32(63);
-        const __m512i three = _mm512_set1_epi32(3);
-        const __m512i low4 = _mm512_set1_epi32(15);
-        unsigned long long refill = 0;
-        const __m512i lastRel = _mm512_set1_epi32((int)windowWidth - 1);
-        const unsigned long long slidingBefore = slidingLanes;
-        const __m512i bound = _mm512_set1_epi32((int)bpDoomBound);
-        unsigned long long crossed = 0;
-        unsigned long long graded = 0;
-        unsigned long long wrong = 0;
-        unsigned long long full = 0;
-        unsigned long long complete = 0;
-        for (unsigned int q = 0; q < 4; ++q)
-        {
-            const __mmask16 e = (__mmask16)(emit >> (16 * q));
-            if (!e)
-            {
-                continue;
-            }
-            const __m512i cnt = _mm512_loadu_si512((const void*)(laneCount + 16 * q));
-            const __mmask16 g = _mm512_mask_cmpge_epi32_mask(e, cnt, f0v);
-            const __m512i tgt = _mm512_loadu_si512((const void*)(laneTgt + 16 * q));
-            const __m512i target = _mm512_and_si512(tgt, three);
-            _mm512_storeu_si512((void*)(laneTgt + 16 * q), _mm512_mask_srli_epi32(tgt, e, tgt, 2));
-            const __m512i trit = _mm512_mask_mov_epi32(_mm512_maskz_mov_epi32((__mmask16)(out0 >> (16 * q)), one),
-                (__mmask16)(out1 >> (16 * q)), two);
-            const __mmask16 w = _mm512_mask_cmpneq_epi32_mask(g, trit, target);
-            const __m512i rel = _mm512_sub_epi32(cnt, f0v);
-            const __mmask16 fl = _mm512_mask_cmpeq_epi32_mask(g, _mm512_and_si512(rel, low6), low6);
-            const __mmask16 cp = _mm512_mask_cmpeq_epi32_mask(g, rel, lastRel);
-            const __m512i cntNew = _mm512_mask_add_epi32(cnt, e, cnt, one);
-            _mm512_storeu_si512((void*)(laneCount + 16 * q), cntNew);
-            refill |= (unsigned long long)_mm512_mask_testn_epi32_mask(e, cntNew, low4) << (16 * q);
-            const __m512i sum = _mm512_loadu_si512((const void*)(laneSum + 16 * q));
-            const __m512i sumNew = _mm512_mask_add_epi32(sum, (__mmask16)(w & ~(slidingBefore >> (16 * q))), sum, one);
-            _mm512_storeu_si512((void*)(laneSum + 16 * q), sumNew);
-            crossed |= (unsigned long long)_mm512_mask_cmpgt_epu32_mask(w, sumNew, bound) << (16 * q);
-            graded |= (unsigned long long)g << (16 * q);
-            wrong |= (unsigned long long)w << (16 * q);
-            full |= (unsigned long long)fl << (16 * q);
-            complete |= (unsigned long long)cp << (16 * q);
-        }
-        for (unsigned long long rm = refill; rm; rm &= rm - 1)
-        {
-            const unsigned int l = (unsigned int)_tzcnt_u64(rm);
-            laneTgt[l] = targetPack[(unsigned int)laneCount[l] >> 4];
-        }
-        if (!graded)
-        {
-            return false;
-        }
-        bool changed = (crossed | complete) != 0;
-        const __m512i top = _mm512_set1_epi64((long long)0x8000000000000000ULL);
-        for (unsigned int m = 0; m < 8; ++m)
-        {
-            const __mmask8 g8 = (__mmask8)(graded >> (8 * m));
-            if (!g8)
-            {
-                continue;
-            }
-            __m512i reg = _mm512_loadu_si512((const void*)(laneBits + 8 * m));
-            reg = _mm512_mask_srli_epi64(reg, g8, reg, 1);
-            reg = _mm512_mask_or_epi64(reg, (__mmask8)(wrong >> (8 * m)), reg, top);
-            _mm512_storeu_si512((void*)(laneBits + 8 * m), reg);
-        }
-        for (unsigned long long fm = full; fm; fm &= fm - 1)
-        {
-            const unsigned int l = (unsigned int)_tzcnt_u64(fm);
-            const unsigned int relJ = (unsigned int)(laneCount[l] - 1 - (int)f0);
-            ringBits[l][relJ >> 6] = laneBits[l];
-        }
-        for (unsigned long long cm = complete; cm; cm &= cm - 1)
-        {
-            const unsigned int l = (unsigned int)_tzcnt_u64(cm);
-            if (laneSum[l] <= advanceThreshold && f0 < shiftLimit)
-            {
-                slidingLanes |= 1ULL << l;
-            }
-            else
-            {
-                finishLane(l, laneSum[l], (unsigned int)f0);
-                changed = true;
-                activeMask = (__mmask64)(activeMask & ~(1ULL << l));
-            }
-        }
-        for (unsigned long long sm = slidingBefore & graded; sm; sm &= sm - 1)
-        {
-            const unsigned int l = (unsigned int)_tzcnt_u64(sm);
-            const unsigned long long relJ = (unsigned long long)(laneCount[l] - 1 - (int)f0);
-            const unsigned long long gone = relJ - windowWidth;
-            const unsigned int leaving = (unsigned int)((ringBits[l][gone >> 6] >> (gone & 63)) & 1ULL);
-            laneSum[l] = laneSum[l] + (unsigned int)((wrong >> l) & 1ULL) - leaving;
-            const unsigned long long frame = f0 + relJ + 1 - windowWidth;
-            if (!(laneSum[l] <= advanceThreshold && frame < shiftLimit))
-            {
-                finishLane(l, laneSum[l], (unsigned int)frame);
-                changed = true;
-                activeMask = (__mmask64)(activeMask & ~(1ULL << l));
-            }
-        }
-        return changed;
-    }
-
     // The walk's accept test: an explore step (before K) takes an error worse or equal to cur's, an exploit step a
     // rating not worse than cur.
     static bool stepAccepts(const Rating& r, unsigned long long step, unsigned long long K, const Rating& cur)
     {
         return r.isValid() && ((step < K) ? r.errorWorseOrEqual(cur) : r.isNotWorseThan(cur));
-    }
-
-    // Finishes batch lane l with an invalid rating.
-    void dropLane(unsigned int l)
-    {
-        laneErr[l] = INFINITE_ERROR;
-        laneShift[l] = 0;
-        bpFinishedLanes |= 1ULL << l;
-    }
-
-    void finishLane(unsigned int c, unsigned int error, unsigned int frame)
-    {
-        const unsigned int l = batchLane(c);
-        laneErr[l] = error;
-        laneShift[l] = frame;
-        bpFinishedLanes |= 1ULL << l;
-        if (stepAccepts(Rating{ error, frame }, laneStepOf[l], bpK, bpCur))
-        {
-            bpAcceptLanes |= 1ULL << l;
-        }
-        if (bpBasePending && l == 0)
-        {
-            settleBase();
-        }
-    }
-
-    // The base lane of a walk's first batch has finished. A valid rating on the batch's frame is the walk's cur, and
-    // the batch goes on with the early-stop rules against it, otherwise the walk rates the base again and every lane
-    // runs on.
-    void settleBase()
-    {
-        bpBasePending = false;
-        const Rating base{ laneErr[0], laneShift[0] };
-        if (!base.isValid() || base.shift != bpF0)
-        {
-            return;
-        }
-        bpCur = base;
-        bpDoomBound = (base.error > advanceThreshold) ? base.error : advanceThreshold;
-        bpAcceptLanes = 0;
-        for (unsigned long long fm = bpFinishedLanes & bpLaneRange; fm; fm &= fm - 1)
-        {
-            const unsigned int j = (unsigned int)_tzcnt_u64(fm);
-            if (stepAccepts(Rating{ laneErr[j], laneShift[j] }, laneStepOf[j], bpK, bpCur))
-            {
-                bpAcceptLanes |= 1ULL << j;
-            }
-        }
-        bpEarlyStop = true;
-    }
-
-    // True once every lane before the first accepting one is known rejected, lanes still running get an invalid rating.
-    bool batchDecided(__mmask64& activeMask)
-    {
-        unsigned long long active = (unsigned long long)activeMask;
-        const __m512i bound = _mm512_set1_epi32((int)bpDoomBound);
-        unsigned long long over = 0;
-        for (unsigned int q = 0; q < 4; ++q)
-        {
-            const __mmask16 a = (__mmask16)(active >> (16 * q));
-            if (a)
-            {
-                over |= (unsigned long long)_mm512_mask_cmpgt_epu32_mask(a, _mm512_loadu_si512((const void*)(laneSum + 16 * q)), bound) << (16 * q);
-            }
-        }
-        unsigned long long doomed = over & bpExploitLanes & ~slidingLanes;
-        if (laneMapped)
-        {
-            // A doomed lane of a compacted batch is rejected, so it finishes now.
-            const unsigned long long doomedKept = over & bpExploitKept & ~slidingLanes;
-            for (unsigned long long dm = doomedKept; dm; dm &= dm - 1)
-            {
-                dropLane(laneMap[_tzcnt_u64(dm)]);
-            }
-            active &= ~doomedKept;
-            activeMask = (__mmask64)active;
-            doomed = 0;
-        }
-        const unsigned long long rejected = (bpFinishedLanes & ~bpAcceptLanes) | doomed;
-        const unsigned long long open = bpLaneRange & ~rejected;
-        if (open != 0 && (bpAcceptLanes & (open & (0ULL - open))) == 0)
-        {
-            const unsigned long long firstAccept = bpAcceptLanes & (0ULL - bpAcceptLanes);
-            if (laneMapped)
-            {
-                unsigned int below = bpNumKept;
-                if (firstAccept != 0)
-                {
-                    const unsigned int fl = (unsigned int)_tzcnt_u64(firstAccept);
-                    below = 0;
-                    while (below < bpNumKept && laneMap[below] < fl)
-                    {
-                        ++below;
-                    }
-                }
-                bpRelevant = active & ((1ULL << below) - 1ULL);
-            }
-            else
-            {
-                bpRelevant = active & bpLaneRange & ~doomed & ((firstAccept != 0) ? (firstAccept - 1ULL) : ~0ULL);
-            }
-            return false;
-        }
-        for (unsigned long long am = active; am; am &= am - 1)
-        {
-            const unsigned int l = batchLane((unsigned int)_tzcnt_u64(am));
-            laneErr[l] = INFINITE_ERROR;
-            laneShift[l] = 0;
-        }
-        activeMask = 0;
-        return true;
-    }
-
-    // Takes the finished lanes of an accept batch in step order. Returns the first lane not finished, bpNumLanes when
-    // all are, or batchEnded when a lane before that ends the batch.
-    unsigned int acceptFrontier() const
-    {
-        Rating walkCur = bpCur;
-        for (unsigned int j = 0; j < bpNumLanes; ++j)
-        {
-            if (((bpFinishedLanes >> j) & 1ULL) == 0)
-            {
-                return j;
-            }
-            const Rating r{ laneErr[j], laneShift[j] };
-            if (!stepAccepts(r, laneStepOf[j], bpK, walkCur) || r.shift != bpF0)
-            {
-                return batchEnded;
-            }
-            walkCur = r;
-        }
-        return bpNumLanes;
-    }
-
-    // Accept-speculation: decided once the finished lanes, taken in step order, reach a lane that ends the batch.
-    bool acceptDecided(__mmask64& activeMask)
-    {
-        if (bpFinishedLanes == bpScannedLanes)
-        {
-            return false;
-        }
-        bpScannedLanes = bpFinishedLanes;
-        if (acceptFrontier() != batchEnded)
-        {
-            return false;
-        }
-        activeMask = 0;
-        return true;
-    }
-
-    // An accept batch's first undecided lane, when its emit count so far projects a timeout, is finished alone on the
-    // single-network engine from its current state, and the batch goes on without it.
-    template<unsigned int LANES>
-    void acceptHandoff(__mmask64& activeMask, unsigned long long ticks, const unsigned char (*rows)[LANES])
-    {
-        const unsigned int f = acceptFrontier();
-        if (f >= bpNumLanes)
-        {
-            return;
-        }
-        unsigned int c = f;
-        if (laneMapped)
-        {
-            c = 0;
-            while (c < bpNumKept && laneMap[c] != f)
-            {
-                ++c;
-            }
-            if (c == bpNumKept)
-            {
-                return;
-            }
-        }
-        if (((((unsigned long long)activeMask) >> c) & 1ULL) == 0)
-        {
-            return;
-        }
-        const unsigned long long need = bpF0 + windowWidth;
-        if ((unsigned long long)laneCount[c] * maxNumberOfTicks >= need * ticks)
-        {
-            return;
-        }
-        finishLaneNP(c, rows, ticks, INFINITE_ERROR, activeMask);
     }
 
     // Row operations of a batch, one trit byte per lane: Lanes32 holds a row's 32 lanes in a ymm register, Lanes64 a
@@ -2154,19 +1615,19 @@ struct ScoreBpp9000
             return _mm256_loadu_si256((const __m256i*)(const void*)p);
         }
 
-        // The lanes of the record at w read the row it names in the state at base instead, w moves past the record.
-        static __m256i merge(__m256i v, const unsigned char* base, const BpFixWord*& w)
+        // The lanes of the record at fix + w read the row it names, w moves past the record.
+        static __m256i merge(__m256i v, const unsigned char* base, const unsigned char* fix, unsigned long long& w)
         {
-            const unsigned long long x = w->word;
+            const unsigned long long x = ((const BpFixWord*)(const void*)(fix + w))->word;
             const __m256i r = _mm256_mask_loadu_epi8(v, (__mmask32)(unsigned int)x, (const void*)(base + (x >> 32)));
-            ++w;
+            w += sizeof(BpFixWord);
             return r;
         }
 
-        // The row's LUT looked up by each lane's code t0 | t1 << 2.
-        static __m256i look(__m256i a, __m256i b, __m256i table)
+        // (a + b) % 3 by lane.
+        static __m256i look(__m256i a, __m256i b)
         {
-            return _mm256_shuffle_epi8(table, _mm256_ternarylogic_epi32(a, b, _mm256_set1_epi8(0x0C), 0xD8));
+            return _mm256_gf2p8mul_epi8(a, b);
         }
 
         static void store(unsigned char* p, __m256i v)
@@ -2178,8 +1639,8 @@ struct ScoreBpp9000
         static void planes(const unsigned char* row, unsigned long long& plane0, unsigned long long& plane1)
         {
             const __m256i v = load(row);
-            plane0 = (unsigned long long)(unsigned int)_mm256_test_epi8_mask(v, _mm256_set1_epi8(1));
-            plane1 = (unsigned long long)(unsigned int)_mm256_test_epi8_mask(v, _mm256_set1_epi8(2));
+            plane0 = (unsigned long long)(unsigned int)_mm256_cmpeq_epi8_mask(v, _mm256_set1_epi8((char)laneCode1));
+            plane1 = (unsigned long long)(unsigned int)_mm256_cmpeq_epi8_mask(v, _mm256_set1_epi8((char)laneCode2));
         }
     };
 
@@ -2201,43 +1662,37 @@ struct ScoreBpp9000
         }
     };
 
-    // Row rec of a tick on the lane state at base, written to out: from its two source rows with its fix-ups from w
-    // on applied (list ends index fix), 32 lanes at a time, w moves past its fix-ups. A row without fix-ups takes one
-    // branch.
+    // One row of a tick, written to out. Its fix-ups start at byte offset w of fix, w moves past them.
     template<typename W>
-    static void laneRow(unsigned char* base, const BpRowRec* rec, unsigned char* out, const BpFixWord* fix, const BpFixWord*& w)
+    static void laneRow(unsigned char* base, const BpRowRec* rec, unsigned char* out, const unsigned char* fix, unsigned long long& w)
     {
         const unsigned char* srcA = base + rec->offA;
         const unsigned char* srcB = base + rec->offB;
         // The row's 32-lane halves in order: half h has the fix-up lists end[2h] (source A) and end[2h + 1] (source B).
-        if (w == listEnd(fix, rec->end[W::lanes / 16 - 1]))
+        // The last end is read once: the stores to out may alias the record.
+        const unsigned long long last = rec->end[W::lanes / 16 - 1];
+        if (w == last)
         {
-            const __m256i plain = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)(const void*)rec->table));
             for (unsigned int h = 0; h < W::lanes; h += 32)
             {
-                Lanes32::store(out + h, Lanes32::look(Lanes32::load(srcA + h), Lanes32::load(srcB + h), plain));
+                Lanes32::store(out + h, Lanes32::look(Lanes32::load(srcA + h), Lanes32::load(srcB + h)));
             }
             return;
         }
-        __m256i table = _mm256_setzero_si256();
         for (unsigned int h = 0; h < W::lanes; h += 32)
         {
             __m256i a = Lanes32::load(srcA + h);
-            while (w < listEnd(fix, rec->end[h / 16]))
+            while (w < rec->end[h / 16])
             {
-                a = Lanes32::merge(a, base, w);
+                a = Lanes32::merge(a, base, fix, w);
             }
             __m256i b = Lanes32::load(srcB + h);
-            while (w < listEnd(fix, rec->end[h / 16 + 1]))
+            const unsigned long long endB = (h + 32 == W::lanes) ? last : rec->end[h / 16 + 1];
+            while (w < endB)
             {
-                b = Lanes32::merge(b, base, w);
+                b = Lanes32::merge(b, base, fix, w);
             }
-            if (h == 0)
-            {
-                // The LUT is read once, after the first half's fix-ups.
-                table = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)(const void*)rec->table));
-            }
-            Lanes32::store(out + h, Lanes32::look(a, b, table));
+            Lanes32::store(out + h, Lanes32::look(a, b));
         }
     }
 
@@ -2247,8 +1702,8 @@ struct ScoreBpp9000
     {
         const BpRowRec* rec = bpRowRec();
         const BpRowRec* const end = rec + bpEvalRows;
-        const BpFixWord* const fix = bpFixWords;
-        const BpFixWord* w = fix;
+        const unsigned char* const fix = (const unsigned char*)(const void*)bpFixWords;
+        unsigned long long w = 0;
         unsigned char* out = base;
         for (; rec + 1 < end; rec += 2)
         {
@@ -2262,1532 +1717,1134 @@ struct ScoreBpp9000
         }
     }
 
-    // Grows each lane's set of every evaluated row in vsRows, from the lane's trits in state, until no set changes. A
-    // set then holds every trit the row's neuron can take on that lane from now on: rows read their sources as laneTick
-    // reads them. Rows past the evaluated ones hold every trit, no lane reads them for a row in its own cone.
-    template<typename W>
-    void growValueSets(const unsigned char (*state)[W::lanes])
-    {
-        // A row byte holds trit t as t * 5, so bytes 0, 5 and 10 map to the sets of trit 0, 1 and 2.
-        const __m256i oneHot = _mm256_broadcastsi128_si256(_mm_setr_epi8(1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0));
-        const __m256i every = _mm256_set1_epi8(7);
-        unsigned char* const base = vsRows;
-        for (unsigned int i = 0; i < (unsigned int)populationThreshold; ++i)
-        {
-            unsigned char* row = base + (unsigned long long)i * W::lanes;
-            for (unsigned int h = 0; h < W::lanes; h += 32)
-            {
-                const __m256i v = (i < bpEvalRows) ? _mm256_shuffle_epi8(oneHot, Lanes32::load(state[i] + h)) : every;
-                Lanes32::store(row + h, v);
-            }
-        }
-        for (;;)
-        {
-            __m256i grown = _mm256_setzero_si256();
-            const BpRowRec* rec = bpRowRec();
-            const BpFixWord* const fix = bpFixWords;
-            const BpFixWord* w = fix;
-            unsigned char* out = base;
-            for (unsigned int i = 0; i < bpEvalRows; ++i)
-            {
-                const unsigned char* srcA = base + rec->offA;
-                const unsigned char* srcB = base + rec->offB;
-                const unsigned char* tab = vsTab[ordNeuron[i]];
-                const __m256i tabLo = Lanes32::load(tab);
-                const __m256i tabHi = Lanes32::load(tab + 32);
-                // The row's 32-lane halves in order, as laneRow reads them, a half reads only that half of the rows.
-                for (unsigned int h = 0; h < W::lanes; h += 32)
-                {
-                    __m256i a = Lanes32::load(srcA + h);
-                    while (w < listEnd(fix, rec->end[h / 16]))
-                    {
-                        a = Lanes32::merge(a, base, w);
-                    }
-                    __m256i b = Lanes32::load(srcB + h);
-                    while (w < listEnd(fix, rec->end[h / 16 + 1]))
-                    {
-                        b = Lanes32::merge(b, base, w);
-                    }
-                    // Sets are below 8, so a set shifted left by 3 stays inside its byte.
-                    const __m256i img = _mm256_permutex2var_epi8(tabLo, _mm256_or_si256(a, _mm256_slli_epi16(b, 3)), tabHi);
-                    const __m256i old = Lanes32::load(out + h);
-                    grown = _mm256_or_si256(grown, _mm256_andnot_si256(old, img));
-                    Lanes32::store(out + h, _mm256_or_si256(old, img));
-                }
-                ++rec;
-                out += W::lanes;
-            }
-            if (_mm256_testz_si256(grown, grown) != 0)
-            {
-                break;
-            }
-        }
-    }
+    // Rating by linear recurrence: a network is linear over GF(3), so its output trits S follow a recurrence Q of
+    // length L, at most the size of the output's cone. The first ticks give the shortest Q, then S = N / Q:
+    //   N = Q S mod x^L, U = 1 / Q = Q(x)^2 U(x^3), A = N Q^2, S = A(x) U(x^3)
+    // S interleaves the bits of W_r = A_r U, A_r being the terms of A with exponent r mod 3.
+    // Trit planes: bit k of plane 0 is set when term k is 1, of plane 1 when it is 2. Swapping the planes negates.
+    static constexpr unsigned long long lrsTicks = maxNumberOfTicks - 1;   // ticks 1..lrsTicks may run
+    static constexpr unsigned long long lrsWords = ((lrsTicks + 511) / 512) * 8 + 8;
+    static constexpr unsigned long long lrsPrefixMax = 2 * populationThreshold;
+    static constexpr unsigned long long lrsGuard = ((lrsPrefixMax / 64 + 2 + 7) / 8) * 8 + 8;
+    static constexpr unsigned long long lrsCoefWords = populationThreshold / 64 + 1;
+    static constexpr unsigned long long lrsYMax = (((lrsTicks + 2) / 3 + 511) / 512) * 8 + 40;   // words U and W_r may reach
+    static constexpr unsigned long long lrsThirdWords = ((lrsYMax / 3 + 1 + 7) / 8) * 8 + 8;
+    static constexpr unsigned long long lrsFirstBits = 16384;
+    static constexpr unsigned long long lrsCopyWords = lrsGuard + lrsYMax + 8;
+    static constexpr unsigned long long lrsPolyWords = lrsGuard + ((3 * populationThreshold + 511) / 512) * 8 + 16;
+    static constexpr unsigned long long lrsPrefixWords = ((lrsPrefixMax + 511) / 512) * 8;
+    static constexpr unsigned long long lrsSmallWords = lrsGuard + lrsPrefixWords + ((2 * lrsCoefWords + 7) / 8) * 8 + 16;
+    static constexpr unsigned long long lrsSquareTaps = (2 * populationThreshold) / 3 + 2;
+    static_assert(lrsPrefixMax % 64 == 0, "the simulated ticks fill whole words");
+    static_assert(lrsWords * 64 >= lrsTicks + 512, "the sequence words cover every tick");
 
-    // Targets in [from, to) other than trit t.
-    unsigned int targetsOtherThan(unsigned int t, unsigned long long from, unsigned long long to) const
+    struct LrsTap
     {
-        const __m512i tv = _mm512_set1_epi8((char)t);
-        unsigned int n = 0;
-        unsigned long long i = from;
-        for (; i + 64 <= to; i += 64)
-        {
-            n += (unsigned int)_mm_popcnt_u64(_mm512_cmpneq_epi8_mask(_mm512_loadu_si512((const void*)(targetOutputs + i)), tv));
-        }
-        for (; i < to; ++i)
-        {
-            if (targetOutputs[i] != t)
-            {
-                ++n;
-            }
-        }
-        return n;
-    }
-
-    // Drops the relevant lanes of a reject batch that are stuck: their output can no longer emit, so they time out, or
-    // can emit only one trit, which fixes their first frame's wrong count at one the walk rejects. Returns true if it
-    // dropped any.
-    template<typename W>
-    bool dropStuckLanes(__mmask64& activeMask, const unsigned char (*state)[W::lanes])
-    {
-        const unsigned long long lanes = bpRelevant & (unsigned long long)activeMask & ~slidingLanes;
-        if (lanes == 0)
-        {
-            return false;
-        }
-        growValueSets<W>(state);
-        const unsigned char* out = vsRows + (unsigned long long)intIdx[outputNeuron] * W::lanes;
-        unsigned long long can0 = 0;
-        unsigned long long can1 = 0;
-        for (unsigned int h = 0; h < W::lanes; h += 32)
-        {
-            const __m256i v = Lanes32::load(out + h);
-            can0 |= (unsigned long long)(unsigned int)_mm256_test_epi8_mask(v, _mm256_set1_epi8(1)) << h;
-            can1 |= (unsigned long long)(unsigned int)_mm256_test_epi8_mask(v, _mm256_set1_epi8(2)) << h;
-        }
-        unsigned long long stuck = 0;
-        const unsigned long long frameEnd = bpF0 + windowWidth;
-        for (unsigned long long m = lanes & ~(can0 & can1); m; m &= m - 1)
-        {
-            const unsigned int c = (unsigned int)_tzcnt_u64(m);
-            bool rejected = true;
-            if (((can0 | can1) >> c) & 1ULL)
-            {
-                const unsigned int t = (((can0 >> c) & 1ULL) != 0) ? 0u : 1u;
-                const unsigned long long emits = (unsigned long long)laneCount[c];
-                const unsigned long long from = (emits > bpF0) ? emits : bpF0;
-                const unsigned int wrong = laneSum[c] + targetsOtherThan(t, from, frameEnd);
-                if (laneStepOf[batchLane(c)] >= bpK)
-                {
-                    rejected = (wrong > bpDoomBound);
-                }
-                else
-                {
-                    rejected = (wrong > advanceThreshold && wrong < bpCur.error);
-                }
-            }
-            if (rejected)
-            {
-                stuck |= 1ULL << c;
-                dropLane(batchLane(c));
-            }
-        }
-        activeMask = (__mmask64)((unsigned long long)activeMask & ~stuck);
-        return stuck != 0;
-    }
-
-    // Tail engine (byte engine sizes): the last lanes of a batch, each on its own wiring in the byte engine, ticked
-    // together. Tail lane j is batch lane npTailLane[j]. Its plan cuts a tick into waves, as levels do, but a neuron
-    // may run whole ticks behind another: with slot = wave + waves * ticks behind, a neuron's slot is above the slot
-    // of each lower source and at most waves above it, and at or below the slot of each higher source and less than
-    // waves below it. One period runs the waves in order and moves every neuron on by one tick, the output neuron is
-    // never behind, so after each period position 0 holds its next trit. mask[row + w] are the positions of wave w,
-    // the first periods leave out the neurons still behind, from row steady on all run. state is the trits by position.
-    struct NpTailPlan
-    {
-        unsigned char idx[npBytes ? B : 1][2][64];
-        unsigned char lut[npBytes ? B : 1][6][64];
-        unsigned long long mask[npBytes ? maxNumberOfNeurons : 1][2];
-        unsigned char state[128];
-        unsigned int waves;
-        unsigned int row;
-        unsigned int steady;
-        unsigned int padding;
+        unsigned short e;     // exponent
+        unsigned short neg;   // 0: +x^e, 1: -x^e
     };
-    NpTailPlan npTail[npTailLanes];
-    unsigned int npTailLane[npTailLanes];
-    // Frame grading of tail lane j as advanceFrom keeps it: emits so far, wrong bits in the frame, the frame start,
-    // the doom bound and the frame's wrong bits by ring slot.
-    unsigned long long npTailEmits[npTailLanes];
-    unsigned int npTailSum[npTailLanes];
-    unsigned long long npTailShift[npTailLanes];
-    unsigned int npTailDoom[npTailLanes];
-    // Batch clock tick on which tail lane j times out.
-    unsigned long long npTailDeadline[npTailLanes];
-    unsigned long long npTailRing[npTailLanes][(windowWidth + 63) / 64];
 
-    // Scratch of compactLanes, refillLanes, the tail plan, the tail run and buildVsTab. The tail arrays exist only
-    // for the byte engine (npBytes), like NpTailPlan's.
-    LaneRuns compactRuns;
-    LaneRuns compactBatchRuns;
-    unsigned char compactFrom[64];
-    unsigned char refillFrom[64];
-    unsigned int tailOrder[npTailLanes];
-    int tailTrial[npBytes ? maxNumberOfNeurons : 1];
-    int tailSlot[npBytes ? maxNumberOfNeurons : 1];
-    unsigned char vsByRow[3][8];
+    unsigned long long lrsU[2][8][lrsCopyWords];   // [plane][bits shifted up][word]
+    unsigned long long lrsQ[2][8][lrsSmallWords];
+    unsigned long long lrsP[2][8][lrsSmallWords];   // simulated prefix of S
+    unsigned long long lrsS[2][3 * lrsYMax + 8];
+    unsigned long long lrsQ2[2][8][lrsPolyWords];   // Q^2
+    unsigned long long lrsA[2][lrsPolyWords];
+    unsigned long long lrsW[3][2][32];   // one step, up to four chunks
+    unsigned long long lrsV[3][2][lrsThirdWords + 8];
+    unsigned long long lrsE[lrsWords + 8];   // emitted trits, bit set for 1
+    unsigned long long lrsTgt[sequenceLength / 64 + 2];
+    unsigned long long lrsTgtBad[sequenceLength / 64 + 2];
+    unsigned long long lrsC[2][lrsCoefWords];
+    unsigned long long lrsB[2][lrsCoefWords];
+    unsigned long long lrsR[2][lrsCoefWords];
+    unsigned long long lrsProd[2][lrsPrefixWords + 8];
+    LrsTap lrsTapQ[populationThreshold + 2];
+    LrsTap lrsTapQ2[3][lrsSquareTaps];
+    LrsTap lrsTapN[populationThreshold + 2];
+    LrsTap lrsTapA[3][populationThreshold + 2];
+    unsigned int lrsTapACount[3];
+    unsigned int lrsTapQCount;
+    unsigned int lrsTapQ2Count[3];
+    unsigned int lrsTapNCount;
+    unsigned int lrsL;
+    unsigned long long lrsULen;   // valid bits of U
+    unsigned long long lrsUCopied;   // valid words of its shifted copies
+    unsigned long long lrsYWords;   // computed words of each W_r
+    unsigned long long lrsSDone;   // words of S scanned for emits
+    unsigned long long lrsEmits;
+    unsigned long long lrsLastTicks;   // ticks the previous rating used
+    unsigned long long bpOutPlane[2][lrsPrefixMax];   // per tick: lanes whose output trit is 1 / 2
+    unsigned short laneCone[SIMD_LANES];   // cone size of each lane
+    unsigned int bpSimTicks;
+    unsigned int bpMostCone;   // largest laneCone
+    unsigned int bpRateLanes;
+    unsigned short laneTerms[SIMD_LANES];   // terms used for each lane's recurrence
+    unsigned long long lrsGroupRaw[6 * lrsCoefWords * 8 + 8];   // see lrsGroupRow
+    unsigned long long lrsGL[8];
+    unsigned int lrsGroup;   // group in lrsGroupRaw, ~0 for none
 
-    // Slots for the cone of a wiring with fewer waves than its levels (tickMark, npLevel), as far as a few passes
-    // find them: slot[n] and the number of waves on return. With the levels as slots the waves are the levels.
-    unsigned int solveTailWaves(const unsigned int* wiring, unsigned int levels, int* slot)
+    static inline void lrsAdd(unsigned long long& lo, unsigned long long& hi, unsigned long long bLo, unsigned long long bHi)
     {
-        auto& trial = tailTrial;
-        for (unsigned int n = 0; n < (unsigned int)populationThreshold; ++n)
+        const unsigned long long t = (lo | bHi) ^ (hi | bLo);
+        const unsigned long long nLo = (hi | bHi) ^ t;
+        const unsigned long long nHi = (lo | bLo) ^ t;
+        lo = nLo;
+        hi = nHi;
+    }
+
+    static inline void lrsAddV(__m512i& lo, __m512i& hi, __m512i bLo, __m512i bHi)
+    {
+        const __m512i t = _mm512_xor_si512(_mm512_or_si512(lo, bHi), _mm512_or_si512(hi, bLo));
+        const __m512i nLo = _mm512_xor_si512(_mm512_or_si512(hi, bHi), t);
+        const __m512i nHi = _mm512_xor_si512(_mm512_or_si512(lo, bLo), t);
+        lo = nLo;
+        hi = nHi;
+    }
+
+    // Copy b is copy 0 shifted up by b bits, made for the words from (rounded down to 8) to upTo.
+    static void lrsMakeCopies(unsigned long long* base, unsigned long long stride, unsigned long long from, unsigned long long upTo)
+    {
+        for (unsigned long long w = from & ~7ULL; w < upTo; w += 8)
         {
-            slot[n] = (int)npLevel[n];
-        }
-        unsigned int waves = levels;
-        while (waves > 1)
-        {
-            // Raise slots until every rule holds with one wave less, give up after a few passes.
-            const int span = (int)waves - 1;
-            copyMem(trial, slot, sizeof(trial));
-            bool settled = false;
-            for (unsigned int pass = 0; pass < 6 && !settled; ++pass)
+            for (unsigned int p = 0; p < 2; ++p)
             {
-                settled = true;
-                for (unsigned int n = 0; n < (unsigned int)populationThreshold; ++n)
+                unsigned long long* u = base + (p * 8) * stride + lrsGuard + w;
+                const __m512i a = _mm512_loadu_si512((const void*)u);
+                const __m512i a1 = _mm512_loadu_si512((const void*)(u - 1));
+                for (unsigned int b = 1; b < 8; ++b)
                 {
-                    if (!tickMark[n])
-                    {
-                        continue;
-                    }
-                    const unsigned int* w = wiring + n * numberOfNeighbors;
-                    int own = trial[n];
-                    for (unsigned int r = 0; r < (unsigned int)numberOfNeighbors; ++r)
-                    {
-                        const int need = (w[r] < n) ? (trial[w[r]] + 1) : (trial[w[r]] - span + 1);
-                        if (w[r] != n && need > own)
-                        {
-                            own = need;
-                        }
-                    }
-                    if (own != trial[n])
-                    {
-                        trial[n] = own;
-                        settled = false;
-                    }
-                    for (unsigned int r = 0; r < (unsigned int)numberOfNeighbors; ++r)
-                    {
-                        const int need = (w[r] < n) ? (own - span) : own;
-                        if (w[r] != n && need > trial[w[r]])
-                        {
-                            trial[w[r]] = need;
-                            settled = false;
-                        }
-                    }
+                    const __m512i up = _mm512_sll_epi64(a, _mm_cvtsi32_si128((int)b));
+                    const __m512i carry = _mm512_srl_epi64(a1, _mm_cvtsi32_si128((int)(64 - b)));
+                    _mm512_storeu_si512((void*)(u + b * stride), _mm512_or_si512(up, carry));
                 }
             }
-            if (!settled)
+        }
+    }
+
+    // The planes of +-x^e * source, swapped to negate.
+    static inline void lrsTapPlanes(const unsigned long long* base, unsigned long long stride, const LrsTap& tap,
+        long long byteBase, const char*& pLo, const char*& pHi)
+    {
+        const unsigned int e = tap.e;
+        const unsigned int b = e & 7;
+        const long long off = byteBase - (long long)(e >> 3);
+        pLo = (const char*)(const void*)(base + (tap.neg * 8 + b) * stride) + off;
+        pHi = (const char*)(const void*)(base + ((tap.neg ^ 1) * 8 + b) * stride) + off;
+    }
+
+    // Words [wi, wi + 8) of the sum of +-x^e * source over the taps, sorted by e. Taps from srcBits on only add terms
+    // past the valid ones.
+    static void lrsAccum1(const unsigned long long* base, unsigned long long stride, unsigned long long wi, const LrsTap* taps,
+        unsigned int count, unsigned long long srcBits, unsigned long long* outLo, unsigned long long* outHi)
+    {
+        __m512i aLo = _mm512_setzero_si512();
+        __m512i aHi = _mm512_setzero_si512();
+        const long long byteBase = (long long)(lrsGuard + wi) * 8;
+        for (unsigned int i = 0; i < count; ++i)
+        {
+            if (taps[i].e >= srcBits)
             {
                 break;
             }
-            copyMem(slot, trial, sizeof(trial));
-            waves = (unsigned int)span;
+            const char* pLo;
+            const char* pHi;
+            lrsTapPlanes(base, stride, taps[i], byteBase, pLo, pHi);
+            lrsAddV(aLo, aHi, _mm512_loadu_si512((const void*)pLo), _mm512_loadu_si512((const void*)pHi));
         }
-        return waves;
+        _mm512_storeu_si512((void*)outLo, aLo);
+        _mm512_storeu_si512((void*)outHi, aHi);
     }
 
-    // The tail plan of a wiring: waves, positions (npPos), tables and masks. Positions follow the waves, starting at
-    // the output neuron's, and neuron order within a wave, so the output neuron is at position 0. When the waves can
-    // be dealt to the two blocks whole, block 1 starts at position 64 and no wave needs both blocks.
-    void buildTailPlan(const unsigned int* wiring, NpTailPlan& t)
+    // The same for words [wi, wi + 32).
+    static void lrsAccum4(const unsigned long long* base, unsigned long long stride, unsigned long long wi, const LrsTap* taps,
+        unsigned int count, unsigned long long srcBits, unsigned long long* outLo, unsigned long long* outHi)
     {
-        auto& slot = tailSlot;
-        const unsigned int levels = buildTickLevels(wiring);
-        unsigned int waves = solveTailWaves(wiring, levels, slot);
-        int low = slot[outputNeuron];
-        int high = slot[outputNeuron];
-        for (unsigned int n = 0; n < (unsigned int)populationThreshold; ++n)
+        __m512i lo0 = _mm512_setzero_si512();
+        __m512i hi0 = _mm512_setzero_si512();
+        __m512i lo1 = _mm512_setzero_si512();
+        __m512i hi1 = _mm512_setzero_si512();
+        __m512i lo2 = _mm512_setzero_si512();
+        __m512i hi2 = _mm512_setzero_si512();
+        __m512i lo3 = _mm512_setzero_si512();
+        __m512i hi3 = _mm512_setzero_si512();
+        const long long byteBase = (long long)(lrsGuard + wi) * 8;
+        for (unsigned int i = 0; i < count; ++i)
         {
-            if (tickMark[n])
-            {
-                low = (slot[n] < low) ? slot[n] : low;
-                high = (slot[n] > high) ? slot[n] : high;
-            }
-        }
-        // The output neuron must not be behind and the start-up periods must fit the masks, else the levels serve.
-        if (slot[outputNeuron] - low >= (int)waves || ((unsigned long long)(high - low) / waves + 1) * waves > maxNumberOfNeurons)
-        {
-            for (unsigned int n = 0; n < (unsigned int)populationThreshold; ++n)
-            {
-                slot[n] = (int)npLevel[n];
-            }
-            waves = levels;
-            low = 0;
-            high = (int)levels - 1;
-        }
-        const unsigned int periods = (unsigned int)(high - low) / waves + 1;
-        const unsigned int first = (unsigned int)(slot[outputNeuron] - low);
-
-        // npLevelEnd[k + 1]: the size of the k-th wave from the output neuron's.
-        setMem(npLevelEnd, (waves + 1) * sizeof(npLevelEnd[0]), 0);
-        unsigned int count = 0;
-        for (unsigned int n = 0; n < (unsigned int)populationThreshold; ++n)
-        {
-            if (tickMark[n])
-            {
-                ++npLevelEnd[((unsigned int)(slot[n] - low) + waves - first) % waves + 1];
-                ++count;
-            }
-        }
-        npCount = count;
-        // The waves of block 0 when the blocks are dealt whole waves (the output neuron's among them).
-        unsigned int inBlock0 = 0;
-        if (count > 64 && waves <= 12)
-        {
-            for (unsigned int pick = 1; pick < (1u << waves) && inBlock0 == 0; pick += 2)
-            {
-                unsigned int sum = 0;
-                for (unsigned int k = 0; k < waves; ++k)
-                {
-                    sum += ((pick >> k) & 1u) * npLevelEnd[k + 1];
-                }
-                if (sum <= 64 && count - sum <= 64)
-                {
-                    inBlock0 = pick;
-                }
-            }
-        }
-        // npLevelEnd[k]: the next free position of the k-th wave.
-        unsigned int next0 = 0;
-        unsigned int next1 = 64;
-        for (unsigned int k = 0; k < waves; ++k)
-        {
-            const unsigned int size = npLevelEnd[k + 1];
-            if (inBlock0 == 0 || ((inBlock0 >> k) & 1u) != 0)
-            {
-                npLevelEnd[k] = next0;
-                next0 += size;
-            }
-            else
-            {
-                npLevelEnd[k] = next1;
-                next1 += size;
-            }
-        }
-        for (unsigned int n = 0; n < (unsigned int)populationThreshold; ++n)
-        {
-            if (tickMark[n])
-            {
-                const unsigned int k = ((unsigned int)(slot[n] - low) + waves - first) % waves;
-                npPos[n] = (unsigned short)npLevelEnd[k];
-                ++npLevelEnd[k];
-            }
-        }
-        NpBytes::buildTables(*this, wiring, t.idx, t.lut);
-
-        setMem(t.mask, sizeof(t.mask[0]) * periods * waves, 0);
-        for (unsigned int n = 0; n < (unsigned int)populationThreshold; ++n)
-        {
-            if (!tickMark[n])
-            {
-                continue;
-            }
-            const unsigned int s = (unsigned int)(slot[n] - low);
-            const unsigned int p = npPos[n];
-            for (unsigned int period = s / waves; period < periods; ++period)
-            {
-                t.mask[period * waves + s % waves][p >> 6] |= 1ULL << (p & 63);
-            }
-        }
-        t.waves = waves;
-        t.row = 0;
-        t.steady = (periods - 1) * waves;
-        t.padding = 0;
-    }
-
-    // Builds tail lane j from lane c of the lane rows: the lane's wiring (the batch base and its fix-ups), its plan
-    // and the trits of its positions.
-    template<unsigned int LANES>
-    void loadTailLane(unsigned int j, unsigned int c, const unsigned char (*rows)[LANES])
-    {
-        const unsigned int l = batchLane(c);
-        for (unsigned int i = 0; i < numWireTouchedSlots; ++i)
-        {
-            const unsigned int slot = wireTouchedSlots[i];
-            for (int k = wireFixupHead[slot]; k >= 0; k = wireFixups[k].next)
-            {
-                if (((wireFixups[k].laneMask >> l) & 1ULL) != 0)
-                {
-                    batchNeighborIndices[slot] = wireFixups[k].altOffset;
-                }
-            }
-        }
-        NpTailPlan& t = npTail[j];
-        buildTailPlan(batchNeighborIndices, t);
-        for (unsigned int i = 0; i < numWireTouchedSlots; ++i)
-        {
-            const unsigned int slot = wireTouchedSlots[i];
-            batchNeighborIndices[slot] = simdWire[slot];
-        }
-        setMem(t.state, sizeof(t.state), TRIT_UNKNOWN);
-        for (unsigned int n = 0; n < (unsigned int)populationThreshold; ++n)
-        {
-            if (tickMark[n])
-            {
-                t.state[npPos[n]] = rows[intIdx[n]][c] & 3;
-            }
-        }
-        npTailLane[j] = c;
-        npTailDeadline[j] = laneBorn[c] + maxNumberOfTicks;
-
-        unsigned long long* ringW = npTailRing[j];
-        setMem(ringW, sizeof(npTailRing[j]), 0);
-        const unsigned long long emits = (unsigned long long)laneCount[c];
-        if (emits > bpF0)
-        {
-            const unsigned long long graded = emits - bpF0;
-            const unsigned long long from = (graded > windowWidth) ? (graded - windowWidth) : 0;
-            unsigned long long slot = from % windowWidth;
-            for (unsigned long long g = from; g < graded; ++g)
-            {
-                const unsigned long long back = graded - 1 - g;
-                const unsigned long long word = (back < 64) ? (laneBits[c] >> (63 - back)) : (ringBits[c][g >> 6] >> (g & 63));
-                ringW[slot >> 6] |= (word & 1ULL) << (slot & 63);
-                ++slot;
-                if (slot == windowWidth)
-                {
-                    slot = 0;
-                }
-            }
-        }
-        npTailEmits[j] = emits;
-        npTailSum[j] = laneSum[c];
-        npTailShift[j] = bpF0;
-        const bool bounded = bpEarlyStop && ((bpExploitLanes >> l) & 1ULL) != 0;
-        npTailDoom[j] = bounded ? bpDoomBound : INFINITE_ERROR;
-    }
-
-    // Grades emit trit outTrit of tail lane j as advanceFrom does. Returns true and the lane's rating once it stops.
-    bool tailEmit(unsigned int j, unsigned int outTrit, Rating& r)
-    {
-        const unsigned long long f0 = bpF0;
-        const unsigned long long absI = npTailEmits[j];
-        npTailEmits[j] = absI + 1;
-        if (absI < f0)
-        {
-            return false;
-        }
-        const unsigned long long relJ = absI - f0;
-        const unsigned long long bit = (outTrit != targetOutputs[absI]) ? 1ULL : 0ULL;
-        const unsigned long long slot = relJ % windowWidth;
-        unsigned long long& w = npTailRing[j][slot >> 6];
-        unsigned int winSum = npTailSum[j];
-        if (relJ >= windowWidth)
-        {
-            winSum -= (unsigned int)((w >> (slot & 63)) & 1ULL);
-        }
-        w = (w & ~(1ULL << (slot & 63))) | (bit << (slot & 63));
-        winSum += (unsigned int)bit;
-        npTailSum[j] = winSum;
-        if (relJ < windowWidth && winSum > npTailDoom[j])
-        {
-            r = Rating{ INFINITE_ERROR, (unsigned int)npTailShift[j] };
-            return true;
-        }
-        if (relJ + 1 >= windowWidth)
-        {
-            const unsigned long long frame = f0 + (relJ + 1 - windowWidth);
-            if (!(winSum <= advanceThreshold && frame < shiftLimit))
-            {
-                npTailShift[j] = frame;
-                r = Rating{ winSum, (unsigned int)frame };
-                return true;
-            }
-            // The reference's shift++: a timeout reports the frame being filled.
-            npTailShift[j] = frame + 1;
-        }
-        return false;
-    }
-
-    // Finishes tail lane j with rating r as finishLaneNP does. Returns true once the batch is decided.
-    bool finishTailLane(unsigned int j, const Rating& r, __mmask64& activeMask)
-    {
-        const unsigned int c = npTailLane[j];
-        if (r.shift != bpF0)
-        {
-            slidingLanes |= 1ULL << c;
-        }
-        finishLane(c, r.isValid() ? r.error : INFINITE_ERROR, r.isValid() ? r.shift : 0U);
-        activeMask = (__mmask64)(((unsigned long long)activeMask) & ~(1ULL << c));
-        if (bpEarlyStop && batchDecided(activeMask))
-        {
-            return true;
-        }
-        if (bpAcceptMode && acceptDecided(activeMask))
-        {
-            return true;
-        }
-        return false;
-    }
-
-    // The wave at mask row k of a tail lane on its codes in lo and hi: both blocks read the codes from before the
-    // wave. idxA0 and idxB0 are the source positions of block 0.
-    static inline void tailWave(const NpTailPlan& t, unsigned int k, __m512i& lo, __m512i& hi, __m512i idxA0, __m512i idxB0,
-        __m512i nibbleCodes)
-    {
-        const unsigned long long m0 = t.mask[k][0];
-        const unsigned long long m1 = t.mask[k][1];
-        const __m512i before = lo;
-        if (m0 != 0)
-        {
-            lo = _mm512_mask_mov_epi8(before, (__mmask64)m0, bytesBlockAt(idxA0, idxB0, t.lut[0], before, hi, nibbleCodes));
-        }
-        if (m1 != 0)
-        {
-            hi = _mm512_mask_mov_epi8(hi, (__mmask64)m1, bytesBlock(t.idx[1], t.lut[1], before, hi, nibbleCodes));
-        }
-    }
-
-    // tailTicks for a single lane, the common case: the same steps without the idle slots.
-    unsigned int tailTicksOne(const unsigned int* order, unsigned long long& ticks, unsigned long long deadline, Rating& r)
-    {
-        const unsigned int j0 = order[0];
-        NpTailPlan& t0 = npTail[j0];
-        __m512i lo0 = npCodeOf(_mm512_loadu_si512((const void*)t0.state));
-        __m512i hi0 = npCodeOf(_mm512_loadu_si512((const void*)(t0.state + 64)));
-        const __m512i a0 = _mm512_loadu_si512((const void*)t0.idx[0][0]);
-        const __m512i b0 = _mm512_loadu_si512((const void*)t0.idx[0][1]);
-        const __m512i nibbleCodes = npNibbleCodes();
-        const unsigned int waves0 = t0.waves;
-        unsigned int row0 = t0.row;
-        unsigned long long tick = ticks;
-        unsigned int place = 1;
-        for (;;)
-        {
-            if (tick + 1 >= deadline)
+            if (taps[i].e >= srcBits)
             {
                 break;
             }
-            ++tick;
-            for (unsigned int k = 0; k < waves0; ++k)
-            {
-                tailWave(t0, row0 + k, lo0, hi0, a0, b0, nibbleCodes);
-            }
-            row0 = (row0 < t0.steady) ? (row0 + waves0) : row0;
-            const unsigned int out0 = npTritAt0(lo0);
-            if (out0 != TRIT_UNKNOWN)
-            {
-                const bool stopped = tailEmit(j0, out0, r);
-                if (stopped)
-                {
-                    place = 0;
-                    break;
-                }
-            }
+            const char* pLo;
+            const char* pHi;
+            lrsTapPlanes(base, stride, taps[i], byteBase, pLo, pHi);
+            lrsAddV(lo0, hi0, _mm512_loadu_si512((const void*)pLo), _mm512_loadu_si512((const void*)pHi));
+            lrsAddV(lo1, hi1, _mm512_loadu_si512((const void*)(pLo + 64)), _mm512_loadu_si512((const void*)(pHi + 64)));
+            lrsAddV(lo2, hi2, _mm512_loadu_si512((const void*)(pLo + 128)), _mm512_loadu_si512((const void*)(pHi + 128)));
+            lrsAddV(lo3, hi3, _mm512_loadu_si512((const void*)(pLo + 192)), _mm512_loadu_si512((const void*)(pHi + 192)));
         }
-        ticks = tick;
-        t0.row = row0;
-        _mm512_storeu_si512((void*)t0.state, npTritOf(lo0));
-        _mm512_storeu_si512((void*)(t0.state + 64), npTritOf(hi0));
-        return place;
+        _mm512_storeu_si512((void*)outLo, lo0);
+        _mm512_storeu_si512((void*)outHi, hi0);
+        _mm512_storeu_si512((void*)(outLo + 8), lo1);
+        _mm512_storeu_si512((void*)(outHi + 8), hi1);
+        _mm512_storeu_si512((void*)(outLo + 16), lo2);
+        _mm512_storeu_si512((void*)(outHi + 16), hi2);
+        _mm512_storeu_si512((void*)(outLo + 24), lo3);
+        _mm512_storeu_si512((void*)(outHi + 24), hi3);
     }
 
-    // Ticks the tail lanes order[0..n-1] together (2 <= n <= npTailLanes), a period each per tick, each graded as the
-    // single-network engine grades it, until one stops: returns its place in order and its rating in r, the lanes after
-    // it are not yet graded on that tick. Returns n when the next tick would be tick deadline, which it does not run.
-    // The lanes' trits are in their plans' state on return, ticks the last tick run. Slots from n on are idle: no waves
-    // and every code UNKNOWN, so they never emit, and they are not written back.
-    unsigned int tailTicks(unsigned int n, const unsigned int* order, unsigned long long& ticks, unsigned long long deadline, Rating& r)
+    // Chunks [0, chunks) of the sum.
+    static void lrsAccumRange(const unsigned long long* base, unsigned long long stride, unsigned long long chunks, const LrsTap* taps,
+        unsigned int count, unsigned long long srcBits, unsigned long long* outLo, unsigned long long* outHi)
     {
-        static_assert(npTailLanes == 6, "the tail engine's lane count");
-        const unsigned int j0 = order[0];
-        const unsigned int j1 = order[1];
-        const unsigned int j2 = order[(n > 2) ? 2 : 0];
-        const unsigned int j3 = order[(n > 3) ? 3 : 0];
-        const unsigned int j4 = order[(n > 4) ? 4 : 0];
-        const unsigned int j5 = order[(n > 5) ? 5 : 0];
-        NpTailPlan& t0 = npTail[j0];
-        NpTailPlan& t1 = npTail[j1];
-        NpTailPlan& t2 = npTail[j2];
-        NpTailPlan& t3 = npTail[j3];
-        NpTailPlan& t4 = npTail[j4];
-        NpTailPlan& t5 = npTail[j5];
-        const __m512i idle = npCodeOf(_mm512_set1_epi8((char)TRIT_UNKNOWN));
-        __m512i lo0 = npCodeOf(_mm512_loadu_si512((const void*)t0.state));
-        __m512i hi0 = npCodeOf(_mm512_loadu_si512((const void*)(t0.state + 64)));
-        __m512i lo1 = npCodeOf(_mm512_loadu_si512((const void*)t1.state));
-        __m512i hi1 = npCodeOf(_mm512_loadu_si512((const void*)(t1.state + 64)));
-        __m512i lo2 = (n > 2) ? npCodeOf(_mm512_loadu_si512((const void*)t2.state)) : idle;
-        __m512i hi2 = (n > 2) ? npCodeOf(_mm512_loadu_si512((const void*)(t2.state + 64))) : idle;
-        __m512i lo3 = (n > 3) ? npCodeOf(_mm512_loadu_si512((const void*)t3.state)) : idle;
-        __m512i hi3 = (n > 3) ? npCodeOf(_mm512_loadu_si512((const void*)(t3.state + 64))) : idle;
-        __m512i lo4 = (n > 4) ? npCodeOf(_mm512_loadu_si512((const void*)t4.state)) : idle;
-        __m512i hi4 = (n > 4) ? npCodeOf(_mm512_loadu_si512((const void*)(t4.state + 64))) : idle;
-        __m512i lo5 = (n > 5) ? npCodeOf(_mm512_loadu_si512((const void*)t5.state)) : idle;
-        __m512i hi5 = (n > 5) ? npCodeOf(_mm512_loadu_si512((const void*)(t5.state + 64))) : idle;
-        const __m512i a0 = _mm512_loadu_si512((const void*)t0.idx[0][0]);
-        const __m512i b0 = _mm512_loadu_si512((const void*)t0.idx[0][1]);
-        const __m512i a1 = _mm512_loadu_si512((const void*)t1.idx[0][0]);
-        const __m512i b1 = _mm512_loadu_si512((const void*)t1.idx[0][1]);
-        const __m512i a2 = _mm512_loadu_si512((const void*)t2.idx[0][0]);
-        const __m512i b2 = _mm512_loadu_si512((const void*)t2.idx[0][1]);
-        const __m512i a3 = _mm512_loadu_si512((const void*)t3.idx[0][0]);
-        const __m512i b3 = _mm512_loadu_si512((const void*)t3.idx[0][1]);
-        const __m512i a4 = _mm512_loadu_si512((const void*)t4.idx[0][0]);
-        const __m512i b4 = _mm512_loadu_si512((const void*)t4.idx[0][1]);
-        const __m512i a5 = _mm512_loadu_si512((const void*)t5.idx[0][0]);
-        const __m512i b5 = _mm512_loadu_si512((const void*)t5.idx[0][1]);
-        const __m512i nibbleCodes = npNibbleCodes();
-        const unsigned int waves0 = t0.waves;
-        const unsigned int waves1 = t1.waves;
-        const unsigned int waves2 = (n > 2) ? t2.waves : 0;
-        const unsigned int waves3 = (n > 3) ? t3.waves : 0;
-        const unsigned int waves4 = (n > 4) ? t4.waves : 0;
-        const unsigned int waves5 = (n > 5) ? t5.waves : 0;
-        unsigned int waves = waves0;
-        waves = (waves1 > waves) ? waves1 : waves;
-        waves = (waves2 > waves) ? waves2 : waves;
-        waves = (waves3 > waves) ? waves3 : waves;
-        waves = (waves4 > waves) ? waves4 : waves;
-        waves = (waves5 > waves) ? waves5 : waves;
-        unsigned int row0 = t0.row;
-        unsigned int row1 = t1.row;
-        unsigned int row2 = t2.row;
-        unsigned int row3 = t3.row;
-        unsigned int row4 = t4.row;
-        unsigned int row5 = t5.row;
-        unsigned long long tick = ticks;
-        unsigned int place = n;
-        for (;;)
+        unsigned long long c = 0;
+        while (c + 4 <= chunks)
         {
-            if (tick + 1 >= deadline)
-            {
-                break;
-            }
-            ++tick;
-            for (unsigned int k = 0; k < waves; ++k)
-            {
-                if (k < waves0)
-                {
-                    tailWave(t0, row0 + k, lo0, hi0, a0, b0, nibbleCodes);
-                }
-                if (k < waves1)
-                {
-                    tailWave(t1, row1 + k, lo1, hi1, a1, b1, nibbleCodes);
-                }
-                if (k < waves2)
-                {
-                    tailWave(t2, row2 + k, lo2, hi2, a2, b2, nibbleCodes);
-                }
-                if (k < waves3)
-                {
-                    tailWave(t3, row3 + k, lo3, hi3, a3, b3, nibbleCodes);
-                }
-                if (k < waves4)
-                {
-                    tailWave(t4, row4 + k, lo4, hi4, a4, b4, nibbleCodes);
-                }
-                if (k < waves5)
-                {
-                    tailWave(t5, row5 + k, lo5, hi5, a5, b5, nibbleCodes);
-                }
-            }
-            row0 = (row0 < t0.steady) ? (row0 + waves0) : row0;
-            row1 = (row1 < t1.steady) ? (row1 + waves1) : row1;
-            row2 = (row2 < t2.steady) ? (row2 + waves2) : row2;
-            row3 = (row3 < t3.steady) ? (row3 + waves3) : row3;
-            row4 = (row4 < t4.steady) ? (row4 + waves4) : row4;
-            row5 = (row5 < t5.steady) ? (row5 + waves5) : row5;
-            const unsigned int out0 = npTritAt0(lo0);
-            if (out0 != TRIT_UNKNOWN)
-            {
-                const bool stopped = tailEmit(j0, out0, r);
-                if (stopped)
-                {
-                    place = 0;
-                    break;
-                }
-            }
-            const unsigned int out1 = npTritAt0(lo1);
-            if (out1 != TRIT_UNKNOWN)
-            {
-                const bool stopped = tailEmit(j1, out1, r);
-                if (stopped)
-                {
-                    place = 1;
-                    break;
-                }
-            }
-            const unsigned int out2 = npTritAt0(lo2);
-            if (out2 != TRIT_UNKNOWN)
-            {
-                const bool stopped = tailEmit(j2, out2, r);
-                if (stopped)
-                {
-                    place = 2;
-                    break;
-                }
-            }
-            const unsigned int out3 = npTritAt0(lo3);
-            if (out3 != TRIT_UNKNOWN)
-            {
-                const bool stopped = tailEmit(j3, out3, r);
-                if (stopped)
-                {
-                    place = 3;
-                    break;
-                }
-            }
-            const unsigned int out4 = npTritAt0(lo4);
-            if (out4 != TRIT_UNKNOWN)
-            {
-                const bool stopped = tailEmit(j4, out4, r);
-                if (stopped)
-                {
-                    place = 4;
-                    break;
-                }
-            }
-            const unsigned int out5 = npTritAt0(lo5);
-            if (out5 != TRIT_UNKNOWN)
-            {
-                const bool stopped = tailEmit(j5, out5, r);
-                if (stopped)
-                {
-                    place = 5;
-                    break;
-                }
-            }
+            lrsAccum4(base, stride, c * 8, taps, count, srcBits, outLo + c * 8, outHi + c * 8);
+            c += 4;
         }
-        ticks = tick;
-        t0.row = row0;
-        _mm512_storeu_si512((void*)t0.state, npTritOf(lo0));
-        _mm512_storeu_si512((void*)(t0.state + 64), npTritOf(hi0));
-        t1.row = row1;
-        _mm512_storeu_si512((void*)t1.state, npTritOf(lo1));
-        _mm512_storeu_si512((void*)(t1.state + 64), npTritOf(hi1));
-        if (n > 2)
+        while (c < chunks)
         {
-            t2.row = row2;
-            _mm512_storeu_si512((void*)t2.state, npTritOf(lo2));
-            _mm512_storeu_si512((void*)(t2.state + 64), npTritOf(hi2));
-        }
-        if (n > 3)
-        {
-            t3.row = row3;
-            _mm512_storeu_si512((void*)t3.state, npTritOf(lo3));
-            _mm512_storeu_si512((void*)(t3.state + 64), npTritOf(hi3));
-        }
-        if (n > 4)
-        {
-            t4.row = row4;
-            _mm512_storeu_si512((void*)t4.state, npTritOf(lo4));
-            _mm512_storeu_si512((void*)(t4.state + 64), npTritOf(hi4));
-        }
-        if (n > 5)
-        {
-            t5.row = row5;
-            _mm512_storeu_si512((void*)t5.state, npTritOf(lo5));
-            _mm512_storeu_si512((void*)(t5.state + 64), npTritOf(hi5));
-        }
-        return place;
-    }
-
-    // Finishes the batch on the tail engine: the lanes in keep go on together from the state after tick ticks, each
-    // graded as the single-network engine grades it, and the batch is checked as each one stops, until it is decided.
-    // The other running lanes cannot change the outcome and finish with an invalid rating.
-    template<unsigned int LANES>
-    void runTail(__mmask64& activeMask, unsigned long long keep, const unsigned char (*rows)[LANES], unsigned long long ticks)
-    {
-        for (unsigned long long dm = (unsigned long long)activeMask & ~keep; dm; dm &= dm - 1)
-        {
-            dropLane(batchLane((unsigned int)_tzcnt_u64(dm)));
-        }
-        activeMask = (__mmask64)keep;
-        unsigned int n = 0;
-        for (unsigned long long km = keep; km; km &= km - 1)
-        {
-            loadTailLane(n, (unsigned int)_tzcnt_u64(km), rows);
-            ++n;
-        }
-        unsigned int live = (1u << n) - 1u;
-        while (live != 0)
-        {
-            // The lanes whose deadline is the next tick time out, the others run until the earliest deadline left.
-            unsigned int due = 0;
-            unsigned long long deadline = ~0ULL;
-            for (unsigned int j = 0; j < n; ++j)
-            {
-                if (((live >> j) & 1u) == 0)
-                {
-                    continue;
-                }
-                if (npTailDeadline[j] <= ticks + 1)
-                {
-                    due |= 1u << j;
-                }
-                else if (npTailDeadline[j] < deadline)
-                {
-                    deadline = npTailDeadline[j];
-                }
-            }
-            if (due != 0)
-            {
-                for (unsigned int j = 0; j < n; ++j)
-                {
-                    if (((due >> j) & 1u) != 0 && ((((unsigned long long)activeMask) >> npTailLane[j]) & 1ULL) != 0)
-                    {
-                        const bool decided = finishTailLane(j, Rating{ INFINITE_ERROR, (unsigned int)npTailShift[j] }, activeMask);
-                        if (decided)
-                        {
-                            return;
-                        }
-                    }
-                }
-                unsigned int stillLive = 0;
-                for (unsigned int q = 0; q < n; ++q)
-                {
-                    stillLive |= (unsigned int)((((unsigned long long)activeMask) >> npTailLane[q]) & 1ULL) << q;
-                }
-                live &= ~due & stillLive;
-                continue;
-            }
-            auto& order = tailOrder;
-            unsigned int count = 0;
-            for (unsigned int j = 0; j < n; ++j)
-            {
-                if (((live >> j) & 1u) != 0)
-                {
-                    order[count] = j;
-                    ++count;
-                }
-            }
-            Rating r;
-            unsigned int place;
-            if (count == 1)
-            {
-                place = tailTicksOne(order, ticks, deadline, r);
-            }
-            else
-            {
-                place = tailTicks(count, order, ticks, deadline, r);
-            }
-            // The stopped lane, then this tick's emits of the lanes after it.
-            for (unsigned int q = place; q < count; ++q)
-            {
-                const unsigned int j = order[q];
-                bool stopped = true;
-                if (q != place)
-                {
-                    const unsigned int outTrit = npTail[j].state[0];
-                    if (((live >> j) & 1u) == 0 || outTrit == TRIT_UNKNOWN)
-                    {
-                        continue;
-                    }
-                    stopped = tailEmit(j, outTrit, r);
-                }
-                if (stopped)
-                {
-                    const bool decided = finishTailLane(j, r, activeMask);
-                    if (decided)
-                    {
-                        return;
-                    }
-                    unsigned int stillLive = 0;
-                    for (unsigned int i = 0; i < n; ++i)
-                    {
-                        stillLive |= (unsigned int)((((unsigned long long)activeMask) >> npTailLane[i]) & 1ULL) << i;
-                    }
-                    live &= stillLive;
-                }
-            }
-        }
-        activeMask = 0;
-    }
-
-    // Loads lane c of the lane rows into the single-network engine: the lane's wiring (the batch base and its
-    // fix-ups), the trits of the evaluated rows, and the graded bits of its frame in ring. Rows outside the evaluated
-    // set cannot reach the output on the lane's wiring.
-    template<unsigned int LANES>
-    void loadLaneNP(unsigned int c, const unsigned char (*rows)[LANES])
-    {
-        const unsigned int l = batchLane(c);
-        for (unsigned int i = 0; i < numWireTouchedSlots; ++i)
-        {
-            const unsigned int slot = wireTouchedSlots[i];
-            for (int k = wireFixupHead[slot]; k >= 0; k = wireFixups[k].next)
-            {
-                if (((wireFixups[k].laneMask >> l) & 1ULL) != 0)
-                {
-                    batchNeighborIndices[slot] = wireFixups[k].altOffset;
-                }
-            }
-        }
-        startTicksFrom(batchNeighborIndices);
-        // During a batch batchNeighborIndices and simdWire hold the same base wiring.
-        for (unsigned int i = 0; i < numWireTouchedSlots; ++i)
-        {
-            const unsigned int slot = wireTouchedSlots[i];
-            batchNeighborIndices[slot] = simdWire[slot];
-        }
-
-        for (unsigned int p = 0; p < npCount; ++p)
-        {
-            const unsigned int i = intIdx[npNeuron[p]];
-            np.setTrit(p, rows[i][c] & 3u);
-        }
-
-        const unsigned long long emits = (unsigned long long)laneCount[c];
-        if (emits > bpF0)
-        {
-            const unsigned long long graded = emits - bpF0;
-            const unsigned long long from = (graded > windowWidth) ? (graded - windowWidth) : 0;
-            unsigned long long slot = from % windowWidth;
-            for (unsigned long long j = from; j < graded; ++j)
-            {
-                const unsigned long long back = graded - 1 - j;
-                const unsigned long long word = (back < 64) ? (laneBits[c] >> (63 - back)) : (ringBits[c][j >> 6] >> (j & 63));
-                ring[slot] = (unsigned char)(word & 1ULL);
-                ++slot;
-                if (slot == windowWidth)
-                {
-                    slot = 0;
-                }
-            }
-        }
-    }
-
-    // Finishes lane c on the single-network engine, continued from its state after tick ticks.
-    template<unsigned int LANES>
-    void finishLaneNP(unsigned int c, const unsigned char (*rows)[LANES], unsigned long long ticks, unsigned int doomBound, __mmask64& activeMask)
-    {
-        loadLaneNP(c, rows);
-        shift = bpF0;
-        const Rating r = advanceFrom(ticks - laneBorn[c], (unsigned long long)laneCount[c], laneSum[c], doomBound);
-        shift = bpF0;
-        if (r.shift != bpF0)
-        {
-            slidingLanes |= 1ULL << c;
-        }
-        finishLane(c, r.isValid() ? r.error : INFINITE_ERROR, r.isValid() ? r.shift : 0U);
-        activeMask = (__mmask64)(((unsigned long long)activeMask) & ~(1ULL << c));
-    }
-
-    // Finishes the batch on the single-network engine: the lanes in keep, in lane order, until the batch is decided.
-    // The other running lanes cannot change the outcome and finish with an invalid rating.
-    template<unsigned int LANES>
-    void finishOnNP(__mmask64& activeMask, unsigned long long keep, const unsigned char (*rows)[LANES], unsigned long long ticks)
-    {
-        for (unsigned long long dm = (unsigned long long)activeMask & ~keep; dm; dm &= dm - 1)
-        {
-            dropLane(batchLane((unsigned int)_tzcnt_u64(dm)));
-        }
-        activeMask = (__mmask64)keep;
-        for (unsigned long long km = keep; km; km &= km - 1)
-        {
-            const unsigned int c = (unsigned int)_tzcnt_u64(km);
-            if (((((unsigned long long)activeMask) >> c) & 1ULL) == 0)
-            {
-                continue;
-            }
-            const bool bounded = bpEarlyStop && ((bpExploitLanes >> batchLane(c)) & 1ULL) != 0;
-            finishLaneNP(c, rows, ticks, bounded ? bpDoomBound : INFINITE_ERROR, activeMask);
-            if (bpEarlyStop && batchDecided(activeMask))
-            {
-                return;
-            }
-            if (bpAcceptMode && acceptDecided(activeMask))
-            {
-                return;
-            }
-        }
-        activeMask = 0;
-    }
-
-    // Moves the kept lanes (bits of keep, lanes as the state holds them) of the evaluated rows and their bookkeeping
-    // to lanes 0.. of bpLanes32, in lane order, and rebuilds the fix-up records for them. The other running lanes
-    // cannot change the batch's outcome and finish with an invalid rating.
-    void compactLanes(unsigned long long keep, unsigned long long active, bool fromWide)
-    {
-        LaneRuns& runs = compactRuns;
-        runs.build(keep);
-        for (unsigned long long dm = active & ~keep; dm; dm &= dm - 1)
-        {
-            dropLane(batchLane((unsigned int)_tzcnt_u64(dm)));
-        }
-        // Byte c of from is the lane that moves to lane c, lanes past the kept ones become 0.
-        auto& from = compactFrom;
-        setMem(from, sizeof(from), 0);
-        unsigned int kept = 0;
-        for (unsigned long long km = keep; km; km &= km - 1)
-        {
-            from[kept] = (unsigned char)_tzcnt_u64(km);
-            ++kept;
-        }
-        const unsigned long long keptMask = (kept >= 64) ? ~0ULL : ((1ULL << kept) - 1ULL);
-        if (fromWide)
-        {
-            const __m512i idx = _mm512_loadu_si512((const void*)from);
-            for (unsigned int i = 0; i < bpEvalRows; ++i)
-            {
-                const __m512i v = _mm512_maskz_permutexvar_epi8((__mmask64)keptMask, idx, _mm512_loadu_si512((const void*)bpLanes()[i]));
-                _mm256_storeu_si256((__m256i*)(void*)bpLanes32()[i], _mm512_castsi512_si256(v));
-            }
-        }
-        else
-        {
-            const __m256i idx = _mm256_loadu_si256((const __m256i*)(const void*)from);
-            for (unsigned int i = 0; i < bpEvalRows; ++i)
-            {
-                const __m256i v = _mm256_maskz_permutexvar_epi8((__mmask32)keptMask, idx, _mm256_loadu_si256((const __m256i*)(const void*)bpLanes32()[i]));
-                _mm256_storeu_si256((__m256i*)(void*)bpLanes32()[i], v);
-            }
-        }
-        unsigned long long keptBatchLanes = 0;
-        unsigned int c = 0;
-        for (unsigned long long km = keep; km; km &= km - 1)
-        {
-            const unsigned int o = (unsigned int)_tzcnt_u64(km);
-            const unsigned int b = batchLane(o);
-            keptBatchLanes |= 1ULL << b;
-            if (o != c)
-            {
-                laneCount[c] = laneCount[o];
-                laneSum[c] = laneSum[o];
-                laneBits[c] = laneBits[o];
-                laneTgt[c] = laneTgt[o];
-                copyMem(ringBits[c], ringBits[o], sizeof(ringBits[0]));
-                laneBorn[c] = laneBorn[o];
-            }
-            laneMap[c] = b;
+            lrsAccum1(base, stride, c * 8, taps, count, srcBits, outLo + c * 8, outHi + c * 8);
             ++c;
         }
-        slidingLanes = runs.pack(slidingLanes);
-        bpExploitKept = runs.pack(laneMapped ? bpExploitKept : bpExploitLanes);
-        LaneRuns& batchRuns = compactBatchRuns;
-        batchRuns.build(keptBatchLanes);
-        buildFixRecords(&batchRuns);
-        bpNumKept = c;
-        bpLanesHeld = c;
-        bpRelevant = laneMaskOf(c);
-        laneMapped = true;
     }
 
-    // Lanes whose own tick count reaches maxNumberOfTicks on batch clock tick ticks finish with an invalid rating,
-    // bpDeadline moves to the next lane's limit.
-    void timeoutDue(__mmask64& activeMask, unsigned long long ticks)
+    void lrsCopiesOfU(unsigned long long upTo)
     {
-        unsigned long long next = ~0ULL;
-        unsigned long long active = (unsigned long long)activeMask;
-        for (unsigned long long am = active; am; am &= am - 1)
+        lrsMakeCopies(&lrsU[0][0][0], lrsCopyWords, lrsUCopied, upTo);
+        unsigned long long valid = lrsULen / 64;
+        if (valid > upTo)
         {
-            const unsigned int c = (unsigned int)_tzcnt_u64(am);
-            const unsigned long long due = laneBorn[c] + maxNumberOfTicks;
-            if (due <= ticks)
-            {
-                dropLane(batchLane(c));
-                active &= ~(1ULL << c);
-            }
-            else if (due < next)
-            {
-                next = due;
-            }
+            valid = upTo;
         }
-        activeMask = (__mmask64)active;
-        bpDeadline = next;
+        if (valid > lrsUCopied)
+        {
+            lrsUCopied = valid;
+        }
     }
 
-    // Fix-ups of the lanes in keep only, moved to lanes 0.. in order, the others are removed, and the touched slots
-    // and dirty neurons follow.
-    void keepFixups(unsigned long long keep)
+    // Bit 3 k + r of out is bit k of v_r.
+    static void lrsInterleave3(const unsigned long long* v0, const unsigned long long* v1, const unsigned long long* v2,
+        unsigned long long* out, unsigned long long words)
     {
-        for (unsigned int i = 0; i < numWireTouchedSlots; ++i)
+        constexpr unsigned long long m0 = 0x9249249249249249ULL;
+        constexpr unsigned long long m1 = 0x2492492492492492ULL;
+        constexpr unsigned long long m2 = 0x4924924924924924ULL;
+        for (unsigned long long j = 0; j < words; ++j)
         {
-            const unsigned int slot = wireTouchedSlots[i];
-            wireFixupHead[slot] = -1;
-            wireIsDirty[slot / numberOfNeighbors] = 0;
+            const unsigned long long a = v0[j];
+            const unsigned long long b = v1[j];
+            const unsigned long long c = v2[j];
+            out[3 * j + 0] = _pdep_u64(a, m0) | _pdep_u64(b, m1) | _pdep_u64(c, m2);
+            out[3 * j + 1] = _pdep_u64(a >> 22, m2) | _pdep_u64(b >> 21, m0) | _pdep_u64(c >> 21, m1);
+            out[3 * j + 2] = _pdep_u64(a >> 43, m1) | _pdep_u64(b >> 43, m2) | _pdep_u64(c >> 42, m0);
         }
-        unsigned int count = 0;
-        for (unsigned int k = 0; k < numWireFixups; ++k)
-        {
-            const unsigned long long m = _pext_u64(wireFixups[k].laneMask, keep);
-            if (m == 0)
-            {
-                continue;
-            }
-            WireFixup& f = wireFixups[count];
-            f = wireFixups[k];
-            f.laneMask = m;
-            f.next = wireFixupHead[f.slot];
-            wireFixupHead[f.slot] = (int)count;
-            ++count;
-        }
-        numWireFixups = count;
-        unsigned int slots = 0;
-        for (unsigned int i = 0; i < numWireTouchedSlots; ++i)
-        {
-            const unsigned int slot = wireTouchedSlots[i];
-            if (wireFixupHead[slot] >= 0)
-            {
-                wireTouchedSlots[slots] = slot;
-                ++slots;
-                wireIsDirty[slot / numberOfNeighbors] = 1;
-            }
-        }
-        numWireTouchedSlots = slots;
     }
 
-    // Adds lanes from nLanes on for the walk's next steps from bpStepCursor, folding neutral steps as
-    // collectWiringDeviations does, pendingTouches bounds the fix-ups a lane adds besides its own step's. Returns the
-    // lane count.
-    unsigned int addRefillLanes(unsigned int nLanes, unsigned int pendingTouches)
+    // Taps of a polynomial split by exponent mod 3, exponent i as i / 3.
+    template<unsigned long long M>
+    static void lrsSplitTaps(const unsigned long long* lo, const unsigned long long* hi, unsigned int bits, LrsTap (&taps)[3][M],
+        unsigned int* counts)
     {
-        const unsigned int L = bpL;
-        while (nLanes < SIMD_LANES && bpStepCursor < numberOfMutations)
+        counts[0] = 0;
+        counts[1] = 0;
+        counts[2] = 0;
+        for (unsigned int w = 0; w * 64 < bits; ++w)
         {
-            if (numWireFixups + pendingTouches + L > SIMD_MAX_FIXUPS)
+            unsigned long long m = lo[w] | hi[w];
+            if (w * 64 + 64 > bits)
             {
-                break;
+                m &= (1ULL << (bits - w * 64)) - 1;
             }
-            snapshotPrev();
-            for (unsigned int i = 0; i < L; ++i)
+            while (m != 0)
             {
-                mutateWiring(mutationSeed[bpStepCursor * BPP9000_MAX_CHANGES_PER_STEP + i]);
+                const unsigned int k = (unsigned int)_tzcnt_u64(m);
+                m &= m - 1;
+                const unsigned int i = w * 64 + k;
+                const unsigned int r = i % 3;
+                LrsTap& tap = taps[r][counts[r]];
+                ++counts[r];
+                tap.e = (unsigned short)(i / 3);
+                tap.neg = (unsigned short)(((lo[w] >> k) & 1) ? 0 : 1);
             }
-            localTouchCount = 0;
-            diffU32(neighborIndices, prevNeighborIndices, numberOfLinks, [&](unsigned long long flatSlot)
-            {
-                localTouchIndex[localTouchCount] = (unsigned int)flatSlot;
-                ++localTouchCount;
-            });
-            bool anyInCone = false;
-            for (unsigned int i = 0; i < localTouchCount; ++i)
-            {
-                if (cone[localTouchIndex[i] / (unsigned int)numberOfNeighbors])
-                {
-                    anyInCone = true;
-                    break;
-                }
-            }
-            if (bpCurValid && !anyInCone)
-            {
-                for (unsigned int i = 0; i < localTouchCount; ++i)
-                {
-                    undoLog[undoLogLen].index = localTouchIndex[i];
-                    undoLog[undoLogLen].oldValue = prevNeighborIndices[localTouchIndex[i]];
-                    ++undoLogLen;
-                }
-                pendingTouches += localTouchCount;
-                ++bpStepCursor;
-                continue;
-            }
-            laneUndoMarker[nLanes] = undoLogLen;
-            laneStepOf[nLanes] = bpStepCursor;
-            const unsigned int j = nLanes;
-            diffU32(neighborIndices, batchNeighborIndices, numberOfLinks, [&](unsigned long long flatSlot)
-            {
-                const unsigned int altOffset = (unsigned int)neighborIndices[flatSlot];
-                const bool firstTouch = (wireFixupHead[flatSlot] < 0);
-                int k = wireFixupHead[flatSlot];
-                int found = -1;
-                while (k >= 0)
-                {
-                    if (wireFixups[k].altOffset == altOffset)
-                    {
-                        found = k;
-                        break;
-                    }
-                    k = wireFixups[k].next;
-                }
-                if (found >= 0)
-                {
-                    wireFixups[found].laneMask |= (1ULL << j);
-                }
-                else if (numWireFixups < SIMD_MAX_FIXUPS)
-                {
-                    if (firstTouch)
-                    {
-                        wireTouchedSlots[numWireTouchedSlots++] = (unsigned int)flatSlot;
-                        wireIsDirty[flatSlot / numberOfNeighbors] = 1;
-                    }
-                    const unsigned int idx = numWireFixups++;
-                    wireFixups[idx].altOffset = altOffset;
-                    wireFixups[idx].slot = (unsigned int)flatSlot;
-                    wireFixups[idx].laneMask = (1ULL << j);
-                    wireFixups[idx].next = wireFixupHead[flatSlot];
-                    wireFixupHead[flatSlot] = (int)idx;
-                }
-            });
-            pendingTouches = localTouchCount;
-            ++nLanes;
-            rollbackPrev();
-            ++bpStepCursor;
         }
-        return nLanes;
     }
 
-    // Refills a 64-lane reject batch on batch clock tick ticks: the lanes in keep (every lane that can change the
-    // outcome, none known accepted) move to lanes 0.. in step order with their trits and bookkeeping, the walk's next
-    // steps take the lanes after them from UNKNOWN, and the evaluated rows and fix-up records are rebuilt for the new
-    // lane set. Returns false, changing nothing, when no step is left.
-    bool refillLanes(__mmask64& activeMask, unsigned long long keep, unsigned long long ticks)
+    // Extends U to outBits <= 3 lrsULen bits: U(x) = Q(x)^2 U(x^3).
+    void lrsTripleU(unsigned long long outBits)
     {
-        if (bpStepCursor >= numberOfMutations)
+        const unsigned long long vBits = (outBits + 2) / 3;
+        const unsigned long long vWords = (vBits + 63) / 64;
+        const unsigned long long vChunks = (vWords + 7) / 8;
+        lrsCopiesOfU(vChunks * 8);
+        for (unsigned int r = 0; r < 3; ++r)
         {
-            return false;
+            lrsAccumRange(&lrsU[0][0][0], lrsCopyWords, vChunks, lrsTapQ2[r], lrsTapQ2Count[r], lrsULen, lrsV[r][0], lrsV[r][1]);
         }
-        unsigned int dirtySlots = 0;
-        diffU32(neighborIndices, batchNeighborIndices, numberOfLinks, [&](unsigned long long)
+        for (unsigned int p = 0; p < 2; ++p)
         {
-            ++dirtySlots;
-        });
-        auto& from = refillFrom;
-        setMem(from, sizeof(from), 0);
-        unsigned int kept = 0;
-        for (unsigned long long km = keep; km; km &= km - 1)
-        {
-            from[kept] = (unsigned char)_tzcnt_u64(km);
-            ++kept;
+            lrsInterleave3(lrsV[0][p], lrsV[1][p], lrsV[2][p], lrsU[p][0] + lrsGuard, vWords);
         }
-        const __mmask64 keptMask = laneMaskOf(kept);
-        const __m512i idx = _mm512_loadu_si512((const void*)from);
-        const unsigned int oldEvalRows = bpEvalRows;
-        for (unsigned int i = 0; i < oldEvalRows; ++i)
-        {
-            const __m512i v = _mm512_maskz_permutexvar_epi8(keptMask, idx, _mm512_loadu_si512((const void*)bpLanes()[i]));
-            _mm512_storeu_si512((void*)(vsRows + (unsigned long long)i * 64), v);
-        }
-        for (unsigned int c = 0; c < kept; ++c)
-        {
-            const unsigned int o = from[c];
-            if (o != c)
-            {
-                laneCount[c] = laneCount[o];
-                laneSum[c] = laneSum[o];
-                laneBits[c] = laneBits[o];
-                laneTgt[c] = laneTgt[o];
-                // ringBits holds whole words of the bits graded so far.
-                const unsigned long long graded = (laneCount[o] > (int)bpF0) ? (unsigned long long)laneCount[o] - bpF0 : 0;
-                copyMem(ringBits[c], ringBits[o], (graded / 64) * sizeof(ringBits[0][0]));
-                laneStepOf[c] = laneStepOf[o];
-                laneUndoMarker[c] = laneUndoMarker[o];
-                laneBorn[c] = laneBorn[o];
-            }
-        }
-        slidingLanes = _pext_u64(slidingLanes, keep);
-        keepFixups(keep);
-        const unsigned int nLanes = addRefillLanes(kept, dirtySlots);
+        lrsULen = outBits;
+    }
 
-        for (unsigned int i = 0; i < (unsigned int)populationThreshold; ++i)
+    // Extends U to at least bits bits.
+    void lrsGrowU(unsigned long long bits)
+    {
+        while (lrsULen < bits)
         {
-            refillOldRow[ordNeuron[i]] = (unsigned short)i;
-        }
-        buildEvalSet();
-        buildOrder(wireEvalSet);
-        buildLaneLive();
-        buildFixRecords(nullptr);
-        const __m512i unknown = _mm512_set1_epi8((char)(TRIT_UNKNOWN * 5));
-        for (unsigned int i = 0; i < bpEvalRows; ++i)
-        {
-            const unsigned int o = refillOldRow[ordNeuron[i]];
-            __m512i v = unknown;
-            if (o < oldEvalRows)
+            unsigned long long next = bits;
+            unsigned long long down = (next + 2) / 3;
+            while (down > lrsULen)
             {
-                v = _mm512_mask_mov_epi8(unknown, keptMask, _mm512_loadu_si512((const void*)(vsRows + (unsigned long long)o * 64)));
+                next = down;
+                down = (next + 2) / 3;
             }
-            _mm512_storeu_si512((void*)bpLanes()[i], v);
+            lrsTripleU(next);
         }
+    }
 
-        unsigned long long exploit = 0;
-        unsigned long long next = ~0ULL;
-        for (unsigned int c = 0; c < nLanes; ++c)
+    // The taps of C, and lrsProd = C times the prefix.
+    void lrsQTapsAndProduct(unsigned int cw, unsigned int prefixChunks)
+    {
+        lrsTapQCount = 0;
+        for (unsigned int w = 0; w < cw; ++w)
         {
-            if (c >= kept)
+            unsigned long long m = lrsC[0][w] | lrsC[1][w];
+            while (m != 0)
             {
-                laneCount[c] = 0;
-                laneSum[c] = 0;
-                laneBits[c] = 0;
-                laneTgt[c] = targetPack[0];
-                laneBorn[c] = ticks;
+                const unsigned int k = (unsigned int)_tzcnt_u64(m);
+                m &= m - 1;
+                LrsTap& tap = lrsTapQ[lrsTapQCount];
+                ++lrsTapQCount;
+                tap.e = (unsigned short)(w * 64 + k);
+                tap.neg = (unsigned short)(((lrsC[0][w] >> k) & 1) ? 0 : 1);
             }
-            if (laneStepOf[c] >= bpK)
-            {
-                exploit |= 1ULL << c;
-            }
-            const unsigned long long due = laneBorn[c] + maxNumberOfTicks;
-            next = (due < next) ? due : next;
         }
-        bpRetired += bpNumLanes - kept;
-        bpNumLanes = nLanes;
-        bpLanesHeld = nLanes;
-        bpLaneRange = laneMaskOf(nLanes);
-        bpExploitLanes = exploit;
-        bpFinishedLanes = 0;
-        bpAcceptLanes = 0;
-        bpRelevant = laneMaskOf(nLanes);
-        bpDeadline = next;
-        bpCheckEpoch = ticks;
-        activeMask = laneMaskOf(nLanes);
+        for (unsigned int c = 0; c < prefixChunks; ++c)
+        {
+            lrsAccum1(&lrsP[0][0][0], lrsSmallWords, c * 8, lrsTapQ, lrsTapQCount, ~0ULL, lrsProd[0] + c * 8, lrsProd[1] + c * 8);
+        }
+    }
+
+    bool lrsProductZero(unsigned int from, unsigned int to) const
+    {
+        for (unsigned int w = from >> 6; w * 64 < to; ++w)
+        {
+            unsigned long long m = lrsProd[0][w] | lrsProd[1][w];
+            if (w == (from >> 6))
+            {
+                m &= ~0ULL << (from & 63);
+            }
+            if (w * 64 + 64 > to)
+            {
+                m &= (1ULL << (to - w * 64)) - 1;
+            }
+            if (m != 0)
+            {
+                return false;
+            }
+        }
         return true;
     }
 
-    // Runs a batch of nLanes lanes, bpWidth wide, from the start state in buffer 0 with frame f0.
-    void runBatch(unsigned int nLanes, unsigned long long f0)
+    // The shortest recurrence C of the prefix in lrsP. Leaves C, its taps and lrsProd, returns its length L.
+    unsigned int lrsShortestRecurrenceWide(unsigned int terms, unsigned int cw, unsigned int prefixChunks)
     {
-        bpF0 = f0;
-        laneMapped = false;
-        bpRelevant = laneMaskOf(nLanes);
-        setMem(laneCount, sizeof(laneCount), 0);
-        setMem(laneSum, sizeof(laneSum), 0);
-        setMem(laneBits, sizeof(laneBits), 0);
-        for (unsigned int l = 0; l < SIMD_LANES; ++l)
+        const unsigned long long* sLo = lrsP[0][0] + lrsGuard;
+        const unsigned long long* sHi = lrsP[1][0] + lrsGuard;
+        for (unsigned int w = 0; w < lrsCoefWords; ++w)
         {
-            laneTgt[l] = targetPack[0];
+            lrsC[0][w] = 0;
+            lrsC[1][w] = 0;
+            lrsB[0][w] = 0;
+            lrsB[1][w] = 0;
+            lrsR[0][w] = 0;
+            lrsR[1][w] = 0;
         }
-        setMem(laneBorn, sizeof(laneBorn), 0);
-        bpDeadline = maxNumberOfTicks;
-        bpRetired = 0;
-        bpCheckEpoch = 0;
-        slidingLanes = 0;
-        bpFinishedLanes = 0;
-        bpAcceptLanes = 0;
-        bpLanesHeld = nLanes;
-        if (bpWidth == 32)
+        lrsC[0][0] = 1;
+        lrsB[0][0] = 2;   // x B with B = 1
+        unsigned int L = 0;
+        unsigned int bInv = 1;
+        bool settled = false;
+        unsigned int zeroRun = 0;
+        unsigned int triedL = ~0U;
+        for (unsigned int n = 0; n < terms; ++n)
         {
-            runTicks<Lanes32>(laneMaskOf(nLanes), 0, bpLanes32());
-        }
-        else
-        {
-            runTicks<Lanes64>(laneMaskOf(nLanes), 0, bpLanes());
-        }
-    }
-
-    // Ticks the batch from state, which holds the state after tick startTicks, until every lane finishes, times out,
-    // or the batch is decided. A 64-lane batch goes on 32 lanes wide once at most 32 lanes can change its outcome,
-    // and a batch finishes on the tail engine or the single-network engine once at most npTailLanes lanes can.
-    template<typename W>
-    void runTicks(__mmask64 active, unsigned long long startTicks, unsigned char (*state)[W::lanes])
-    {
-        unsigned int io = intIdx[outputNeuron];
-        const unsigned long long f0 = bpF0;
-        unsigned long long ticks = startTicks;
-        bool dirty = true;
-        while (active)
-        {
-            ++ticks;
-            if (ticks >= bpDeadline)
+            for (unsigned int k = 1; k < cw; ++k)
             {
-                timeoutDue(active, ticks);
-                dirty = true;
-                if ((unsigned long long)active == 0)
+                const unsigned int w = cw - k;
+                lrsR[0][w] = (lrsR[0][w] << 1) | (lrsR[0][w - 1] >> 63);
+                lrsR[1][w] = (lrsR[1][w] << 1) | (lrsR[1][w - 1] >> 63);
+            }
+            lrsR[0][0] = (lrsR[0][0] << 1) | ((sLo[n >> 6] >> (n & 63)) & 1);
+            lrsR[1][0] = (lrsR[1][0] << 1) | ((sHi[n >> 6] >> (n & 63)) & 1);
+            unsigned int p1 = 0;
+            unsigned int p2 = 0;
+            for (unsigned int w = 0; w < cw; ++w)
+            {
+                p1 += (unsigned int)_mm_popcnt_u64((lrsC[0][w] & lrsR[0][w]) | (lrsC[1][w] & lrsR[1][w]));
+                p2 += (unsigned int)_mm_popcnt_u64((lrsC[0][w] & lrsR[1][w]) | (lrsC[1][w] & lrsR[0][w]));
+            }
+            const unsigned int d = (p1 + 2 * p2) % 3;
+            ++zeroRun;
+            if (d != 0)
+            {
+                zeroRun = 0;
+                const unsigned int f = (d * bInv) % 3;      // d / b
+                const unsigned int pa = (f == 2) ? 0 : 1;   // C -= f B
+                if (2 * L <= n)
                 {
+                    for (unsigned int w = 0; w < cw; ++w)
+                    {
+                        const unsigned long long oldLo = lrsC[0][w];
+                        const unsigned long long oldHi = lrsC[1][w];
+                        lrsAdd(lrsC[0][w], lrsC[1][w], lrsB[pa][w], lrsB[pa ^ 1][w]);
+                        lrsB[0][w] = oldLo;
+                        lrsB[1][w] = oldHi;
+                    }
+                    L = n + 1 - L;
+                    bInv = d;
+                }
+                else
+                {
+                    for (unsigned int w = 0; w < cw; ++w)
+                    {
+                        lrsAdd(lrsC[0][w], lrsC[1][w], lrsB[pa][w], lrsB[pa ^ 1][w]);
+                    }
+                }
+            }
+            for (unsigned int k = 1; k < cw; ++k)
+            {
+                const unsigned int w = cw - k;
+                lrsB[0][w] = (lrsB[0][w] << 1) | (lrsB[0][w - 1] >> 63);
+                lrsB[1][w] = (lrsB[1][w] << 1) | (lrsB[1][w - 1] >> 63);
+            }
+            lrsB[0][0] <<= 1;
+            lrsB[1][0] <<= 1;
+            if (zeroRun >= 8 && triedL != L && n + 16 < terms)
+            {
+                triedL = L;
+                lrsQTapsAndProduct(cw, prefixChunks);
+                if (lrsProductZero(L, terms))
+                {
+                    settled = true;
                     break;
                 }
             }
+        }
+        if (!settled)
+        {
+            lrsQTapsAndProduct(cw, prefixChunks);
+        }
+        return L;
+    }
+
+    // The same for CW words, without a branch on the discrepancy.
+    template<unsigned int CW>
+    unsigned int lrsShortestRecurrenceRegs(unsigned int terms, unsigned int prefixChunks)
+    {
+        const unsigned long long* sLo = lrsP[0][0] + lrsGuard;
+        const unsigned long long* sHi = lrsP[1][0] + lrsGuard;
+        unsigned long long c0[CW];
+        unsigned long long c1[CW];
+        unsigned long long b0[CW];
+        unsigned long long b1[CW];
+        unsigned long long r0[CW];
+        unsigned long long r1[CW];
+        for (unsigned int w = 0; w < CW; ++w)
+        {
+            c0[w] = 0;
+            c1[w] = 0;
+            b0[w] = 0;
+            b1[w] = 0;
+            r0[w] = 0;
+            r1[w] = 0;
+        }
+        c0[0] = 1;
+        b0[0] = 2;   // x B with B = 1
+        unsigned long long L = 0;
+        unsigned long long bInv = 1;
+        unsigned long long zeroRun = 0;
+        unsigned long long triedL = ~0ULL;
+        for (unsigned int n = 0; n < terms; ++n)
+        {
+            for (unsigned int k = 1; k < CW; ++k)
+            {
+                const unsigned int w = CW - k;
+                r0[w] = (r0[w] << 1) | (r0[w - 1] >> 63);
+                r1[w] = (r1[w] << 1) | (r1[w - 1] >> 63);
+            }
+            r0[0] = (r0[0] << 1) | ((sLo[n >> 6] >> (n & 63)) & 1);
+            r1[0] = (r1[0] << 1) | ((sHi[n >> 6] >> (n & 63)) & 1);
+            unsigned long long p1 = 0;
+            unsigned long long p2 = 0;
+            for (unsigned int w = 0; w < CW; ++w)
+            {
+                p1 += _mm_popcnt_u64((c0[w] & r0[w]) | (c1[w] & r1[w]));
+                p2 += _mm_popcnt_u64((c0[w] & r1[w]) | (c1[w] & r0[w]));
+            }
+            const unsigned long long d = (p1 + 2 * p2) % 3;
+            const unsigned long long f = (d * bInv) % 3;                   // d / b
+            const unsigned long long nz = 0ULL - (unsigned long long)(d != 0);
+            const unsigned long long neg = 0ULL - (unsigned long long)(f == 1);   // C -= f B
+            const unsigned long long lc = nz & (0ULL - (unsigned long long)(2 * L <= n));
+            for (unsigned int w = 0; w < CW; ++w)
+            {
+                const unsigned long long oldLo = c0[w];
+                const unsigned long long oldHi = c1[w];
+                const unsigned long long aLo = ((b0[w] & ~neg) | (b1[w] & neg)) & nz;
+                const unsigned long long aHi = ((b1[w] & ~neg) | (b0[w] & neg)) & nz;
+                lrsAdd(c0[w], c1[w], aLo, aHi);
+                b0[w] = (oldLo & lc) | (b0[w] & ~lc);
+                b1[w] = (oldHi & lc) | (b1[w] & ~lc);
+            }
+            L = (lc & (n + 1 - L)) | (~lc & L);
+            bInv = (lc & d) | (~lc & bInv);
+            zeroRun = ~nz & (zeroRun + 1);
+            for (unsigned int k = 1; k < CW; ++k)
+            {
+                const unsigned int w = CW - k;
+                b0[w] = (b0[w] << 1) | (b0[w - 1] >> 63);
+                b1[w] = (b1[w] << 1) | (b1[w - 1] >> 63);
+            }
+            b0[0] <<= 1;
+            b1[0] <<= 1;
+            if (zeroRun >= 8 && triedL != L && n + 16 < terms)
+            {
+                triedL = L;
+                for (unsigned int w = 0; w < CW; ++w)
+                {
+                    lrsC[0][w] = c0[w];
+                    lrsC[1][w] = c1[w];
+                }
+                lrsQTapsAndProduct(CW, prefixChunks);
+                if (lrsProductZero((unsigned int)L, terms))
+                {
+                    return (unsigned int)L;
+                }
+            }
+        }
+        for (unsigned int w = 0; w < CW; ++w)
+        {
+            lrsC[0][w] = c0[w];
+            lrsC[1][w] = c1[w];
+        }
+        lrsQTapsAndProduct(CW, prefixChunks);
+        return (unsigned int)L;
+    }
+
+    // The recurrence of the prefix, terms being twice an upper bound of L. After eight zero discrepancies in a row the
+    // rest is tried at once: C fits the prefix when C times the prefix is zero on [L, terms).
+    void lrsRecurrence(unsigned int terms)
+    {
+        const unsigned int cw = terms / 128 + 1;
+        const unsigned int prefixChunks = (terms + 511) / 512;
+        lrsMakeCopies(&lrsP[0][0][0], lrsSmallWords, 0, prefixChunks * 8);
+        unsigned int L = 0;
+        if (cw == 1)
+        {
+            L = lrsShortestRecurrenceRegs<1>(terms, prefixChunks);
+        }
+        else if (cw == 2)
+        {
+            L = lrsShortestRecurrenceRegs<2>(terms, prefixChunks);
+        }
+        else if (cw == 3)
+        {
+            L = lrsShortestRecurrenceRegs<3>(terms, prefixChunks);
+        }
+        else
+        {
+            L = lrsShortestRecurrenceWide(terms, cw, prefixChunks);
+        }
+        lrsPolynomials(L, cw);
+    }
+
+    // The taps of N, Q^2 and A from Q = C and lrsProd.
+    void lrsPolynomials(unsigned int L, unsigned int cw)
+    {
+        lrsL = L;
+
+        // N: the product's terms below L.
+        lrsTapNCount = 0;
+        for (unsigned int w = 0; w * 64 < L; ++w)
+        {
+            unsigned long long m = lrsProd[0][w] | lrsProd[1][w];
+            if (w * 64 + 64 > L)
+            {
+                m &= (1ULL << (L - w * 64)) - 1;
+            }
+            while (m != 0)
+            {
+                const unsigned int k = (unsigned int)_tzcnt_u64(m);
+                m &= m - 1;
+                LrsTap& tap = lrsTapN[lrsTapNCount];
+                ++lrsTapNCount;
+                tap.e = (unsigned short)(w * 64 + k);
+                tap.neg = (unsigned short)(((lrsProd[0][w] >> k) & 1) ? 0 : 1);
+            }
+        }
+
+        // Q^2 and A = N Q^2, their taps split by exponent mod 3.
+        const unsigned int squareChunks = (2 * L + 1 + 511) / 512;
+        const unsigned int aChunks = (3 * L + 511) / 512;
+        const unsigned long long smallWords = lrsSmallWords - lrsGuard;
+        for (unsigned long long w = 0; w < smallWords; ++w)
+        {
+            lrsQ[0][0][lrsGuard + w] = (w < cw) ? lrsC[0][w] : 0;
+            lrsQ[1][0][lrsGuard + w] = (w < cw) ? lrsC[1][w] : 0;
+        }
+        lrsMakeCopies(&lrsQ[0][0][0], lrsSmallWords, 0, squareChunks * 8);
+        setMem(lrsQ2[0][0] + lrsGuard, (lrsPolyWords - lrsGuard) * 8, 0);
+        setMem(lrsQ2[1][0] + lrsGuard, (lrsPolyWords - lrsGuard) * 8, 0);
+        for (unsigned int c = 0; c < squareChunks; ++c)
+        {
+            lrsAccum1(&lrsQ[0][0][0], lrsSmallWords, c * 8, lrsTapQ, lrsTapQCount, ~0ULL, lrsQ2[0][0] + lrsGuard + c * 8,
+                lrsQ2[1][0] + lrsGuard + c * 8);
+        }
+        lrsSplitTaps(lrsQ2[0][0] + lrsGuard, lrsQ2[1][0] + lrsGuard, 2 * L + 1, lrsTapQ2, lrsTapQ2Count);
+        lrsMakeCopies(&lrsQ2[0][0][0], lrsPolyWords, 0, aChunks * 8);
+        for (unsigned int c = 0; c < aChunks; ++c)
+        {
+            lrsAccum1(&lrsQ2[0][0][0], lrsPolyWords, c * 8, lrsTapN, lrsTapNCount, ~0ULL, lrsA[0] + c * 8, lrsA[1] + c * 8);
+        }
+        lrsSplitTaps(lrsA[0], lrsA[1], 3 * L, lrsTapA, lrsTapACount);
+    }
+
+    // lrsTgtBad marks the targets no emit can match.
+    void lrsLoadTargets()
+    {
+        setMem(lrsTgt, sizeof(lrsTgt), 0);
+        setMem(lrsTgtBad, sizeof(lrsTgtBad), 0);
+        for (unsigned long long k = 0; k < sequenceLength; ++k)
+        {
+            if (targetOutputs[k] == 1)
+            {
+                lrsTgt[k >> 6] |= 1ULL << (k & 63);
+            }
+            else if (targetOutputs[k] != 0)
+            {
+                lrsTgtBad[k >> 6] |= 1ULL << (k & 63);
+            }
+        }
+    }
+
+    // The first output trits of a lane as the prefix, lrsP copy 0.
+    void lrsLoadPrefix(unsigned int lane, unsigned int terms)
+    {
+        const __m512i sel = _mm512_set1_epi64((long long)(1ULL << lane));
+        const unsigned int words = (terms + 63) / 64;
+        const unsigned int end = ((terms + 511) / 512) * 8;
+        for (unsigned int p = 0; p < 2; ++p)
+        {
+            unsigned long long* s = lrsP[p][0] + lrsGuard;
+            // The words past terms in the last chunk are zero.
+            _mm512_storeu_si512((void*)(s + end - 8), _mm512_setzero_si512());
+            for (unsigned int w = 0; w < words; ++w)
+            {
+                unsigned long long m = 0;
+                for (unsigned int k = 0; k < 8; ++k)
+                {
+                    const __m512i v = _mm512_loadu_si512((const void*)&bpOutPlane[p][w * 64 + 8 * k]);
+                    m |= (unsigned long long)_mm512_test_epi64_mask(v, sel) << (8 * k);
+                }
+                if (w * 64 + 64 > terms)
+                {
+                    m &= (1ULL << (terms - w * 64)) - 1;
+                }
+                s[w] = m;
+            }
+        }
+    }
+
+    // The words before every shifted copy read as zero.
+    void lrsClearGuards()
+    {
+        for (unsigned int p = 0; p < 2; ++p)
+        {
+            for (unsigned int b = 0; b < 8; ++b)
+            {
+                setMem(lrsU[p][b], lrsGuard * 8, 0);
+                setMem(lrsQ[p][b], lrsGuard * 8, 0);
+                setMem(lrsP[p][b], lrsGuard * 8, 0);
+                setMem(lrsQ2[p][b], lrsGuard * 8, 0);
+            }
+        }
+    }
+
+    // The next chunk of the W_r and S, or four when the previous rating needed that many.
+    void lrsStepW()
+    {
+        const bool four = (lrsYWords + 32) * 192 <= lrsLastTicks - lrsLastTicks / 32;
+        const unsigned long long yEnd = lrsYWords + (four ? 32 : 8);
+        if (yEnd * 64 > lrsULen)
+        {
+            unsigned long long nb = (lrsULen < 4096) ? lrsULen * 3 : ((lrsULen + lrsULen / 8 + 511) / 512) * 512;
+            if (nb < yEnd * 64)
+            {
+                nb = yEnd * 64;
+            }
+            if (nb > lrsYMax * 64)
+            {
+                nb = lrsYMax * 64;
+            }
+            lrsGrowU(nb);
+        }
+        lrsCopiesOfU(yEnd);
+        for (unsigned int r = 0; r < 3; ++r)
+        {
+            if (four)
+            {
+                lrsAccum4(&lrsU[0][0][0], lrsCopyWords, lrsYWords, lrsTapA[r], lrsTapACount[r], ~0ULL, lrsW[r][0], lrsW[r][1]);
+            }
+            else
+            {
+                lrsAccum1(&lrsU[0][0][0], lrsCopyWords, lrsYWords, lrsTapA[r], lrsTapACount[r], ~0ULL, lrsW[r][0], lrsW[r][1]);
+            }
+        }
+        for (unsigned int p = 0; p < 2; ++p)
+        {
+            lrsInterleave3(lrsW[0][p], lrsW[1][p], lrsW[2][p], lrsS[p] + 3 * lrsYWords, yEnd - lrsYWords);
+        }
+        lrsYWords = yEnd;
+    }
+
+    // At least need emits in lrsE, false on a timeout.
+    bool lrsEnsure(unsigned long long need)
+    {
+        while (lrsEmits < need)
+        {
+            if (lrsSDone * 64 >= lrsTicks)
+            {
+                return false;
+            }
+            if (lrsSDone == 3 * lrsYWords)
+            {
+                lrsStepW();
+            }
+            unsigned long long pos = lrsEmits;
+            unsigned long long done = lrsSDone;
+            unsigned long long open = lrsE[pos >> 6];
+            while (done < 3 * lrsYWords && pos < need)
+            {
+                const unsigned long long base = done * 64;
+                if (base >= lrsTicks)
+                {
+                    break;
+                }
+                unsigned long long valid = ~0ULL;
+                if (base + 64 > lrsTicks)
+                {
+                    valid = (1ULL << (lrsTicks - base)) - 1;
+                }
+                const unsigned long long mask = ~lrsS[1][done] & valid;
+                const unsigned long long bits = _pext_u64(lrsS[0][done], mask);
+                const unsigned int cnt = (unsigned int)_mm_popcnt_u64(mask);
+                const unsigned int off = (unsigned int)(pos & 63);
+                open |= bits << off;
+                if (off + cnt >= 64)
+                {
+                    lrsE[pos >> 6] = open;
+                    open = (off != 0) ? (bits >> (64 - off)) : 0;
+                }
+                pos += cnt;
+                ++done;
+            }
+            lrsE[pos >> 6] = open;
+            lrsEmits = pos;
+            lrsSDone = done;
+        }
+        return true;
+    }
+
+    unsigned int lrsMismatch(unsigned long long k) const
+    {
+        const unsigned long long w = (lrsE[k >> 6] ^ lrsTgt[k >> 6]) | lrsTgtBad[k >> 6];
+        return (unsigned int)((w >> (k & 63)) & 1);
+    }
+
+    // Rates a lane from frame startShift as advanceShift rates its network.
+    Rating rateLane(unsigned int lane, unsigned long long startShift)
+    {
+        // A shortest recurrence of the prefix, of length L, fits all of S when L + c <= terms, c being the lane's cone
+        // size. 2 c terms are always enough.
+        const unsigned int c = laneCone[lane];
+        if (lrsGroup != lane / 8)
+        {
+            lrsGroupRecurrences(lane / 8);
+        }
+        const unsigned int terms = laneTerms[lane];
+        const unsigned int L = (unsigned int)lrsGL[lane % 8];
+        if (L + c <= terms)
+        {
+            const unsigned int cw = terms / 128 + 1;
+            for (unsigned int w = 0; w < cw; ++w)
+            {
+                lrsC[0][w] = lrsGroupRow(0, 0)[w][lane % 8];
+                lrsC[1][w] = lrsGroupRow(0, 1)[w][lane % 8];
+            }
+            lrsLoadPrefix(lane, terms);
+            const unsigned int prefixChunks = (terms + 511) / 512;
+            lrsMakeCopies(&lrsP[0][0][0], lrsSmallWords, 0, prefixChunks * 8);
+            lrsQTapsAndProduct(cw, prefixChunks);
+            lrsPolynomials(L, cw);
+        }
+        else
+        {
+            simulateTo(2 * bpMostCone);
+            lrsLoadPrefix(lane, 2 * c);
+            lrsRecurrence(2 * c);
+        }
+        lrsU[0][0][lrsGuard] = 1;
+        lrsU[1][0][lrsGuard] = 0;
+        lrsULen = 1;
+        lrsUCopied = 0;
+        unsigned long long first = lrsFirstBits;
+        if (lrsLastTicks != 0)
+        {
+            first = lrsLastTicks + lrsLastTicks / 32 + 256;
+        }
+        first = (((first + 2) / 3 + 511) / 512) * 512;
+        if (first > lrsYMax * 64)
+        {
+            first = lrsYMax * 64;
+        }
+        lrsGrowU(first);
+        lrsYWords = 0;
+        lrsSDone = 0;
+        lrsEmits = 0;
+        lrsE[0] = 0;
+
+        const Rating r = rateFrames(startShift);
+        lrsLastTicks = lrsSDone * 64;
+        return r;
+    }
+
+    Rating rateFrames(unsigned long long startShift)
+    {
+        unsigned long long at = startShift;
+        if (!lrsEnsure(at + windowWidth))
+        {
+            return Rating{ INFINITE_ERROR, (unsigned int)at };
+        }
+        unsigned int err = 0;
+        const unsigned long long a = at;
+        const unsigned long long b = at + windowWidth;
+        for (unsigned long long w = a >> 6; w <= (b - 1) >> 6; ++w)
+        {
+            unsigned long long x = (lrsE[w] ^ lrsTgt[w]) | lrsTgtBad[w];
+            if (w == (a >> 6))
+            {
+                x &= ~0ULL << (a & 63);
+            }
+            if (w == ((b - 1) >> 6) && (b & 63) != 0)
+            {
+                x &= (1ULL << (b & 63)) - 1;
+            }
+            err += (unsigned int)_mm_popcnt_u64(x);
+        }
+        for (;;)
+        {
+            if (err > advanceThreshold || at >= shiftLimit)
+            {
+                return Rating{ err, (unsigned int)at };
+            }
+            ++at;
+            if (!lrsEnsure(at + windowWidth))
+            {
+                return Rating{ INFINITE_ERROR, (unsigned int)at };
+            }
+            err = err - lrsMismatch(at - 1) + lrsMismatch(at + windowWidth - 1);
+        }
+    }
+
+    // Plane p of C, B or R (which = 0, 1, 2) of eight lanes: word w of lane k at [w][k], 64-byte aligned rows.
+    unsigned long long (*lrsGroupRow(unsigned int which, unsigned int p))[8]
+    {
+        unsigned long long (*base)[8] = (unsigned long long (*)[8])(void*)alignLine((unsigned char*)(void*)lrsGroupRaw);
+        return base + (which * 2 + p) * lrsCoefWords;
+    }
+
+    // Bit counts of the bytes of x.
+    static inline __m512i lrsByteCounts(__m512i x)
+    {
+        const __m512i table = _mm512_broadcast_i32x4(_mm_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4));
+        const __m512i nibble = _mm512_set1_epi8(15);
+        const __m512i lo = _mm512_and_si512(x, nibble);
+        const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(x, 4), nibble);
+        return _mm512_add_epi8(_mm512_shuffle_epi8(table, lo), _mm512_shuffle_epi8(table, hi));
+    }
+
+    // Shifts eight lanes of cw words up by one bit, in enters at bit 0.
+    static void lrsShiftLanes(unsigned long long (*a)[8], unsigned int cw, __m512i in)
+    {
+        for (unsigned int k = 1; k < cw; ++k)
+        {
+            const unsigned int w = cw - k;
+            const __m512i hi = _mm512_load_si512((const void*)a[w]);
+            const __m512i lo = _mm512_load_si512((const void*)a[w - 1]);
+            _mm512_store_si512((void*)a[w], _mm512_or_si512(_mm512_slli_epi64(hi, 1), _mm512_srli_epi64(lo, 63)));
+        }
+        const __m512i w0 = _mm512_load_si512((const void*)a[0]);
+        _mm512_store_si512((void*)a[0], _mm512_or_si512(_mm512_slli_epi64(w0, 1), in));
+    }
+
+    // lrsGroupRecurrences for at most two words, in registers.
+    void lrsGroupRecurrences2(const __m512i terms, const __m512i laneBit, unsigned int most)
+    {
+        const __m512i zero = _mm512_setzero_si512();
+        const __m512i one = _mm512_set1_epi64(1);
+        const __m512i third = _mm512_set1_epi64(21846);
+        __m512i c0a = one;
+        __m512i c0b = zero;
+        __m512i c1a = zero;
+        __m512i c1b = zero;
+        __m512i b0a = _mm512_set1_epi64(2);   // x B with B = 1
+        __m512i b0b = zero;
+        __m512i b1a = zero;
+        __m512i b1b = zero;
+        __m512i r0a = zero;
+        __m512i r0b = zero;
+        __m512i r1a = zero;
+        __m512i r1b = zero;
+        __m512i L = zero;
+        __m512i bInv = one;
+        for (unsigned int n = 0; n < most; ++n)
+        {
+            const __m512i nv = _mm512_set1_epi64((long long)n);
+            const __mmask8 active = _mm512_cmplt_epu64_mask(nv, terms);
+            const __m512i in0 = _mm512_and_si512(_mm512_srlv_epi64(_mm512_set1_epi64((long long)bpOutPlane[0][n]), laneBit), one);
+            const __m512i in1 = _mm512_and_si512(_mm512_srlv_epi64(_mm512_set1_epi64((long long)bpOutPlane[1][n]), laneBit), one);
+            r0b = _mm512_or_si512(_mm512_slli_epi64(r0b, 1), _mm512_srli_epi64(r0a, 63));
+            r0a = _mm512_or_si512(_mm512_slli_epi64(r0a, 1), in0);
+            r1b = _mm512_or_si512(_mm512_slli_epi64(r1b, 1), _mm512_srli_epi64(r1a, 63));
+            r1a = _mm512_or_si512(_mm512_slli_epi64(r1a, 1), in1);
+            // The products that are 1, and those that are 2.
+            const __m512i x1a = _mm512_ternarylogic_epi64(_mm512_and_si512(c0a, r0a), c1a, r1a, 0xF8);
+            const __m512i x1b = _mm512_ternarylogic_epi64(_mm512_and_si512(c0b, r0b), c1b, r1b, 0xF8);
+            const __m512i x2a = _mm512_ternarylogic_epi64(_mm512_and_si512(c0a, r1a), c1a, r0a, 0xF8);
+            const __m512i x2b = _mm512_ternarylogic_epi64(_mm512_and_si512(c0b, r1b), c1b, r0b, 0xF8);
+            const __m512i p1 = _mm512_sad_epu8(_mm512_add_epi8(lrsByteCounts(x1a), lrsByteCounts(x1b)), zero);
+            const __m512i p2 = _mm512_sad_epu8(_mm512_add_epi8(lrsByteCounts(x2a), lrsByteCounts(x2b)), zero);
+            const __m512i x = _mm512_add_epi64(p1, _mm512_add_epi64(p2, p2));
+            const __m512i q = _mm512_srli_epi64(_mm512_mul_epu32(x, third), 16);
+            const __m512i d = _mm512_sub_epi64(x, _mm512_add_epi64(q, _mm512_add_epi64(q, q)));
+            const __mmask8 nz = (__mmask8)(_mm512_cmpneq_epu64_mask(d, zero) & active);
+            const __mmask8 neg = _mm512_cmpeq_epu64_mask(d, bInv);   // C -= B, else C += B
+            const __mmask8 lc = (__mmask8)(nz & _mm512_cmple_epu64_mask(_mm512_add_epi64(L, L), nv));
+            __m512i n0a = c0a;
+            __m512i n1a = c1a;
+            lrsAddV(n0a, n1a, _mm512_mask_blend_epi64(neg, b0a, b1a), _mm512_mask_blend_epi64(neg, b1a, b0a));
+            __m512i n0b = c0b;
+            __m512i n1b = c1b;
+            lrsAddV(n0b, n1b, _mm512_mask_blend_epi64(neg, b0b, b1b), _mm512_mask_blend_epi64(neg, b1b, b0b));
+            b0a = _mm512_mask_mov_epi64(b0a, lc, c0a);
+            b1a = _mm512_mask_mov_epi64(b1a, lc, c1a);
+            b0b = _mm512_mask_mov_epi64(b0b, lc, c0b);
+            b1b = _mm512_mask_mov_epi64(b1b, lc, c1b);
+            c0a = _mm512_mask_mov_epi64(c0a, nz, n0a);
+            c1a = _mm512_mask_mov_epi64(c1a, nz, n1a);
+            c0b = _mm512_mask_mov_epi64(c0b, nz, n0b);
+            c1b = _mm512_mask_mov_epi64(c1b, nz, n1b);
+            L = _mm512_mask_sub_epi64(L, lc, _mm512_set1_epi64((long long)n + 1), L);
+            bInv = _mm512_mask_mov_epi64(bInv, lc, d);
+            b0b = _mm512_or_si512(_mm512_slli_epi64(b0b, 1), _mm512_srli_epi64(b0a, 63));
+            b0a = _mm512_slli_epi64(b0a, 1);
+            b1b = _mm512_or_si512(_mm512_slli_epi64(b1b, 1), _mm512_srli_epi64(b1a, 63));
+            b1a = _mm512_slli_epi64(b1a, 1);
+        }
+        _mm512_store_si512((void*)lrsGroupRow(0, 0)[0], c0a);
+        _mm512_store_si512((void*)lrsGroupRow(0, 0)[1], c0b);
+        _mm512_store_si512((void*)lrsGroupRow(0, 1)[0], c1a);
+        _mm512_store_si512((void*)lrsGroupRow(0, 1)[1], c1b);
+        _mm512_storeu_si512((void*)lrsGL, L);
+    }
+
+    // The shortest recurrences of lanes 8 g .. 8 g + 7, each over twice its cone in terms, at most the simulated ticks.
+    void lrsGroupRecurrences(unsigned int g)
+    {
+        unsigned long long (*const gc0)[8] = lrsGroupRow(0, 0);
+        unsigned long long (*const gc1)[8] = lrsGroupRow(0, 1);
+        unsigned long long (*const gb0)[8] = lrsGroupRow(1, 0);
+        unsigned long long (*const gb1)[8] = lrsGroupRow(1, 1);
+        unsigned long long (*const gr0)[8] = lrsGroupRow(2, 0);
+        unsigned long long (*const gr1)[8] = lrsGroupRow(2, 1);
+        unsigned long long termsOf[8];
+        unsigned int most = 0;
+        for (unsigned int k = 0; k < 8; ++k)
+        {
+            const unsigned int lane = 8 * g + k;
+            unsigned int t = 0;
+            if (lane < bpRateLanes)
+            {
+                t = 2u * laneCone[lane];
+                if (t > bpSimTicks)
+                {
+                    t = bpSimTicks;
+                }
+                laneTerms[lane] = (unsigned short)t;
+            }
+            termsOf[k] = t;
+            if (t > most)
+            {
+                most = t;
+            }
+        }
+        const unsigned int cw = most / 128 + 1;
+        const __m512i terms = _mm512_loadu_si512((const void*)termsOf);
+        const __m512i laneBit = _mm512_add_epi64(_mm512_set1_epi64((long long)(8 * g)), _mm512_set_epi64(7, 6, 5, 4, 3, 2, 1, 0));
+        lrsGroup = g;
+        if (cw <= 2 && lrsCoefWords >= 2)
+        {
+            lrsGroupRecurrences2(terms, laneBit, most);
+            return;
+        }
+        const __m512i zero = _mm512_setzero_si512();
+        for (unsigned int p = 0; p < 2; ++p)
+        {
+            for (unsigned int w = 0; w < cw; ++w)
+            {
+                _mm512_store_si512((void*)lrsGroupRow(0, p)[w], zero);
+                _mm512_store_si512((void*)lrsGroupRow(1, p)[w], zero);
+                _mm512_store_si512((void*)lrsGroupRow(2, p)[w], zero);
+            }
+        }
+        const __m512i one = _mm512_set1_epi64(1);
+        _mm512_store_si512((void*)gc0[0], one);
+        _mm512_store_si512((void*)gb0[0], _mm512_set1_epi64(2));   // x B with B = 1
+        const __m512i third = _mm512_set1_epi64(21846);
+        __m512i L = zero;
+        __m512i bInv = one;
+        for (unsigned int n = 0; n < most; ++n)
+        {
+            const __m512i nv = _mm512_set1_epi64((long long)n);
+            const __mmask8 active = _mm512_cmplt_epu64_mask(nv, terms);
+            const __m512i in0 = _mm512_and_si512(_mm512_srlv_epi64(_mm512_set1_epi64((long long)bpOutPlane[0][n]), laneBit), one);
+            const __m512i in1 = _mm512_and_si512(_mm512_srlv_epi64(_mm512_set1_epi64((long long)bpOutPlane[1][n]), laneBit), one);
+            lrsShiftLanes(gr0, cw, in0);
+            lrsShiftLanes(gr1, cw, in1);
+            __m512i acc1 = zero;
+            __m512i acc2 = zero;
+            for (unsigned int w = 0; w < cw; ++w)
+            {
+                const __m512i c0 = _mm512_load_si512((const void*)gc0[w]);
+                const __m512i c1 = _mm512_load_si512((const void*)gc1[w]);
+                const __m512i r0 = _mm512_load_si512((const void*)gr0[w]);
+                const __m512i r1 = _mm512_load_si512((const void*)gr1[w]);
+                // The products that are 1, and those that are 2.
+                const __m512i x1 = _mm512_ternarylogic_epi64(_mm512_and_si512(c0, r0), c1, r1, 0xF8);
+                const __m512i x2 = _mm512_ternarylogic_epi64(_mm512_and_si512(c0, r1), c1, r0, 0xF8);
+                acc1 = _mm512_add_epi8(acc1, lrsByteCounts(x1));
+                acc2 = _mm512_add_epi8(acc2, lrsByteCounts(x2));
+            }
+            const __m512i p1 = _mm512_sad_epu8(acc1, zero);
+            const __m512i p2 = _mm512_sad_epu8(acc2, zero);
+            const __m512i x = _mm512_add_epi64(p1, _mm512_add_epi64(p2, p2));
+            const __m512i q = _mm512_srli_epi64(_mm512_mul_epu32(x, third), 16);
+            const __m512i d = _mm512_sub_epi64(x, _mm512_add_epi64(q, _mm512_add_epi64(q, q)));
+            const __mmask8 nz = (__mmask8)(_mm512_cmpneq_epu64_mask(d, zero) & active);
+            const __mmask8 neg = _mm512_cmpeq_epu64_mask(d, bInv);   // C -= B, else C += B
+            const __mmask8 lc = (__mmask8)(nz & _mm512_cmple_epu64_mask(_mm512_add_epi64(L, L), nv));
+            for (unsigned int w = 0; w < cw; ++w)
+            {
+                const __m512i c0 = _mm512_load_si512((const void*)gc0[w]);
+                const __m512i c1 = _mm512_load_si512((const void*)gc1[w]);
+                const __m512i b0 = _mm512_load_si512((const void*)gb0[w]);
+                const __m512i b1 = _mm512_load_si512((const void*)gb1[w]);
+                __m512i n0 = c0;
+                __m512i n1 = c1;
+                lrsAddV(n0, n1, _mm512_mask_blend_epi64(neg, b0, b1), _mm512_mask_blend_epi64(neg, b1, b0));
+                _mm512_store_si512((void*)gc0[w], _mm512_mask_mov_epi64(c0, nz, n0));
+                _mm512_store_si512((void*)gc1[w], _mm512_mask_mov_epi64(c1, nz, n1));
+                _mm512_store_si512((void*)gb0[w], _mm512_mask_mov_epi64(b0, lc, c0));
+                _mm512_store_si512((void*)gb1[w], _mm512_mask_mov_epi64(b1, lc, c1));
+            }
+            L = _mm512_mask_sub_epi64(L, lc, _mm512_set1_epi64((long long)n + 1), L);
+            bInv = _mm512_mask_mov_epi64(bInv, lc, d);
+            lrsShiftLanes(gb0, cw, zero);
+            lrsShiftLanes(gb1, cw, zero);
+        }
+        _mm512_storeu_si512((void*)lrsGL, L);
+        lrsGroup = g;
+    }
+
+    void countLaneCones(unsigned int nLanes)
+    {
+        __m512i c0 = _mm512_setzero_si512();
+        __m512i c1 = _mm512_setzero_si512();
+        const __m512i one = _mm512_set1_epi16(1);
+        for (unsigned int i = 0; i < bpEvalRows; ++i)
+        {
+            const unsigned long long m = laneLive[ordNeuron[i]];
+            c0 = _mm512_mask_add_epi16(c0, (__mmask32)(m & 0xFFFFFFFFULL), c0, one);
+            c1 = _mm512_mask_add_epi16(c1, (__mmask32)(m >> 32), c1, one);
+        }
+        _mm512_storeu_si512((void*)laneCone, c0);
+        _mm512_storeu_si512((void*)(laneCone + 32), c1);
+        unsigned int most = 1;
+        for (unsigned int j = 0; j < nLanes; ++j)
+        {
+            if (laneCone[j] > most)
+            {
+                most = laneCone[j];
+            }
+        }
+        bpMostCone = most;
+    }
+
+    // Ticks [from, to) of the batch, recording every lane's output trit.
+    template<typename W>
+    void simulateLanes(unsigned char (*state)[W::lanes], unsigned int from, unsigned int to)
+    {
+        const unsigned int io = intIdx[outputNeuron];
+        for (unsigned int t = from; t < to; ++t)
+        {
             laneTick<W>(state[0]);
             unsigned long long plane0;
             unsigned long long plane1;
             W::planes(state[io], plane0, plane1);
-            const bool emitsChanged = processEmits(plane1, plane0, plane1, active, f0);
-            if (emitsChanged)
-            {
-                dirty = true;
-            }
-            const bool powerOfFour = (ticks & (ticks - 1)) == 0 && (ticks & 0x5555555555555555ULL) != 0;
-            const bool checkTick = lanePolicy && bpEarlyStop && ((ticks >= stuckCheckStart && powerOfFour)
-                || ticks == bpCheckEpoch + stuckCheckAfterRefill);
-            if (checkTick)
-            {
-                const bool droppedAtCheck = dropStuckLanes<W>(active, state);
-                if (droppedAtCheck)
-                {
-                    dirty = true;
-                }
-            }
-            if (dirty && bpEarlyStop && batchDecided(active))
-            {
-                break;
-            }
-            if (bpAcceptMode && (ticks & (handoffPeriod - 1)) == 0 && ticks >= handoffStart)
-            {
-                acceptHandoff(active, ticks, state);
-                dirty = true;
-            }
-            if (bpAcceptMode && acceptDecided(active))
-            {
-                break;
-            }
-            if (!dirty)
-            {
-                continue;
-            }
-            dirty = false;
-            unsigned long long keep = bpEarlyStop ? bpRelevant : (unsigned long long)active;
-            unsigned int kept = bitCount(keep);
-            if (lanePolicy && bpEarlyStop && !checkTick && keep != 0 && kept <= npTailLanes)
-            {
-                const bool dropped = dropStuckLanes<W>(active, state);
-                if (dropped)
-                {
-                    const bool decided = batchDecided(active);
-                    if (decided)
-                    {
-                        break;
-                    }
-                    keep = bpRelevant;
-                    kept = bitCount(keep);
-                }
-            }
-            if (W::wide && bpRefill && !laneMapped && bpAcceptLanes == 0 && keep != 0 && kept <= refillAt)
-            {
-                const bool refilled = refillLanes(active, keep, ticks);
-                if (refilled)
-                {
-                    // A refill that found room for few new lanes ends the refills of this batch.
-                    bpRefill = (bpNumLanes >= kept + refillMin);
-                    io = intIdx[outputNeuron];
-                    dirty = true;
-                    continue;
-                }
-            }
-            if (keep != 0 && kept <= npTailLanes)
-            {
-                if constexpr (npBytes)
-                {
-                    runTail(active, keep, state, ticks);
-                }
-                else
-                {
-                    finishOnNP(active, keep, state, ticks);
-                }
-                break;
-            }
-            if (keep != 0 && (W::wide ? (kept <= 32) : (3 * kept <= 2 * bpLanesHeld)))
-            {
-                compactLanes(keep, (unsigned long long)active, W::wide);
-                runTicks<Lanes32>(laneMaskOf(bpNumKept), ticks, bpLanes32());
-                return;
-            }
-        }
-        if (laneMapped)
-        {
-            unsigned long long sliding = 0;
-            for (unsigned long long sm = slidingLanes; sm; sm &= sm - 1)
-            {
-                sliding |= 1ULL << laneMap[_tzcnt_u64(sm)];
-            }
-            slidingLanes = sliding;
-            laneMapped = false;
+            bpOutPlane[0][t] = plane0;
+            bpOutPlane[1][t] = plane1;
         }
     }
 
-    // First lane, in step order, that the walk's accept test takes.
-    bool scanForAccept(unsigned int firstLane, unsigned int nLanes, const Rating& cur, unsigned long long K, unsigned int& acceptedLane, Rating& acceptedRating) const
+    void simulateTo(unsigned int to)
     {
-        for (unsigned int j = firstLane; j < nLanes; ++j)
+        if (bpWidth == 32)
         {
-            const Rating r{ laneErr[j], laneShift[j] };
-            if (stepAccepts(r, laneStepOf[j], K, cur))
-            {
-                acceptedLane = j;
-                acceptedRating = r;
-                return true;
-            }
+            simulateLanes<Lanes32>(bpLanes32(), bpSimTicks, to);
         }
-        return false;
+        else
+        {
+            simulateLanes<Lanes64>(bpLanes(), bpSimTicks, to);
+        }
+        bpSimTicks = to;
     }
 
-    // Accept-speculation batch of bpWidth lanes from step s: lane j carries steps s..s+j, all applied. The lanes
-    // are resolved in step order against the rating of the lane before, the first rejected lane or the first
-    // accepted lane that moves the frame ends the batch. Returns the next step and counts the accepted lanes.
-    unsigned long long acceptBatch(unsigned long long s, unsigned int L, unsigned long long K, Rating& cur, Rating& best,
-        unsigned int& acceptedLanes)
+    // A lane needs L + c terms (see rateLane) and L is about c / 2, so 1.5 times the largest cone is simulated first.
+    void simulateBatch(unsigned int nLanes)
     {
-        buildSimdWireBase();
-        unsigned long long stepCursor = s;
-        const unsigned int nLanes = collectWiringDeviations(stepCursor, L, true, 0, true);
-        const unsigned long long f0 = shift;
-        bpEarlyStop = false;
-        bpAcceptMode = true;
-        bpBasePending = false;
-        bpRefill = false;
-        bpNumLanes = nLanes;
-        bpScannedLanes = 0;
-        bpCur = cur;
-        bpK = K;
-        bpDoomBound = INFINITE_ERROR;
-        bpLaneRange = laneMaskOf(nLanes);
-        bpExploitLanes = 0;
-        runBatch(nLanes, f0);
-
-        Rating walkCur = cur;
-        unsigned int applied = 0;
-        int bestNet = -1;
-        unsigned long long next = s;
-        for (unsigned int j = 0; j < nLanes; ++j)
+        countLaneCones(nLanes);
+        bpRateLanes = nLanes;
+        lrsGroup = ~0U;
+        bpSimTicks = 0;
+        unsigned int first = bpMostCone + bpMostCone / 2 + 16;
+        if (first > 2 * bpMostCone)
         {
-            const Rating r{ laneErr[j], laneShift[j] };
-            const unsigned long long step = laneStepOf[j];
-            if (((bpFinishedLanes >> j) & 1ULL) == 0)
-            {
-                break;
-            }
-            const bool ok = stepAccepts(r, step, K, walkCur);
-            if (ok)
-            {
-                walkCur = r;
-                applied = j + 1;
-            }
-            if (step >= K && walkCur.isValid() && walkCur.isNotWorseThan(best))
-            {
-                best = walkCur;
-                bestNet = (int)applied;
-            }
-            next = step + 1;
-            if (!ok || r.shift != f0)
-            {
-                break;
-            }
+            first = 2 * bpMostCone;
         }
-
-        if (bestNet == 0)
-        {
-            snapshotBest();
-        }
-        for (unsigned int j = 0; j < applied; ++j)
-        {
-            for (unsigned int i = 0; i < L; ++i)
-            {
-                mutateWiring(mutationSeed[laneStepOf[j] * BPP9000_MAX_CHANGES_PER_STEP + i]);
-            }
-            if (bestNet == (int)(j + 1))
-            {
-                snapshotBest();
-            }
-        }
-        cur = walkCur;
-        shift = cur.shift;
-        acceptedLanes = applied;
-        return next;
+        simulateTo(first);
     }
 
-    // Walk driver. Lane 0 of the first batch rates the unmutated network, best is recorded on every exploit
-    // step that ties or beats it, folded neutral steps included. After speculationBatchCap batches the rest
-    // of the walk goes one step at a time.
+    // A batch holds up to bpWidth children of the current network, one per step, rated in step order until one is
+    // accepted. Lane 0 of the first batch rates the unmutated network. Folded steps are ties, best records them too.
     Rating computeScoreFromCurrentSimd(unsigned int L, unsigned long long K)
     {
-        buildBpTab();
-        if (lanePolicy)
-        {
-            buildVsTab();
-        }
-        setMem(targetPack, sizeof(targetPack), 0);
-        for (unsigned long long t = 0; t < sequenceLength; ++t)
-        {
-            targetPack[t >> 4] |= (unsigned int)targetOutputs[t] << (2 * (t & 15));
-        }
+        lrsLoadTargets();
+        lrsClearGuards();
+        lrsLastTicks = 0;
         const unsigned long long entryShift = shift;
         snapshotBest();
         Rating cur = Rating::worst();
@@ -3795,61 +2852,17 @@ struct ScoreBpp9000
         bool baseInBatch = true;
 
         unsigned long long s = 0;
-        unsigned long long batchesUsed = 0;
         bool wireTablesNeedRebuild = true;
         unsigned int nextWidth = 32;
-        // A batch whose first lane is accepted switches to single steps. A run of accepted steps in a row (eight the
-        // first time in a walk, two after that) switches to accept-speculation batches, which go back to single
-        // steps after a batch that accepts no step. A rejected single step switches back to batches.
-        bool stepMode = false;
-        bool acceptMode = false;
-        bool acceptSeen = false;
-        unsigned int acceptWidth = 32;
-        constexpr unsigned int firstAcceptRun = 8;
-        constexpr unsigned int acceptRun = 2;
 
         while (s < numberOfMutations)
         {
-            if (stepMode)
-            {
-                unsigned int acceptedSteps = 0;
-                const unsigned int run = acceptSeen ? acceptRun : firstAcceptRun;
-                s = rollSteps(s, L, K, cur, best, true, run, acceptedSteps);
-                stepMode = false;
-                acceptMode = (acceptedSteps == run);
-                acceptSeen = acceptSeen || acceptMode;
-                wireTablesNeedRebuild = true;
-                continue;
-            }
-            if (acceptMode)
-            {
-                unsigned int acceptedLanes = 0;
-                bpWidth = acceptWidth;
-                s = acceptBatch(s, L, K, cur, best, acceptedLanes);
-                acceptWidth = (acceptedLanes >= 32) ? 64u : 32u;
-                wireTablesNeedRebuild = true;
-                acceptMode = (acceptedLanes > 0);
-                stepMode = !acceptMode;
-                continue;
-            }
             // Against an invalid cur every explore step is rejected and changes nothing.
             if (!baseInBatch && !cur.isValid() && s < K)
             {
                 s = K;
                 continue;
             }
-            ++batchesUsed;
-            if (batchesUsed > speculationBatchCap)
-            {
-                if (baseInBatch)
-                {
-                    cur = advanceShift();
-                    best = cur;
-                    parentRating = cur;
-                }
-                return rollingStepsFrom(s, L, K, cur, best);
-            }
-
             if (wireTablesNeedRebuild)
             {
                 buildSimdWireBase();
@@ -3875,67 +2888,45 @@ struct ScoreBpp9000
                 s = stepCursor;
                 continue;
             }
-
-            bpEarlyStop = !baseInBatch;
-            bpBasePending = baseInBatch;
-            bpRefill = lanePolicy && !baseInBatch;
-            bpL = L;
-            bpCurValid = curValid;
-            bpStepCursor = stepCursor;
-            bpNumLanes = nLanes;
-            const unsigned long long firstStep = laneStepOf[firstLane];
-            bpAcceptMode = false;
-            bpCur = cur;
-            bpK = K;
-            bpDoomBound = (cur.error > advanceThreshold) ? cur.error : advanceThreshold;
-            bpLaneRange = laneMaskOf(nLanes) & ~((1ULL << firstLane) - 1ULL);
-            bpExploitLanes = 0;
-            for (unsigned int j = firstLane; j < nLanes; ++j)
-            {
-                if (laneStepOf[j] >= K)
-                {
-                    bpExploitLanes |= 1ULL << j;
-                }
-            }
-            runBatch(nLanes, shift);
-            stepCursor = bpStepCursor;
-            const unsigned int batchLanes = bpNumLanes;
+            simulateBatch(nLanes);
 
             if (baseInBatch)
             {
                 baseInBatch = false;
-                const Rating base{ laneErr[0], laneShift[0] };
-                if (!base.isValid() || base.shift != entryShift)
-                {
-                    undoWiringNeutralsBack(0);
-                    shift = entryShift;
-                    // A timeout before the first frame completed rates the entry frame.
-                    if (!base.isValid() && (slidingLanes & 1ULL) == 0)
-                    {
-                        cur = Rating{ INFINITE_ERROR, (unsigned int)entryShift };
-                    }
-                    else
-                    {
-                        cur = advanceShift();
-                    }
-                    best = cur;
-                    parentRating = cur;
-                    continue;
-                }
+                const Rating base = rateLane(0, entryShift);
                 cur = base;
                 best = cur;
                 parentRating = cur;
+                shift = cur.shift;
+                // Folded steps tie a valid cur only: the batch is built again.
+                if (!base.isValid())
+                {
+                    undoWiringNeutralsBack(0);
+                    continue;
+                }
             }
 
+            bool accepted = false;
             unsigned int acceptedLane = 0;
             Rating acceptedRating = Rating::worst();
-            if (scanForAccept(firstLane, batchLanes, cur, K, acceptedLane, acceptedRating))
+            for (unsigned int j = firstLane; j < nLanes; ++j)
+            {
+                const Rating r = rateLane(j, shift);
+                if (stepAccepts(r, laneStepOf[j], K, cur))
+                {
+                    accepted = true;
+                    acceptedLane = j;
+                    acceptedRating = r;
+                    break;
+                }
+            }
+
+            if (accepted)
             {
                 undoWiringNeutralsBack(laneUndoMarker[acceptedLane]);
 
                 const unsigned long long winStep = laneStepOf[acceptedLane];
-                nextWidth = (bpRetired == 0 && acceptedLane - firstLane < 32) ? 32u : 64u;
-                stepMode = (winStep == firstStep);
+                nextWidth = 32;
 
                 if (tieAtEntry && winStep > exploitStart)
                 {
