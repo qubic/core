@@ -5,8 +5,9 @@
 // Once BPP9000_PREDICTION_SWITCH_COMPUTORS computors have qualified, the hours a qualified identity's network
 // answers right are counted, and with enough counted hours the identity is ranked by its accuracy.
 // A solution executed more than BPP9000_PREDICTION_DEADLINE_SEC before an hour answers that hour and the later ones.
-// When the candidate entries are full, a new candidate with a strictly better rating evicts the worst-rated
-// candidate, ranked or not, and takes its entry as a brand new one. Computors are never evicted.
+// When the candidate entries are full, a new candidate with a strictly better rating than the last candidate in the
+// ranking order (accuracy first, then rating) evicts it and takes its entry as a brand new one. Computors are never
+// evicted.
 
 #include "platform/assert.h"
 #include "platform/m256.h"
@@ -148,9 +149,16 @@ struct PredictionPhase
         return -1;
     }
 
-    // True if candidate a is evicted before candidate b: the worse best rating, then the later tick it was reached in.
+    // True if candidate a is evicted before candidate b, in the ranking order: the worse ranking key (an identity not
+    // ranked by its accuracy has the worst), then the worse best rating, then the later tick it was reached in.
     static bool isEvictedBefore(const PredictionEntry& a, const PredictionEntry& b)
     {
+        const unsigned int keyA = rankingKey(a);
+        const unsigned int keyB = rankingKey(b);
+        if (keyA != keyB)
+        {
+            return keyA > keyB;
+        }
         if (a.best.isBetterThan(b.best))
         {
             return false;
@@ -162,8 +170,9 @@ struct PredictionPhase
         return a.bestTick > b.bestTick;
     }
 
-    // Entry of the candidate that a new candidate with this rating evicts, -1 if none: the candidate evicted first,
-    // ranked or not, if the rating is strictly better than its best. Of two that tie, the later entry goes.
+    // Entry of the candidate that a new candidate with this rating evicts, -1 if none: the candidate evicted first, if
+    // the rating is strictly better than its best. A new candidate has no accuracy yet, so only the rating is compared.
+    // Of two that tie, the later entry goes.
     int evictionIndex(const score_engine::Rating& rating) const
     {
         int first = -1;
