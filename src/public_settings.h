@@ -131,13 +131,13 @@ static constexpr unsigned long long BPP9000_WINDOW_WIDTH = 24 * 365;
 // How far the frame may slide: production predicts one week ahead.
 static constexpr unsigned long long BPP9000_SHIFT_CAP = 24 * 7;
 static constexpr unsigned int BPP9000_ADVANCE_THRESHOLD = 3504;
-static constexpr unsigned int BPP9000_SOLUTION_THRESHOLD_DEFAULT = 4350;
+static constexpr unsigned int BPP9000_SOLUTION_THRESHOLD_DEFAULT = 4110;
 
 // Prediction phase. Only a computor's solution with at most this many errors in its frame answers; the first one qualifies the identity.
 // 8760 is the whole frame: every accepted solution of a computor answers.
 static constexpr unsigned int BPP9000_PREDICTION_THRESHOLD = 8760;
 // The same for a candidate's solution.
-static constexpr unsigned int BPP9000_PREDICTION_CANDIDATE_THRESHOLD = 4100;
+static constexpr unsigned int BPP9000_PREDICTION_CANDIDATE_THRESHOLD = BPP9000_PREDICTION_THRESHOLD;
 // The epoch switches to the prediction ranking when this many computors have qualified ...
 static constexpr unsigned int BPP9000_PREDICTION_SWITCH_COMPUTORS = 1;
 // ... unless fewer than this many hours of the epoch are left.
