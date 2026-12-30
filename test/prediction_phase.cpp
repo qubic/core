@@ -191,32 +191,40 @@ static void rateCandidates(PredictionPhase& phase, const score_engine::Rating& r
     }
 }
 
-TEST(TestPredictionPhase, AFullTableEvictsTheWorstRatedCandidateEvenIfRanked)
+TEST(TestPredictionPhase, AFullTableEvictsTheLastCandidateInTheRankingOrder)
 {
     auto phase = makePhase();
     const long long nowMs = msAt(EPOCH_HOUR + 5);
     qualifyComputors(*phase, 0, BPP9000_PREDICTION_SWITCH_COMPUTORS, nowMs, 1);
     qualifyCandidates(*phase, 100000, PREDICTION_MAX_CANDIDATES, nowMs, 1);
     rateCandidates(*phase, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 10, 0));
-    const m256i victim = key(100005);
+
+    // The worst rating of the table, but ranked by its accuracy, so it ranks above every unranked candidate.
+    const m256i ranked = key(100005);
+    const int rankedIndex = phase->find(ranked);
+    ASSERT_GE(rankedIndex, 0);
+    PredictionEntry& rankedEntry = phase->entries[rankedIndex];
+    rankedEntry.best = rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0);
+    rankedEntry.hours = 120;
+    rankedEntry.correct = BPP9000_PREDICTION_MIN_CORRECT;
+    ASSERT_TRUE(PredictionPhase::isRankedByAccuracy(rankedEntry));
+
+    // The worst rating of the unranked candidates: the last one in the ranking order.
+    const m256i victim = key(100006);
     const int victimIndex = phase->find(victim);
     ASSERT_GE(victimIndex, 0);
-    PredictionEntry& worst = phase->entries[victimIndex];
-    worst.best = rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0);
-    worst.hours = 120;
-    worst.correct = BPP9000_PREDICTION_MIN_CORRECT;
-    ASSERT_TRUE(PredictionPhase::isRankedByAccuracy(worst));
+    phase->entries[victimIndex].best = rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 5, 0);
 
-    // Only a strictly better rating evicts.
+    // Only a rating strictly better than the last one's evicts. Beating the ranked candidate's rating is not enough.
     const m256i newcomer = key(200000);
-    EXPECT_FALSE(phase->needsAnswers(newcomer, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0), false));
-    ASSERT_TRUE(phase->needsAnswers(newcomer, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 1, 0), false));
+    EXPECT_FALSE(phase->needsAnswers(newcomer, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 5, 0), false));
+    ASSERT_TRUE(phase->needsAnswers(newcomer, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 6, 0), false));
 
     const unsigned int count = phase->count;
     const std::vector<unsigned char> down = answersOf(0);
     PredictionEviction eviction;
     eviction.evicted = false;
-    const PredictionEntry& entry = phase->recordSolution(newcomer, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 1, 0), 5000, 3,
+    const PredictionEntry& entry = phase->recordSolution(newcomer, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 6, 0), 5000, 3,
         nowMs, BASE_HOUR, false, down.data(), &eviction);
     EXPECT_TRUE(eviction.evicted);
     EXPECT_TRUE(eviction.publicKey == victim);
@@ -224,6 +232,7 @@ TEST(TestPredictionPhase, AFullTableEvictsTheWorstRatedCandidateEvenIfRanked)
     EXPECT_EQ(phase->computorsQualified, BPP9000_PREDICTION_SWITCH_COMPUTORS);
     EXPECT_LT(phase->find(victim), 0);
     EXPECT_EQ(phase->find(newcomer), victimIndex);
+    EXPECT_EQ(phase->find(ranked), rankedIndex);
 
     // The newcomer starts from nothing.
     EXPECT_EQ(entry.hours, 0);
@@ -234,9 +243,54 @@ TEST(TestPredictionPhase, AFullTableEvictsTheWorstRatedCandidateEvenIfRanked)
     EXPECT_EQ(entry.answers[PREDICTION_MAX_HOURS - 1], 0);
     EXPECT_TRUE(phase->isValid());
 
-    // The evicted candidate comes back as a new one, again only by evicting. The newcomer now rates worst.
-    EXPECT_FALSE(phase->needsAnswers(victim, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 1, 0), false));
-    EXPECT_TRUE(phase->needsAnswers(victim, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 2, 0), false));
+    // The evicted candidate comes back as a new one, again only by evicting. The newcomer is now the last one.
+    EXPECT_FALSE(phase->needsAnswers(victim, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 6, 0), false));
+    EXPECT_TRUE(phase->needsAnswers(victim, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 7, 0), false));
+}
+
+TEST(TestPredictionPhase, WithEveryCandidateRankedTheLowestAccuracyIsEvicted)
+{
+    auto phase = makePhase();
+    const long long nowMs = msAt(EPOCH_HOUR + 5);
+    qualifyCandidates(*phase, 100000, PREDICTION_MAX_CANDIDATES, nowMs, 1);
+    rateCandidates(*phase, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 10, 0));
+    for (unsigned int i = 0; i < phase->count; i++)
+    {
+        phase->entries[i].hours = 2 * BPP9000_PREDICTION_MIN_CORRECT;
+        phase->entries[i].correct = BPP9000_PREDICTION_MIN_CORRECT + 10;
+    }
+
+    // The worst rating of the table with a high accuracy.
+    const m256i worstRated = key(100008);
+    const int worstRatedIndex = phase->find(worstRated);
+    ASSERT_GE(worstRatedIndex, 0);
+    phase->entries[worstRatedIndex].best = rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0);
+
+    // The lowest accuracy with the best rating of the table: the last one in the ranking order.
+    const m256i victim = key(100007);
+    const int victimIndex = phase->find(victim);
+    ASSERT_GE(victimIndex, 0);
+    PredictionEntry& victimEntry = phase->entries[victimIndex];
+    victimEntry.correct = BPP9000_PREDICTION_MIN_CORRECT;
+    victimEntry.best = rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 20, 0);
+    ASSERT_TRUE(PredictionPhase::isRankedByAccuracy(victimEntry));
+
+    // The newcomer is compared with the last one by rating only.
+    const m256i newcomer = key(200000);
+    EXPECT_FALSE(phase->needsAnswers(newcomer, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 20, 0), false));
+    ASSERT_TRUE(phase->needsAnswers(newcomer, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 21, 0), false));
+
+    const std::vector<unsigned char> up = answersOf(1);
+    PredictionEviction eviction;
+    eviction.evicted = false;
+    phase->recordSolution(newcomer, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 21, 0), 5000, 0, nowMs, BASE_HOUR, false,
+        up.data(), &eviction);
+    ASSERT_TRUE(eviction.evicted);
+    EXPECT_TRUE(eviction.publicKey == victim);
+    EXPECT_LT(phase->find(victim), 0);
+    EXPECT_EQ(phase->find(newcomer), victimIndex);
+    EXPECT_EQ(phase->find(worstRated), worstRatedIndex);
+    EXPECT_TRUE(phase->isValid());
 }
 
 TEST(TestPredictionPhase, ComputorsAreNeverEvicted)

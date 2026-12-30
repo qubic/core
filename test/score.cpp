@@ -291,7 +291,6 @@ static void referenceLoadAnn(score_bpp9000_reference::Miner<Cfg>& ref, const typ
     {
         ref.neighborIndices[i] = ann.neighbor[i];
     }
-    memcpy(ref.curLut, ann.lut, sizeof(ref.curLut));
 }
 
 template<typename Cfg>
@@ -301,7 +300,6 @@ static void referenceBestAnn(const score_bpp9000_reference::Miner<Cfg>& ref, typ
     {
         out.neighbor[i] = (unsigned short)ref.bestNeighborIndices[i];
     }
-    memcpy(out.lut, ref.bestLut, sizeof(out.lut));
 }
 
 template<typename Cfg>
@@ -365,7 +363,7 @@ static void runRefVsEngineConfig(const std::vector<m256i>& seeds, const std::vec
 
 static void runRefVsEngine(const std::vector<m256i>& seeds, const std::vector<m256i>& pubkeys, const std::vector<m256i>& nonces)
 {
-    runRefVsEngineConfig<ProductionConfig>(seeds, pubkeys, nonces);
+    runRefVsEngineConfig<ShortWalkConfig>(seeds, pubkeys, nonces);
 }
 
 TEST(TestQubicScoreFunction, Bpp9000ProductionRegression)
@@ -845,13 +843,12 @@ TEST(TestQubicScoreAntColony, EmitOutputsAreTheGradedOutputs)
     EXPECT_EQ(again.shift, rating.shift);
 }
 
-// The ANN is exactly wiring + LUTs (no padding), a derived root's values are all in range.
-TEST(TestQubicScoreAntColony, RootAnnIsTritValuedAndInRange)
+// The ANN is exactly the wiring (no padding), a derived root's values are all in range.
+TEST(TestQubicScoreAntColony, RootAnnIsInRange)
 {
     static_assert(sizeof(AntEngine::ANN)
-                      == AntEngine::numberOfLinks * sizeof(unsigned short)
-                         + AntEngine::maxNumberOfNeurons * AntEngine::lutSize,
-                  "ANN must be wiring + LUT with no padding");
+                      == AntEngine::numberOfLinks * sizeof(unsigned short),
+                  "ANN must be the wiring with no padding");
 
     AntFixture f;
     ASSERT_TRUE(makeAntFixture(f));
@@ -860,20 +857,15 @@ TEST(TestQubicScoreAntColony, RootAnnIsTritValuedAndInRange)
     AntEngine::ANN root;
     f.engine->deriveRootANN(pk.m256i_u8, f.pool.data(), root);
 
-    for (unsigned long long i = 0; i < sizeof(root.lut); ++i)
-    {
-        ASSERT_LT(root.lut[i], 3) << "LUT byte " << i << " of the returned ANN is not a trit";
-    }
     for (unsigned long long i = 0; i < AntEngine::numberOfLinks; ++i)
     {
         ASSERT_LT(root.neighbor[i], AntCfg::populationThreshold) << "neighbor " << i << " is out of range";
     }
 }
 
-// expand() takes the parent's bytes as they are, the tick indexes neurons with the wiring and LUTs with
-// trits, and the store's base-3 encoding assumes trits. A parent carrying anything else is refused before
-// it is scored.
-TEST(TestQubicScoreAntColony, NonTritParentAnnIsRejected)
+// expand() takes the parent's bytes as they are and the tick indexes neurons with the wiring. A parent
+// carrying a link out of range is refused before it is scored.
+TEST(TestQubicScoreAntColony, OutOfRangeParentAnnIsRejected)
 {
     AntFixture f;
     ASSERT_TRUE(makeAntFixture(f));
@@ -887,20 +879,7 @@ TEST(TestQubicScoreAntColony, NonTritParentAnnIsRejected)
     ASSERT_TRUE(f.engine->computeScoreFromParent(parent, 0, pk.m256i_u8, nonce.m256i_u8,
         anchor.m256i_u8, f.pool.data()).isValid()) << "the untouched root must score";
 
-    const unsigned char goodLut = parent.lut[0];
-    parent.lut[0] = 3;
-    EXPECT_FALSE(f.engine->computeScoreFromParent(parent, 0, pk.m256i_u8, nonce.m256i_u8,
-        anchor.m256i_u8, f.pool.data()).isValid()) << "a LUT byte above 2 was accepted";
-    parent.lut[0] = goodLut;
-
-    // The last LUT byte and the last link, so a scan that stops early is caught.
-    const unsigned long long lastLut = AntEngine::maxNumberOfNeurons * AntEngine::lutSize - 1;
-    const unsigned char goodLastLut = parent.lut[lastLut];
-    parent.lut[lastLut] = 3;
-    EXPECT_FALSE(f.engine->computeScoreFromParent(parent, 0, pk.m256i_u8, nonce.m256i_u8,
-        anchor.m256i_u8, f.pool.data()).isValid()) << "the last LUT byte above 2 was accepted";
-    parent.lut[lastLut] = goodLastLut;
-
+    // The last link, so a scan that stops early is caught.
     const unsigned long long lastLink = AntEngine::numberOfLinks - 1;
     parent.neighbor[lastLink] = (unsigned short)AntCfg::populationThreshold;
     EXPECT_FALSE(f.engine->computeScoreFromParent(parent, 0, pk.m256i_u8, nonce.m256i_u8,
@@ -1248,18 +1227,23 @@ TEST(TestQubicScoreTaskTargets, ChildMustBeatItsStoredParentOnTheSameData)
     scoreFunction->initMiningData(seeds[0]);
     ASSERT_TRUE(f.engine->loadTaskTargets(zeroTargets.data(), window + 1));
 
-    // The output neuron's LUT is all 0, so it emits 0 on every tick whatever the wiring, and every frame of
-    // zero targets has no error.
+    // Neurons 1 and 2 hold x and -x, neuron 3 reads both and is 0 from tick 1, the output neuron reads neuron 3
+    // on both links. It emits 1 on tick 1, as every neuron starts at UNKNOWN, and 0 on every tick after it, so
+    // frame 0 of zero targets has one error and frame 1 none.
     const m256i pk = makePubkey(41);
     const m256i anchor = makePubkey(42);
     const unsigned int output = AntEngine::outputNeuron;
     auto rootAnn = std::make_unique<AntEngine::ANN>();
     f.engine->deriveRootANN(pk.m256i_u8, f.pool.data(), *rootAnn);
     auto parent = std::make_unique<AntEngine::ANN>(*rootAnn);
-    for (unsigned long long e = 0; e < AntEngine::lutSize; ++e)
-    {
-        parent->lut[output * AntEngine::lutSize + e] = 0;
-    }
+    parent->neighbor[1 * AntCfg::numberOfNeighbors + 0] = 1;
+    parent->neighbor[1 * AntCfg::numberOfNeighbors + 1] = 1;
+    parent->neighbor[2 * AntCfg::numberOfNeighbors + 0] = 1;
+    parent->neighbor[2 * AntCfg::numberOfNeighbors + 1] = 1;
+    parent->neighbor[3 * AntCfg::numberOfNeighbors + 0] = 1;
+    parent->neighbor[3 * AntCfg::numberOfNeighbors + 1] = 2;
+    parent->neighbor[output * AntCfg::numberOfNeighbors + 0] = 3;
+    parent->neighbor[output * AntCfg::numberOfNeighbors + 1] = 3;
 
     auto childAnn = std::make_unique<AntEngine::ANN>();
     const m256i nonce = makeAntNonce(3, 0, 43);
@@ -1650,12 +1634,12 @@ using TimeoutConfig = score_engine::Bpp9000Params<
 using Pop256Config = score_engine::Bpp9000Params<
     BPP9000_NUMBER_OF_INPUT_NEURONS, BPP9000_NUMBER_OF_OUTPUT_NEURONS, BPP9000_SEQUENCE_LENGTH,
     BPP9000_WINDOW_WIDTH, BPP9000_MAX_NUMBER_OF_TICKS, BPP9000_NUMBER_OF_NEIGHBORS,
-    256, BPP9000_NUMBER_OF_MUTATIONS, BPP9000_SOLUTION_THRESHOLD_DEFAULT, BPP9000_SHIFT_CAP>;
+    256, 1000, BPP9000_SOLUTION_THRESHOLD_DEFAULT, BPP9000_SHIFT_CAP>;
 
-// The output neuron reads itself on both links: UNKNOWN -> 0 (LUT entry 8) and 0 -> UNKNOWN (entry 0), so
-// it emits 0 on every odd tick and frame k needs 2 * (k + windowWidth) - 1 ticks.
+// The output neuron reads itself on both links: UNKNOWN -> 1 (2 + 2) and 1 -> UNKNOWN (1 + 1), so
+// it emits 1 on every odd tick and frame k needs 2 * (k + windowWidth) - 1 ticks.
 template<typename Cfg>
-static void setOutputAlternatingZero(typename score_engine::ScoreBpp9000<Cfg>::ANN& ann)
+static void setOutputAlternatingOne(typename score_engine::ScoreBpp9000<Cfg>::ANN& ann)
 {
     using Engine = score_engine::ScoreBpp9000<Cfg>;
     const unsigned long long output = Engine::outputNeuron;
@@ -1663,8 +1647,6 @@ static void setOutputAlternatingZero(typename score_engine::ScoreBpp9000<Cfg>::A
     {
         ann.neighbor[output * Cfg::numberOfNeighbors + j] = (unsigned short)output;
     }
-    ann.lut[output * Engine::lutSize + 0] = 2;
-    ann.lut[output * Engine::lutSize + 8] = 0;
 }
 
 // A walk start that masters frames 0 and 1 and times out in frame 2 must report {INF, 2}, as the reference does.
@@ -1683,7 +1665,7 @@ TEST(TestQubicScoreFunction, Bpp9000TimeoutAfterAdvanceMatchesReference)
     generatePool(seeds[0], pool);
 
     const std::vector<unsigned char> inputs(Cfg::sequenceLength * Cfg::numberOfInputNeurons, 0);
-    const std::vector<unsigned char> targets(Cfg::sequenceLength * Cfg::numberOfOutputNeurons, 0);
+    const std::vector<unsigned char> targets(Cfg::sequenceLength * Cfg::numberOfOutputNeurons, 1);
     std::vector<unsigned char> data(score_task_file::dataBytes((unsigned int)Cfg::numberOfInputNeurons,
         (unsigned int)Cfg::numberOfOutputNeurons, Cfg::sequenceLength));
     score_task_file::packDataBlock((unsigned int)Cfg::numberOfInputNeurons, (unsigned int)Cfg::numberOfOutputNeurons,
@@ -1699,7 +1681,7 @@ TEST(TestQubicScoreFunction, Bpp9000TimeoutAfterAdvanceMatchesReference)
     const m256i anchor = makePubkey(42);
     auto parent = std::make_unique<Engine::ANN>();
     engine->deriveRootANN(pk.m256i_u8, pool.data(), *parent);
-    setOutputAlternatingZero<Cfg>(*parent);
+    setOutputAlternatingOne<Cfg>(*parent);
 
     referenceLoadAnn<Cfg>(*ref, *parent);
     ref->shift = 0;
@@ -1773,12 +1755,12 @@ TEST(TestQubicScoreFunction, Bpp9000ShiftLimitMatchesReference)
     ref->initialize(seeds[0].m256i_u8);
     ASSERT_TRUE(ref->loadTaskFromMemory(nullptr, data.data()));
 
-    // Every emit is 0.
+    // Every emit is 1.
     const m256i pk = makePubkey(51);
     const m256i anchor = makePubkey(52);
     auto parent = std::make_unique<Engine::ANN>();
     engine->deriveRootANN(pk.m256i_u8, pool.data(), *parent);
-    setOutputAlternatingZero<Cfg>(*parent);
+    setOutputAlternatingOne<Cfg>(*parent);
 
     auto engineAnn = std::make_unique<Engine::ANN>();
     auto refAnn = std::make_unique<Engine::ANN>();
@@ -1791,7 +1773,7 @@ TEST(TestQubicScoreFunction, Bpp9000ShiftLimitMatchesReference)
         const unsigned long long known = Cfg::windowWidth + limit;
         for (unsigned long long t = 0; t < Cfg::sequenceLength; ++t)
         {
-            targets[t] = (t < known) ? 0 : 1;
+            targets[t] = (t < known) ? 1 : 0;
         }
         ASSERT_TRUE(engine->loadTaskTargets(targets.data(), targets.size()));
         memcpy(ref->targetOutputs, targets.data(), targets.size());
@@ -1866,16 +1848,16 @@ TEST(TestQubicScoreFunction, Bpp9000ParentBelowTheLimitMatchesReference)
     const unsigned int gate = (unsigned int)BPP9000_ADVANCE_THRESHOLD;
     const unsigned long long firstWrong = Cfg::shiftCap + 1;
     ASSERT_LT(firstWrong + gate, Cfg::windowWidth);
-    // An output of 0 has gate - 2 errors on frame 0, and one more with each later hour.
+    // An output of 1 has gate - 2 errors on frame 0, and one more with each later hour.
     const std::vector<unsigned char> inputs(Cfg::sequenceLength * Cfg::numberOfInputNeurons, 0);
-    std::vector<unsigned char> targets(Cfg::sequenceLength, 0);
+    std::vector<unsigned char> targets(Cfg::sequenceLength, 1);
     for (unsigned long long t = firstWrong; t < firstWrong + gate - 2; ++t)
     {
-        targets[t] = 1;
+        targets[t] = 0;
     }
     for (unsigned long long t = Cfg::windowWidth; t < Cfg::sequenceLength; ++t)
     {
-        targets[t] = 1;
+        targets[t] = 0;
     }
     std::vector<unsigned char> data(score_task_file::dataBytes((unsigned int)Cfg::numberOfInputNeurons,
         (unsigned int)Cfg::numberOfOutputNeurons, Cfg::sequenceLength));
@@ -1888,12 +1870,12 @@ TEST(TestQubicScoreFunction, Bpp9000ParentBelowTheLimitMatchesReference)
     ref->initialize(seeds[0].m256i_u8);
     ASSERT_TRUE(ref->loadTaskFromMemory(nullptr, data.data()));
 
-    // Every emit is 0.
+    // Every emit is 1.
     const m256i pk = makePubkey(53);
     const m256i anchor = makePubkey(54);
     auto parent = std::make_unique<Engine::ANN>();
     engine->deriveRootANN(pk.m256i_u8, pool.data(), *parent);
-    setOutputAlternatingZero<Cfg>(*parent);
+    setOutputAlternatingOne<Cfg>(*parent);
 
     // Frames 0 to 2 hold; frame 3 is one error over the gate.
     const unsigned long long limit = 37;
@@ -2119,16 +2101,16 @@ TEST(TestQubicScoreFunction, Bpp9000PositiveSampleRegression)
 }
 
 // Walks from small-cone parents: neuron 0 depends on only c neurons, so most rewires miss its cone and the batches
-// fold many neutral steps, running the fix-up list close to SIMD_MAX_FIXUPS. The 48 fixupWalks wrote past
-// wireFixups before the reserve was carried to the next lane. No walk here slides a frame. The path counts on the
-// cone rows are a record, not a check, and are re-measured out of tree when the batch code changes.
+// fold many neutral steps, running the fix-up list close to SIMD_MAX_FIXUPS. No walk here slides a frame.
 
-static_assert(AntEngine::populationThreshold == 128, "the tables below are for 128 neurons");
-static_assert(AntEngine::numberOfMutations == 1000, "the tables below are for 1000 mutations");
-static_assert(AntEngine::advanceThreshold == 3504, "the tables below are for advance threshold 3504");
-static_assert(AntEngine::sequenceLength == 8928 && AntEngine::windowWidth == 8760,
+using TableEngine = score_engine::ScoreBpp9000<ShortWalkConfig>;
+
+static_assert(TableEngine::populationThreshold == 128, "the tables below are for 128 neurons");
+static_assert(TableEngine::numberOfMutations == 1000, "the tables below are for 1000 mutations");
+static_assert(TableEngine::advanceThreshold == 3504, "the tables below are for advance threshold 3504");
+static_assert(TableEngine::sequenceLength == 8928 && TableEngine::windowWidth == 8760,
     "the tables below are for 8928 targets and a frame of 8760");
-static_assert(AntEngine::shiftCap == 168 && AntEngine::maxNumberOfTicks == 100000,
+static_assert(TableEngine::shiftCap == 168 && TableEngine::maxNumberOfTicks == 100000,
     "the tables below are for shift cap 168 and 100000 ticks");
 
 static constexpr unsigned int CONE_INVALID = score_engine::Rating::INVALID_ERROR;
@@ -2228,86 +2210,74 @@ struct FixupWalk
 };
 
 static const FixupWalk fixupWalks[] = {
-    {   862, 1,  7, 118, 168, 1, { 4252, 1, 4417, 1, 0x61753b14u } },
-    {   908, 1, 10,  56, 168, 2, { 4218, 2, 4416, 2, 0xfdedaba1u } },
-    {  5447, 1,  4, 217,   3, 2, { 4258, 2, 4416, 2, 0xd95da129u } },
-    {  6411, 1,  9, 213,   3, 0, { 4238, 0, 4344, 0, 0xbf60b2d2u } },
-    { 15251, 1,  6, 178,   3, 2, { 4251, 2, 4416, 2, 0x13699721u } },
-    {   431, 2,  6,  43,   3, 2, { 4220, 2, 4416, 2, 0xc885d8a7u } },
-    {   665, 2,  9, 193,   3, 2, { 4245, 2, 4416, 2, 0x28e3b6d6u } },
-    {   886, 2,  8, 250, 168, 1, { 4236, 1, 4343, 1, 0xbacc38acu } },
-    {   935, 2,  9, 150,   3, 2, { 4226, 2, 4344, 2, 0x4bc08ef6u } },
-    {  1058, 2,  9, 150, 168, 2, { 4244, 2, 4372, 2, 0xe3242dedu } },
-    {  1559, 2,  4,  39,   3, 2, { 4232, 2, 4344, 2, 0x66e4e35fu } },
-    {  1735, 2,  9, 146,   3, 1, { 4250, 1, 4343, 1, 0x0bb012fcu } },
-    {  2197, 2,  3,   9,   3, 1, { 4242, 1, 4343, 1, 0x68f13a82u } },
-    {  2457, 2,  2,  91,   3, 0, { 4192, 0, 4342, 0, 0x8daeca46u } },
-    {    85, 4,  9, 105,   3, 1, { 4251, 1, 4411, 1, 0x4eaaaf0fu } },
-    {   136, 4,  9, 236, 168, 1, { 4260, 1, 4343, 1, 0x728e4123u } },
-    {   300, 4,  5, 237, 168, 0, { 4274, 0, 4374, 0, 0x4e952ccbu } },
-    {   373, 4, 10,  93,   3, 1, { 4223, 1, 4417, 1, 0x8e68b858u } },
-    {   772, 4,  6, 232, 168, 1, { 4210, 1, 4343, 1, 0x451b5564u } },
-    {  1146, 4,  8, 170, 168, 0, { 4236, 0, 4373, 0, 0x18d9e62bu } },
-    {  1213, 4, 10, 102,   3, 1, { 4225, 1, 4343, 1, 0xa8d53fc8u } },
-    {  1294, 4, 10, 114, 168, 1, { 4236, 1, 4417, 1, 0xfb053fcau } },
-    {  2132, 4,  8, 148, 168, 2, { 4248, 2, 4372, 2, 0x6913c0c7u } },
-    {  2527, 4, 10,  80,   3, 1, { 4213, 1, 4343, 1, 0xc1b04c33u } },
-    {  2812, 4,  3, 106, 168, 1, { 4229, 1, 4416, 1, 0x4320354fu } },
-    {  2954, 4,  3, 125, 168, 2, { 4229, 2, 4344, 2, 0x69d67b03u } },
-    {  3126, 4,  4,  25, 168, 0, { 4249, 0, 4374, 0, 0x1fc736cdu } },
-    {  3175, 4,  2, 181,   3, 1, { 4234, 1, 4411, 1, 0xba09893au } },
-    {  3416, 4,  7, 244, 168, 2, { 4240, 2, 4388, 2, 0xb27bc36fu } },
-    {  3853, 4,  8, 164,   3, 1, { 4250, 1, 4388, 1, 0xf3b90f9eu } },
-    {  4048, 4, 10,  34, 168, 1, { 4213, 1, 4373, 1, 0x708cc7f2u } },
-    {  4286, 4,  8, 134, 168, 2, { 4268, 2, 4416, 2, 0xd3a01a5fu } },
-    {  4527, 4, 10, 197,   3, 0, { 4233, 0, 4374, 0, 0x05f6c395u } },
-    {  4669, 4, 10, 216,   3, 1, { 4206, 1, 4343, 1, 0xc5d892f3u } },
-    {  4801, 4, 10, 104,   3, 1, { 4252, 1, 4267, 1, 0x68c469a4u } },
-    {  4869, 4,  9,  23,   3, 0, { 4273, 0, 4344, 0, 0x8a309b83u } },
-    {  4928, 4,  7,  54, 168, 2, { 4230, 2, 4344, 2, 0xf126900au } },
-    {  5411, 4,  7, 168,   3, 2, { 4230, 2, 4344, 2, 0x04802ec0u } },
-    {  5549, 4,  7, 237,   3, 2, { 4238, 2, 4416, 2, 0xf8e37042u } },
-    {  5723, 4,  6, 113,   3, 2, { 4222, 2, 4388, 2, 0xdaceb259u } },
-    {   574, 8,  2,  77, 168, 1, { 4253, 1, 4372, 1, 0x17f3dfa7u } },
-    {  3686, 8, 10, 134, 168, 2, { 4255, 2, 4448, 2, 0x9fbe457cu } },
-    {  4251, 8, 10, 248,   3, 0, { 4241, 0, 4415, 0, 0x8f685443u } },
-    {  4261, 8,  7, 123,   3, 1, { 4266, 1, 4343, 1, 0xf505d749u } },
-    {  5024, 8,  7,  69, 168, 2, { 4243, 2, 4344, 2, 0x0d1600cau } },
-    {  7104, 8,  5, 211, 168, 0, { 4239, 0, 4398, 0, 0x3b4ea84du } },
-    {  7779, 8,  9, 232,   3, 0, { 4247, 0, 4364, 0, 0xeebfa36cu } },
-    {  8880, 8,  9,  53, 168, 0, { 4210, 0, 4470, 0, 0x98f17663u } }
+    {   862, 1,  7, 118, 168, 1, { 4240, 1, 4343, 1, 0xb4a03833u } },
+    {   908, 1, 10,  56, 168, 2, { 4230, 2, 4344, 2, 0x321ebc34u } },
+    {  5447, 1,  4, 217,   3, 2, { 4232, 2, 4344, 2, 0x02f162cdu } },
+    {  6411, 1,  9, 213,   3, 0, { 4252, 0, 4344, 0, 0x3f28802cu } },
+    { 15251, 1,  6, 178,   3, 2, { 4231, 2, 4344, 2, 0xafafbcfcu } },
+    {   431, 2,  6,  43,   3, 2, { 4254, 2, 4344, 2, 0x265b6691u } },
+    {   665, 2,  9, 193,   3, 2, { 4238, 2, 4416, 2, 0x3a4e8885u } },
+    {   886, 2,  8, 250, 168, 1, { 4240, 1, 4343, 1, 0xb6a0f761u } },
+    {   935, 2,  9, 150,   3, 2, { 4245, 2, 4344, 2, 0x62b5867fu } },
+    {  1058, 2,  9, 150, 168, 2, { 4249, 2, 4344, 2, 0xa73cd6e2u } },
+    {  1559, 2,  4,  39,   3, 2, { 4233, 2, 4416, 2, 0x7693f58fu } },
+    {  1735, 2,  9, 146,   3, 1, { 4235, 1, 4343, 1, 0x10f8fd0bu } },
+    {  2197, 2,  3,   9,   3, 1, { 4223, 1, 4343, 1, 0x7e63cbc0u } },
+    {  2457, 2,  2,  91,   3, 0, { 4225, 0, 4344, 0, 0x6ce438c7u } },
+    {    85, 4,  9, 105,   3, 1, { 4224, 1, 4367, 1, 0xcf6d2dccu } },
+    {   136, 4,  9, 236, 168, 1, { 4242, 1, 4328, 1, 0x1a52ffc7u } },
+    {   300, 4,  5, 237, 168, 0, { 4250, 0, 4390, 0, 0x324fc047u } },
+    {   373, 4, 10,  93,   3, 1, { 4216, 1, 4433, 1, 0x3e4b9f0cu } },
+    {   772, 4,  6, 232, 168, 1, { 4239, 1, 4248, 1, 0x14723273u } },
+    {  1146, 4,  8, 170, 168, 0, { 4203, 0, 4391, 0, 0xc5eead78u } },
+    {  1213, 4, 10, 102,   3, 1, { 4262, 1, 4349, 1, 0x6021fb51u } },
+    {  1294, 4, 10, 114, 168, 1, { 4233, 1, 4416, 1, 0x5c1549cdu } },
+    {  2132, 4,  8, 148, 168, 2, { 4211, 2, 4344, 2, 0x65a4b89au } },
+    {  2527, 4, 10,  80,   3, 1, { 4219, 1, 4343, 1, 0x54280cfbu } },
+    {  2812, 4,  3, 106, 168, 1, { 4179, 1, 4395, 1, 0x3b9ebdc9u } },
+    {  2954, 4,  3, 125, 168, 2, { 4203, 2, 4392, 2, 0x5f40708cu } },
+    {  3126, 4,  4,  25, 168, 0, { 4247, 0, 4384, 0, 0x2d1f783au } },
+    {  3175, 4,  2, 181,   3, 1, { 4271, 1, 4417, 1, 0xce17d2c6u } },
+    {  3416, 4,  7, 244, 168, 2, { 4219, 2, 4344, 2, 0xca1ef1abu } },
+    {  3853, 4,  8, 164,   3, 1, { 4207, 1, 4289, 1, 0x1d868a0bu } },
+    {  4048, 4, 10,  34, 168, 1, { 4243, 1, 4329, 1, 0xccc0afdeu } },
+    {  4286, 4,  8, 134, 168, 2, { 4200, 2, 4372, 2, 0xea7d390cu } },
+    {  4527, 4, 10, 197,   3, 0, { 4229, 0, 4416, 0, 0x0c033d0bu } },
+    {  4669, 4, 10, 216,   3, 1, { 4199, 1, 4267, 1, 0xd6180535u } },
+    {  4801, 4, 10, 104,   3, 1, { 4245, 1, 4417, 1, 0x5e9f3842u } },
+    {  4869, 4,  9,  23,   3, 0, { 4228, 0, 4344, 0, 0x4e30ba8cu } },
+    {  4928, 4,  7,  54, 168, 2, { 4244, 2, 4400, 2, 0x0261323au } },
+    {  5411, 4,  7, 168,   3, 2, { 4234, 2, 4288, 2, 0x6cd3b4f7u } },
+    {  5549, 4,  7, 237,   3, 2, { 4256, 2, 4288, 2, 0xb743e054u } },
+    {  5723, 4,  6, 113,   3, 2, { 4234, 2, 4434, 2, 0x8c243678u } },
+    {   574, 8,  2,  77, 168, 1, { 4232, 1, 4385, 1, 0xc799c1a6u } },
+    {  3686, 8, 10, 134, 168, 2, { 4234, 2, 4398, 2, 0xfa820c42u } },
+    {  4251, 8, 10, 248,   3, 0, { 4248, 0, 4417, 0, 0xc09de8a0u } },
+    {  4261, 8,  7, 123,   3, 1, { 4225, 1, 4449, 1, 0xe566e99au } },
+    {  5024, 8,  7,  69, 168, 2, { 4224, 2, 4357, 2, 0xcbd805fcu } },
+    {  7104, 8,  5, 211, 168, 0, { 4236, 0, 4373, 0, 0x6df9a8c8u } },
+    {  7779, 8,  9, 232,   3, 0, { 4242, 0, 4353, 0, 0x84263bebu } },
+    {  8880, 8,  9,  53, 168, 0, { 4239, 0, 4345, 0, 0xef8adf8du } }
 };
 
 struct ConeCase
 {
     unsigned int index;
     unsigned int cone;
-    unsigned int variant;
     unsigned int changesPerStep;
     ConeWalkExpect expected[2];
 };
 
-// Row comments: accept batches by lane width, acceptHandoff (timed out), accept-to-steps, npTail lanes (in accept
-// batches), batches ended by the fix-up cap.
 static const ConeCase coneCases[] = {
-    // accept64 28, accept32 44, handoff 24 (22), toSteps 5, npTail 459 (432), cap 1
-    { 16,  4, 1,  1, { { 4417, 1, 4417, 1, 0xe4f8b687u }, { 4417, 1, 4417, 1, 0xaf2bb2c0u } } },
-    // npTail 446, no accept batch
-    { 24,  8, 0,  1, { { 4320, 0, 4416, 0, 0x5ea7a570u }, { 4257, 0, 4320, 0, 0xe0463ae5u } } },
-    // accept64 3, accept32 2, toSteps 1, npTail 342
-    { 27,  8, 0, 10, { { 4242, 0, 4344, 0, 0x503e7e81u }, { 4242, 0, 4242, 0, 0x503e7e81u } } },
-    // accept64 12, accept32 23, handoff 18 (17), toSteps 7, npTail 177 (159)
-    { 28,  8, 1,  1, { { 4343, 1, CONE_INVALID, 1, 0x23404f15u }, { 4343, 1, 4343, 1, 0xc0ef24dbu } } },
-    // accept64 8, accept32 233, handoff 177 (175), toSteps 61, npTail 450 (320), cap 1
-    { 31,  8, 1, 10, { { 4417, 1, 4417, 1, 0xcd71e53cu }, { 4417, 1, 4417, 1, 0x0b044ea2u } } },
-    // accept64 30, accept32 53, handoff 35 (34), toSteps 11, npTail 456 (415)
-    { 40, 16, 1,  1, { { 4417, 1, CONE_INVALID, 1, 0x21a74606u }, { 4417, 1, 4417, 1, 0x091504a4u } } },
-    // accept64 10, accept32 164, handoff 119 (115), toSteps 38, npTail 441 (303)
-    { 43, 16, 1, 10, { { 4417, 1, CONE_INVALID, 1, 0xfd534de9u }, { 4417, 1, 4417, 1, 0x86649412u } } },
-    // accept64 31, accept32 40, handoff 34 (25), toSteps 2, npTail 417 (393)
-    { 52, 64, 1,  1, { { 4417, 1, 4417, 1, 0x1fdc8b31u }, { 4417, 1, 4417, 1, 0xb6bad2beu } } },
-    // accept64 8, accept32 225, handoff 172 (168), toSteps 54, npTail 442 (277)
-    { 55, 64, 1, 10, { { 4343, 1, CONE_INVALID, 1, 0xe482e211u }, { 4343, 1, 4343, 1, 0x867445b6u } } }
+    { 16,  4,  1, { { 4224, 1, 4417, 1, 0xadc7b2b5u }, { 4220, 1, 4224, 1, 0x19816e0eu } } },
+    { 24,  8,  1, { { 4234, 0, 4388, 0, 0x2b20da71u }, { 4203, 0, 4234, 0, 0x7a4ee52fu } } },
+    { 27,  8, 10, { { 4217, 0, 4388, 0, 0xf3f52b25u }, { 4217, 0, 4217, 0, 0xf3f52b25u } } },
+    { 28,  8,  1, { { 4241, 1, 4399, 1, 0x7beb4b18u }, { 4241, 1, 4241, 1, 0x7beb4b18u } } },
+    { 31,  8, 10, { { 4221, 1, 4378, 1, 0x26fb7048u }, { 4221, 1, 4221, 1, 0x26fb7048u } } },
+    { 40, 16,  1, { { 4220, 1, 4351, 1, 0x8db30e1eu }, { 4207, 1, 4220, 1, 0xbbf47a86u } } },
+    { 43, 16, 10, { { 4219, 1, 4438, 1, 0x2aec634du }, { 4205, 1, 4219, 1, 0xd1ca3fb0u } } },
+    { 52, 64,  1, { { 4244, 1, 4340, 1, 0xbc29a127u }, { 4237, 1, 4244, 1, 0xb9c0dee1u } } },
+    { 55, 64, 10, { { 4249, 1, 4358, 1, 0xe7b21b5du }, { 4242, 1, 4249, 1, 0xc6b5fa64u } } }
 };
 
 static unsigned int coneLcg(unsigned int s)
@@ -2329,23 +2299,13 @@ static void coneNonce(unsigned char* nonce, unsigned int s)
     coneFill(nonce, 32, s);
     nonce[0] = (unsigned char)score_engine::AlgoType::Bpp9000;
     nonce[1] = (unsigned char)(((nonce[1] % 10) + 1) | (score_engine::BPP9000_MODE_WIRING << 4));
-    nonce[2] = (unsigned char)(nonce[2] % (AntEngine::numberOfMutations + 1));
+    nonce[2] = (unsigned char)(nonce[2] % (TableEngine::numberOfMutations + 1));
 }
 
-static unsigned char coneTrit(unsigned int s, bool allowUnknown)
+// Neurons 0..c-1 form a closed loop so neuron 0 depends on exactly c of them.
+static void coneParent(TableEngine::ANN& a, unsigned int c, unsigned int seed)
 {
-    if (allowUnknown && (s >> 24) < 85)
-    {
-        return 2;
-    }
-    return (unsigned char)((s >> 16) & 1u);
-}
-
-// Neurons 0..c-1 form a closed loop so neuron 0 depends on exactly c of them, variant 1 leaves all but LUT entry 4
-// of neuron 0 UNKNOWN.
-static void coneParent(AntEngine::ANN& a, unsigned int c, unsigned int variant, unsigned int seed)
-{
-    const unsigned int population = (unsigned int)AntEngine::populationThreshold;
+    const unsigned int population = (unsigned int)TableEngine::populationThreshold;
     unsigned int s = seed;
     for (unsigned int n = 0; n < population; ++n)
     {
@@ -2359,20 +2319,6 @@ static void coneParent(AntEngine::ANN& a, unsigned int c, unsigned int variant, 
         {
             a.neighbor[n * 2] = (unsigned short)((n + 1) % c);
         }
-        for (unsigned int e = 0; e < 9; ++e)
-        {
-            s = coneLcg(s);
-            unsigned char t = coneTrit(s, true);
-            if (n > 0 && n < c && e == 8)
-            {
-                t = coneTrit(s, false);
-            }
-            if (n == 0)
-            {
-                t = (variant == 0 || e == 4) ? coneTrit(s, false) : (unsigned char)2;
-            }
-            a.lut[n * 9 + e] = t;
-        }
     }
 }
 
@@ -2380,12 +2326,12 @@ struct ConeFixture
 {
     std::vector<unsigned char> targets;
     std::vector<unsigned char> pool;
-    std::unique_ptr<AntEngine> engine;
+    std::unique_ptr<TableEngine> engine;
 };
 
 static bool makeConeFixture(ConeFixture& f)
 {
-    f.targets.resize(AntEngine::sequenceLength);
+    f.targets.resize(TableEngine::sequenceLength);
     unsigned int ones = 0;
     for (unsigned long long i = 0; i < f.targets.size(); ++i)
     {
@@ -2400,19 +2346,20 @@ static bool makeConeFixture(ConeFixture& f)
     m256i miningSeed = m256i::zero();
     coneFill(miningSeed.m256i_u8, 32, 7);
     generatePool(miningSeed, f.pool);
-    f.engine = std::make_unique<AntEngine>();
+    f.engine = std::make_unique<TableEngine>();
     f.engine->initMemory();
     return f.engine->loadTaskTargets(f.targets.data(), f.targets.size());
 }
 
-static void expectConeWalk(const AntEngine& engine, const score_engine::Rating& r, const AntEngine::ANN& best,
-    const ConeWalkExpect& e, const std::string& where)
+template<typename Cfg>
+static void expectConeWalk(const score_engine::ScoreBpp9000<Cfg>& engine, const score_engine::Rating& r,
+    const typename score_engine::ScoreBpp9000<Cfg>::ANN& best, const ConeWalkExpect& e, const std::string& where)
 {
     ASSERT_EQ(r.error, e.error) << where;
     ASSERT_EQ(r.shift, e.shift) << where;
     ASSERT_EQ(engine.parentRating.error, e.parentError) << where;
     ASSERT_EQ(engine.parentRating.shift, e.parentShift) << where;
-    ASSERT_EQ(childAnnHash<AntCfg>(best), e.annHash) << where;
+    ASSERT_EQ(childAnnHash<Cfg>(best), e.annHash) << where;
 }
 
 TEST(TestQubicScoreFunction, Bpp9000FixupReserveSmallCone)
@@ -2420,11 +2367,11 @@ TEST(TestQubicScoreFunction, Bpp9000FixupReserveSmallCone)
     ConeFixture f;
     ASSERT_TRUE(makeConeFixture(f));
 
-    auto parent = std::make_unique<AntEngine::ANN>();
-    auto best = std::make_unique<AntEngine::ANN>();
+    auto parent = std::make_unique<TableEngine::ANN>();
+    auto best = std::make_unique<TableEngine::ANN>();
     for (const FixupWalk& w : fixupWalks)
     {
-        coneParent(*parent, w.cone, 0, w.seed * 7919u + w.cone * 131u);
+        coneParent(*parent, w.cone, w.seed * 7919u + w.cone * 131u);
         unsigned char publicKey[32];
         unsigned char nonce[32];
         unsigned char anchor[32];
@@ -2446,14 +2393,14 @@ TEST(TestQubicScoreFunction, Bpp9000SmallConeAgainstTable)
     ConeFixture f;
     ASSERT_TRUE(makeConeFixture(f));
 
-    auto parent = std::make_unique<AntEngine::ANN>();
-    auto best = std::make_unique<AntEngine::ANN>();
+    auto parent = std::make_unique<TableEngine::ANN>();
+    auto best = std::make_unique<TableEngine::ANN>();
     for (const ConeCase& k : coneCases)
     {
-        coneParent(*parent, k.cone, k.variant, 7000u + k.index);
+        coneParent(*parent, k.cone, 7000u + k.index);
         unsigned char publicKey[32];
         coneFill(publicKey, 32, 7500u + k.index);
-        const unsigned long long limit = (k.index % 2 == 0) ? AntEngine::shiftCap : 3;
+        const unsigned long long limit = (k.index % 2 == 0) ? TableEngine::shiftCap : 3;
         unsigned long long parentShift = k.index % 3;
         for (unsigned int d = 0; d < 2; ++d)
         {
@@ -2473,6 +2420,198 @@ TEST(TestQubicScoreFunction, Bpp9000SmallConeAgainstTable)
             parentShift = r.shift;
         }
     }
+}
+
+// Walks from parents whose children mostly time out, slide frames or can never emit, for the timeout, slide and
+// stuck-lane code of the batch, tail and handoff paths. Every walk runs on the cone fixture's pool.
+
+static_assert(TimeoutConfig::populationThreshold == 256 && TimeoutConfig::numberOfMutations == 100
+    && TimeoutConfig::maxNumberOfTicks == 2 * TimeoutConfig::windowWidth + 3, "the table below is for this TimeoutConfig");
+
+static constexpr unsigned int DEGENERATE_ANT_CONFIG = 0;
+static constexpr unsigned int DEGENERATE_TIMEOUT_CONFIG = 1;
+
+static constexpr unsigned int DEGENERATE_CANCEL = 0;
+static constexpr unsigned int DEGENERATE_GROUPS = 1;
+
+static constexpr unsigned int TARGETS_ZERO = 0;
+static constexpr unsigned int TARGETS_ONE = 1;
+static constexpr unsigned int TARGETS_CONE = 2;
+
+struct DegenerateWalk
+{
+    unsigned int config;
+    unsigned int family;
+    unsigned int variant;
+    unsigned int cone;
+    unsigned int targets;
+    unsigned int seed;
+    unsigned int changesPerStep;
+    unsigned int exploreSteps;
+    unsigned long long limit;
+    unsigned long long parentShift;
+    ConeWalkExpect expected;
+};
+
+static const DegenerateWalk degenerateWalks[] = {
+    { DEGENERATE_ANT_CONFIG,     DEGENERATE_CANCEL, 3,   0, TARGETS_ONE,  4066791052u, 10,  40, 168,   1, { 0, 168, CONE_INVALID, 1, 0xc1cb65deu } },
+    { DEGENERATE_ANT_CONFIG,     DEGENERATE_CANCEL, 2,   0, TARGETS_ZERO, 2056478760u,  1,  40,   3,   0, { 0, 3, 0, 3, 0xa5bcbfc2u } },
+    { DEGENERATE_ANT_CONFIG,     DEGENERATE_GROUPS, 0,  64, TARGETS_ONE,  2529854353u,  3, 255, 168, 168, { 4231, 168, 8760, 168, 0x10d37e41u } },
+    { DEGENERATE_ANT_CONFIG,     DEGENERATE_GROUPS, 2,  16, TARGETS_ONE,  3346624893u,  4,   0,   3,   0, { 4235, 0, CONE_INVALID, 0, 0x3cdb2d80u } },
+    { DEGENERATE_TIMEOUT_CONFIG, DEGENERATE_CANCEL, 2,   0, TARGETS_CONE, 2160707933u,  2,   0, 168,   1, { 4343, 1, 4417, 1, 0x8dcd8b3fu } },
+};
+
+template<typename Cfg>
+static void setLinks(typename score_engine::ScoreBpp9000<Cfg>::ANN& a, unsigned int n, unsigned int x, unsigned int y)
+{
+    static_assert(Cfg::numberOfNeighbors == 2, "two links per neuron");
+    a.neighbor[n * 2] = (unsigned short)x;
+    a.neighbor[n * 2 + 1] = (unsigned short)y;
+}
+
+// Neuron 0 is the output, every link not set here is drawn from seed over the whole population.
+// CANCEL: neuron 2 reads neuron 1 twice (-x) and neuron 3 reads 1 and 2 (x - x), so neuron 3 is 0 from tick 1 whatever
+// neuron 1 reads. Neurons 4 and 5 read each other twice and hold 1 and 2, in variants 2 and 3 every neuron from 6 on
+// reads 3 and 5 and holds 2. The output reads neuron 3 twice (variants 0 and 2: 1, then 0 forever) or 5 and 3
+// (variants 1 and 3: 1, then never again).
+// GROUPS: the low group 1 .. lowEnd - 1 reads the high group lowEnd .. cone - 1 and the high group reads the low group,
+// so the low group holds 1 and the high group 2 from tick 1, and a link moved within its group keeps that. The output
+// reads a low and a high neuron (variant 0: 1, then 0 forever), two high ones (variant 1: 1 on every tick) or two low
+// ones (variant 2: 1, then never again).
+template<typename Cfg>
+static void degenerateParent(typename score_engine::ScoreBpp9000<Cfg>::ANN& a, unsigned int family, unsigned int variant,
+    unsigned int cone, unsigned int seed)
+{
+    const unsigned int population = (unsigned int)Cfg::populationThreshold;
+    unsigned int s = seed;
+    for (unsigned int i = 0; i < population * 2; ++i)
+    {
+        s = coneLcg(s);
+        a.neighbor[i] = (unsigned short)((s >> 16) % population);
+    }
+    if (family == DEGENERATE_CANCEL)
+    {
+        setLinks<Cfg>(a, 2, 1, 1);
+        setLinks<Cfg>(a, 3, 1, 2);
+        setLinks<Cfg>(a, 4, 5, 5);
+        setLinks<Cfg>(a, 5, 4, 4);
+        if (variant >= 2)
+        {
+            for (unsigned int n = 6; n < population; ++n)
+            {
+                setLinks<Cfg>(a, n, 3, 5);
+            }
+        }
+        const unsigned int first = (variant % 2 == 0) ? 3u : 5u;
+        setLinks<Cfg>(a, 0, first, 3);
+    }
+    else if (family == DEGENERATE_GROUPS)
+    {
+        const unsigned int lowEnd = (cone + 1) / 2;
+        unsigned int pick[4];
+        for (unsigned int n = 1; n < cone; ++n)
+        {
+            for (unsigned int r = 0; r < 2; ++r)
+            {
+                s = coneLcg(s);
+                const unsigned int d = s >> 16;
+                const unsigned int source = (n < lowEnd) ? lowEnd + d % (cone - lowEnd) : 1 + d % (lowEnd - 1);
+                a.neighbor[n * 2 + r] = (unsigned short)source;
+            }
+        }
+        for (unsigned int k = 0; k < 4; ++k)
+        {
+            s = coneLcg(s);
+            const unsigned int d = s >> 16;
+            pick[k] = (k < 2) ? 1 + d % (lowEnd - 1) : lowEnd + d % (cone - lowEnd);
+        }
+        if (variant == 0)
+        {
+            setLinks<Cfg>(a, 0, pick[0], pick[2]);
+        }
+        else if (variant == 1)
+        {
+            setLinks<Cfg>(a, 0, pick[2], pick[3]);
+        }
+        else
+        {
+            setLinks<Cfg>(a, 0, pick[0], pick[1]);
+        }
+    }
+}
+
+static void degenerateTargets(unsigned int kind, const std::vector<unsigned char>& coneTargets, std::vector<unsigned char>& out)
+{
+    for (unsigned long long i = 0; i < out.size(); ++i)
+    {
+        if (kind == TARGETS_ZERO)
+        {
+            out[i] = 0;
+        }
+        else if (kind == TARGETS_ONE)
+        {
+            out[i] = 1;
+        }
+        else if (kind == TARGETS_CONE)
+        {
+            out[i] = coneTargets[i];
+        }
+    }
+}
+
+static void degenerateWalkInputs(const DegenerateWalk& w, unsigned char* publicKey, unsigned char* nonce, unsigned char* anchor)
+{
+    coneFill(publicKey, 32, w.seed ^ 0x3c3c0000u);
+    coneFill(nonce, 32, w.seed * 2654435761u + 17u);
+    nonce[0] = (unsigned char)score_engine::AlgoType::Bpp9000;
+    nonce[1] = (unsigned char)(w.changesPerStep | (score_engine::BPP9000_MODE_WIRING << 4));
+    nonce[2] = (unsigned char)w.exploreSteps;
+    coneFill(anchor, 32, w.seed + 0x55550000u);
+}
+
+template<typename Cfg>
+static score_engine::Rating runDegenerateWalk(score_engine::ScoreBpp9000<Cfg>& engine, const DegenerateWalk& w,
+    const ConeFixture& f, typename score_engine::ScoreBpp9000<Cfg>::ANN& parent)
+{
+    std::vector<unsigned char> targets(Cfg::sequenceLength);
+    degenerateTargets(w.targets, f.targets, targets);
+    const bool loaded = engine.loadTaskTargets(targets.data(), targets.size());
+    EXPECT_TRUE(loaded) << "seed " << w.seed;
+    degenerateParent<Cfg>(parent, w.family, w.variant, w.cone, w.seed);
+    unsigned char publicKey[32];
+    unsigned char nonce[32];
+    unsigned char anchor[32];
+    degenerateWalkInputs(w, publicKey, nonce, anchor);
+    return engine.computeScoreFromParent(parent, w.parentShift, publicKey, nonce, anchor, f.pool.data(), w.limit);
+}
+
+template<typename Cfg>
+static void checkDegenerateWalks(unsigned int config, const ConeFixture& f)
+{
+    using Engine = score_engine::ScoreBpp9000<Cfg>;
+    auto engine = std::make_unique<Engine>();
+    engine->initMemory();
+    auto parent = std::make_unique<typename Engine::ANN>();
+    auto best = std::make_unique<typename Engine::ANN>();
+    for (unsigned long long i = 0; i < sizeof(degenerateWalks) / sizeof(degenerateWalks[0]); ++i)
+    {
+        const DegenerateWalk& w = degenerateWalks[i];
+        if (w.config != config)
+        {
+            continue;
+        }
+        const score_engine::Rating r = runDegenerateWalk<Cfg>(*engine, w, f, *parent);
+        engine->getBestANN(*best);
+        expectConeWalk<Cfg>(*engine, r, *best, w.expected, "row " + std::to_string(i));
+    }
+}
+
+TEST(TestQubicScoreFunction, Bpp9000DegenerateChildrenAgainstTable)
+{
+    ConeFixture f;
+    ASSERT_TRUE(makeConeFixture(f));
+    checkDegenerateWalks<ShortWalkConfig>(DEGENERATE_ANT_CONFIG, f);
+    checkDegenerateWalks<TimeoutConfig>(DEGENERATE_TIMEOUT_CONFIG, f);
 }
 
 #endif
