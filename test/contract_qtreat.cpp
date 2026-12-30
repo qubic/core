@@ -35,6 +35,7 @@ public:
     uint64 getAsicRigHighWater() const { return asicRigHighWater; }
     id getAdminAddress() const { return adminAddress; }
     id getSigner(sint64 i) const { return multisigSigners.get(i); }
+    void setSigner(sint64 i, const id& signer) { multisigSigners.set(i, signer); }
     id getAdminApproval(sint64 i) const { return adminApprovals.get(i); }
     Asset getQdogeToken() const { return qdogeToken; }
     Asset getQtreatToken() const { return qtreatToken; }
@@ -1288,6 +1289,59 @@ TEST(ContractQtreat, MultisigSignersCanRotateAdminWithThreeApprovals)
     // The new admin (now signer slot 0) cannot be nominated again; the old key can be re-admitted later if wanted.
     EXPECT_EQ(t.approveNewAdmin(s1, newAdmin).returnCode, QTREAT_ERR_BAD_ADMIN_CANDIDATE);
     EXPECT_EQ(t.approveNewAdmin(s1, oldAdmin).returnCode, QTREAT_OK);
+}
+
+TEST(ContractQtreat, Epoch243ReplacesFrozenSigner4)
+{
+    ContractTestingQtreat t;
+    // ILNJXVHAUXDGGBTTUOITOQGPAYUCFTNCPXDKOCPUOCDOTPUWXBIGRVQDLIKC (frozen weak seed)
+    const id oldSigner = ID(_I, _L, _N, _J, _X, _V, _H, _A, _U, _X, _D, _G, _G, _B, _T, _T, _U, _O, _I, _T, _O, _Q, _G, _P, _A, _Y, _U, _C, _F, _T, _N, _C, _P, _X, _D, _K, _O, _C, _P, _U, _O, _C, _D, _O, _T, _P, _U, _W, _X, _B, _I, _G, _R, _V, _Q, _D);
+    // BOYWOYXADZOTEESXCMVSOZQFZOUBJSDIIRKHITTFIDLTKAGIOMKIXQFEHHMG
+    const id newSigner = ID(_B, _O, _Y, _W, _O, _Y, _X, _A, _D, _Z, _O, _T, _E, _E, _S, _X, _C, _M, _V, _S, _O, _Z, _Q, _F, _Z, _O, _U, _B, _J, _S, _D, _I, _I, _R, _K, _H, _I, _T, _T, _F, _I, _D, _L, _T, _K, _A, _G, _I, _O, _M, _K, _I, _X, _Q, _F, _E);
+
+    // INITIALIZE now seeds the new wallet; mainnet still holds the old one in slot 4.
+    EXPECT_EQ(t.getState()->getSigner(4), newSigner);
+    t.getState()->setSigner(4, oldSigner);
+    increaseEnergy(oldSigner, 1);
+    id other[QTREAT_MULTISIG_SIGNERS];
+    for (sint64 i = 0; i < (sint64)QTREAT_MULTISIG_SIGNERS; i++) other[i] = t.getState()->getSigner(i);
+
+    // The old key approved an open withdrawal and an admin candidate; signer 1 approved the new wallet as admin.
+    Asset asset = t.depositTestAsset(5000);
+    t.setClock(2026, 9, 10, 12);
+    auto prop = t.proposeRevoke(t.adminAddress, asset, 5000, t.adminAddress);
+    EXPECT_EQ(prop.returnCode, QTREAT_OK);
+    EXPECT_EQ(t.approveRevoke(oldSigner, prop.proposalId).approvals, 2u);
+    EXPECT_EQ(t.approveNewAdmin(oldSigner, getUser(70)).returnCode, QTREAT_OK);
+    EXPECT_EQ(t.approveNewAdmin(t.signerWallet(1), newSigner).returnCode, QTREAT_OK);
+
+    // Any other epoch leaves the signer set alone.
+    system.epoch = 242;
+    t.beginEpoch();
+    EXPECT_EQ(t.getState()->getSigner(4), oldSigner);
+    EXPECT_EQ(t.getPendingRevoke().active, 1u);
+
+    // Epoch 243: slot 4 moves to the new wallet and everything the old key touched is reset.
+    system.epoch = 243;
+    t.beginEpoch();
+    EXPECT_EQ(t.getState()->getSigner(4), newSigner);
+    for (sint64 i = 0; i < (sint64)QTREAT_MULTISIG_SIGNERS; i++)
+    {
+        if (i != 4) EXPECT_EQ(t.getState()->getSigner(i), other[i]);
+    }
+    EXPECT_EQ(t.getState()->getAdminApproval(4), NULL_ID);
+    EXPECT_EQ(t.getState()->getAdminApproval(1), NULL_ID);
+    EXPECT_EQ(t.getPendingRevoke().active, 0u);
+
+    // The old key has no seat any more; the new key is a full signer.
+    EXPECT_EQ(t.approveNewAdmin(oldSigner, getUser(71)).returnCode, QTREAT_ERR_ACCESS_DENIED);
+    increaseEnergy(newSigner, 1);
+    EXPECT_EQ(t.approveNewAdmin(newSigner, getUser(71)).returnCode, QTREAT_OK);
+
+    // A second BEGIN_EPOCH in epoch 243 (node restart) changes nothing.
+    t.beginEpoch();
+    EXPECT_EQ(t.getState()->getSigner(4), newSigner);
+    EXPECT_EQ(t.getState()->getAdminApproval(4), getUser(71));
 }
 
 TEST(ContractQtreat, ReleaseManagedSharesAllowsAdminToPullBackUnaccountedQdoge)

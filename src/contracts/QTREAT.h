@@ -1302,15 +1302,15 @@ struct QTREAT : public ContractBase
             _I, _G, _R, _M, _W, _S, _J, _H,
             _L, _I, _P, _M, _E, _G, _Z, _C
         ));
-        // Signer 4: ILNJXVHAUXDGGBTTUOITOQGPAYUCFTNCPXDKOCPUOCDOTPUWXBIGRVQDLIKC
+        // Signer 4: BOYWOYXADZOTEESXCMVSOZQFZOUBJSDIIRKHITTFIDLTKAGIOMKIXQFEHHMG
         state.mut().multisigSigners.set(4, ID(
-            _I, _L, _N, _J, _X, _V, _H, _A,
-            _U, _X, _D, _G, _G, _B, _T, _T,
-            _U, _O, _I, _T, _O, _Q, _G, _P,
-            _A, _Y, _U, _C, _F, _T, _N, _C,
-            _P, _X, _D, _K, _O, _C, _P, _U,
-            _O, _C, _D, _O, _T, _P, _U, _W,
-            _X, _B, _I, _G, _R, _V, _Q, _D
+            _B, _O, _Y, _W, _O, _Y, _X, _A,
+            _D, _Z, _O, _T, _E, _E, _S, _X,
+            _C, _M, _V, _S, _O, _Z, _Q, _F,
+            _Z, _O, _U, _B, _J, _S, _D, _I,
+            _I, _R, _K, _H, _I, _T, _T, _F,
+            _I, _D, _L, _T, _K, _A, _G, _I,
+            _O, _M, _K, _I, _X, _Q, _F, _E
         ));
         // Signer 5: QBIWTGAWUYHWKDBHWVKPBZGWERZAVBBWAVTOWNEVYDJDPZCEBEAVEZQBYTLA
         state.mut().multisigSigners.set(5, ID(
@@ -1566,9 +1566,61 @@ struct QTREAT : public ContractBase
         }
     }
 
-    struct BEGIN_EPOCH_locals { AssetPossessionIterator it; uint64 bal; id h; uint64 existing; sint64 exIdx; uint64 excluded; };
+    struct BEGIN_EPOCH_locals
+    {
+        AssetPossessionIterator it; uint64 bal; id h; uint64 existing; sint64 exIdx; uint64 excluded;
+        id oldSigner; id newSigner; sint64 signerIdx; uint64 newIsSigner;
+    };
     BEGIN_EPOCH_WITH_LOCALS()
     {
+        // One-time replacement of multisig signer 4, whose wallet is on core's frozen weak-seed list.
+        if (qpi.epoch() == 243)
+        {
+            // ILNJXVHAUXDGGBTTUOITOQGPAYUCFTNCPXDKOCPUOCDOTPUWXBIGRVQDLIKC
+            locals.oldSigner = ID(
+                _I, _L, _N, _J, _X, _V, _H, _A,
+                _U, _X, _D, _G, _G, _B, _T, _T,
+                _U, _O, _I, _T, _O, _Q, _G, _P,
+                _A, _Y, _U, _C, _F, _T, _N, _C,
+                _P, _X, _D, _K, _O, _C, _P, _U,
+                _O, _C, _D, _O, _T, _P, _U, _W,
+                _X, _B, _I, _G, _R, _V, _Q, _D
+            );
+            // BOYWOYXADZOTEESXCMVSOZQFZOUBJSDIIRKHITTFIDLTKAGIOMKIXQFEHHMG
+            locals.newSigner = ID(
+                _B, _O, _Y, _W, _O, _Y, _X, _A,
+                _D, _Z, _O, _T, _E, _E, _S, _X,
+                _C, _M, _V, _S, _O, _Z, _Q, _F,
+                _Z, _O, _U, _B, _J, _S, _D, _I,
+                _I, _R, _K, _H, _I, _T, _T, _F,
+                _I, _D, _L, _T, _K, _A, _G, _I,
+                _O, _M, _K, _I, _X, _Q, _F, _E
+            );
+            // A duplicate signer would hold two votes, so only swap if the new wallet is not a signer yet.
+            locals.newIsSigner = 0;
+            for (locals.signerIdx = 0; locals.signerIdx < (sint64)QTREAT_MULTISIG_SIGNERS; locals.signerIdx++)
+            {
+                if (state.get().multisigSigners.get(locals.signerIdx) == locals.newSigner) locals.newIsSigner = 1;
+            }
+            if (state.get().multisigSigners.get(4) == locals.oldSigner && locals.newIsSigner == 0)
+            {
+                state.mut().multisigSigners.set(4, locals.newSigner);
+                // Slot 4 starts without the old key's admin-rotation approval, and no signer
+                // keeps an approval naming the new wallet (it is a signer now, not a candidate).
+                state.mut().adminApprovals.set(4, NULL_ID);
+                for (locals.signerIdx = 0; locals.signerIdx < (sint64)QTREAT_MULTISIG_SIGNERS; locals.signerIdx++)
+                {
+                    if (state.get().adminApprovals.get(locals.signerIdx) == locals.newSigner) state.mut().adminApprovals.set(locals.signerIdx, NULL_ID);
+                }
+                // An open withdrawal the old key approved, or that pays out to the old key, must be re-proposed.
+                if (state.get().pendingRevoke.active != 0
+                    && ((state.get().pendingRevoke.approvalMask & (1ULL << 4)) != 0 || state.get().pendingRevoke.destination == locals.oldSigner))
+                {
+                    state.mut().pendingRevoke.active = 0;
+                }
+            }
+        }
+
         if (state.get().stakingStartEpoch == 0)
         {
             state.mut().stakingStartEpoch = qpi.epoch();
