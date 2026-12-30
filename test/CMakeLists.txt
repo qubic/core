@@ -44,6 +44,7 @@ add_executable(
   math_lib.cpp
   network_messages.cpp
   contract_qpump.cpp
+  contract_qpool.cpp
   # oc_engine.cpp
   # platform.cpp
   # qpi_collection.cpp
