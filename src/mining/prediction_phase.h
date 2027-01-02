@@ -1,13 +1,13 @@
 #pragma once
 
-// Prediction phase of a bpp9000 epoch. Only a solution with at most BPP9000_PREDICTION_THRESHOLD errors (computor)
-// or BPP9000_PREDICTION_CANDIDATE_THRESHOLD errors (candidate) answers, an identity qualifies with its first one.
-// Once BPP9000_PREDICTION_SWITCH_COMPUTORS computors have qualified, the hours a qualified identity's network
-// answers right are counted, and with enough counted hours the identity is ranked by its accuracy.
-// A solution executed more than BPP9000_PREDICTION_DEADLINE_SEC before an hour answers that hour and the later ones.
-// When the candidate entries are full, a new candidate with a strictly better rating than the last candidate in the
-// ranking order (accuracy first, then rating) evicts it and takes its entry as a brand new one. Computors are never
-// evicted.
+// Prediction phase of a bpp9000 epoch: the queue of identities that predict. Only a solution with at most
+// BPP9000_PREDICTION_THRESHOLD errors (computor) or BPP9000_PREDICTION_CANDIDATE_THRESHOLD errors (candidate) answers,
+// an identity enters the queue with its first one. Once BPP9000_PREDICTION_SWITCH_COMPUTORS computors have entered,
+// every hour after an identity entered is a call. A solution executed in the hour before an hour's deadline answers that
+// hour only, a call no solution answered is a failure. The queue is ordered by accuracy, then entry time.
+// When the candidate entries are full, a new candidate whose stake is at least BPP9000_PREDICTION_STAKE_STEP above the stake of
+// the last candidate evicts it, the evicted stake is lost. Computors stake nothing and are never evicted.
+// A candidate needs BPP9000_PREDICTION_MIN_CALLS calls to compete for a seat.
 
 #include "platform/assert.h"
 #include "platform/m256.h"
@@ -25,7 +25,7 @@ static constexpr unsigned int PREDICTION_HOURS_PER_EPOCH = 24 * 7;
 // What a network without an output for the hour answers; never equal to a target.
 static constexpr unsigned char PREDICTION_NO_ANSWER = 2;
 
-// Ranking key of an identity that is not ranked by its accuracy; sorts after every key of one that is.
+// Ranking key of an identity that does not compete for a seat, sorts after every other key.
 static constexpr unsigned int PREDICTION_NO_RANKING_KEY = 0xFFFFFFFFU;
 // The ranking key holds the accuracy as correct * PREDICTION_ACCURACY_ONE / hours.
 static constexpr unsigned int PREDICTION_ACCURACY_ONE = 0x10000;
@@ -38,7 +38,10 @@ static_assert(BPP9000_PREDICTION_CANDIDATE_THRESHOLD <= BPP9000_PREDICTION_THRES
 static_assert(PREDICTION_MAX_HOURS <= 0xFF, "the prediction ranking key holds the counted hours in 8 bits");
 static_assert(PREDICTION_MAX_HOURS * PREDICTION_MAX_HOURS < PREDICTION_ACCURACY_ONE,
     "two different accuracies must give two different ranking keys");
-static_assert(BPP9000_PREDICTION_MIN_CORRECT >= 1, "an identity ranked by its accuracy has at least one counted hour");
+static_assert(((PREDICTION_ACCURACY_ONE << 8) | 0xFFU) < PREDICTION_NO_RANKING_KEY, "every ranking key must sort before the key of no seat");
+static_assert(BPP9000_PREDICTION_MIN_CALLS >= 1 && BPP9000_PREDICTION_MIN_CALLS <= PREDICTION_MAX_HOURS,
+    "a candidate must be able to reach the calls a seat needs");
+static_assert(BPP9000_PREDICTION_STAKE_STEP > 0, "a newcomer must stake more than the candidate it evicts");
 static_assert(BPP9000_PREDICTION_DEADLINE_SEC <= BTC_FEED_PERIOD_SEC, "the deadline of an hour must not lie before the hour it is compared with");
 static_assert(BPP9000_PREDICTION_SWITCH_CLOSE_HOURS < PREDICTION_HOURS_PER_EPOCH, "the switch must be possible in some hour of the epoch");
 
@@ -50,33 +53,39 @@ struct PredictionEntry
     unsigned int bestTick;
     // First hour that is counted for the identity.
     unsigned int firstHour;
-    // The solution whose network answers the hours still open.
+    // The identity's last solution.
     unsigned int solutionTick;
     unsigned int solutionIndexInTick;
+    // The solution that put the identity in the queue: its entry time.
+    unsigned int entryTick;
+    unsigned int entryIndexInTick;
+    // QU a candidate staked, 0 for a computor.
+    long long stake;
     unsigned short hours;
     unsigned short correct;
-    // One answer per hour after the base hour.
+    // One answer per hour after the base hour, PREDICTION_NO_ANSWER for an hour no solution answered.
     unsigned char answers[PREDICTION_MAX_HOURS];
     // The identity is a computor of the epoch.
     bool computor;
 };
 
-// The candidate a new candidate evicted to take its entry.
+// The candidate a new candidate evicted to take its entry, and the stake it lost.
 struct PredictionEviction
 {
     bool evicted;
     m256i publicKey;
+    long long stake;
 };
 
 struct PredictionPhase
 {
     unsigned int count;
     unsigned int computorsQualified;
-    // 0: training ranking.
+    // 0: before the switch, no hour is counted yet.
     unsigned int switchTick;
     // First hour that is counted at all.
     unsigned int switchFirstHour;
-    // First hour that is not closed yet, 0 in training.
+    // First hour that is not closed yet, 0 before the switch.
     unsigned int firstOpenHour;
     // digest() at its last fold into the mining digest.
     unsigned int foldedDigest;
@@ -93,7 +102,7 @@ struct PredictionPhase
     }
 
     // False for a state no node writes. The loops over the entries rely on count, the ranking key on
-    // correct <= hours <= PREDICTION_MAX_HOURS.
+    // correct <= hours <= PREDICTION_MAX_HOURS, the stake rules on stakes that are never negative.
     bool isValid() const
     {
         if (count > MAX_NUMBER_OF_MINERS || computorsQualified > count || firstOpenHour < switchFirstHour)
@@ -104,6 +113,10 @@ struct PredictionPhase
         for (unsigned int i = 0; i < count; i++)
         {
             if ((unsigned int)entries[i].hours > PREDICTION_MAX_HOURS || entries[i].correct > entries[i].hours)
+            {
+                return false;
+            }
+            if (entries[i].stake < 0 || (entries[i].computor && entries[i].stake != 0))
             {
                 return false;
             }
@@ -149,8 +162,14 @@ struct PredictionPhase
         return -1;
     }
 
-    // True if candidate a is evicted before candidate b, in the ranking order: the worse ranking key (an identity not
-    // ranked by its accuracy has the worst), then the worse best rating, then the later tick it was reached in.
+    // Entry time of an identity: the tick of the solution that put it in the queue, then that solution's place in the
+    // tick. No two identities share one.
+    static unsigned long long entryOrder(const PredictionEntry& entry)
+    {
+        return ((unsigned long long)entry.entryTick << 32) | entry.entryIndexInTick;
+    }
+
+    // True if candidate a is evicted before candidate b, in the queue order: the worse ranking key, then the later entry.
     static bool isEvictedBefore(const PredictionEntry& a, const PredictionEntry& b)
     {
         const unsigned int keyA = rankingKey(a);
@@ -159,70 +178,61 @@ struct PredictionPhase
         {
             return keyA > keyB;
         }
-        if (a.best.isBetterThan(b.best))
-        {
-            return false;
-        }
-        if (b.best.isBetterThan(a.best))
-        {
-            return true;
-        }
-        return a.bestTick > b.bestTick;
+        return entryOrder(a) > entryOrder(b);
     }
 
-    // Entry of the candidate that a new candidate with this rating evicts, -1 if none: the candidate evicted first, if
-    // the rating is strictly better than its best. A new candidate has no accuracy yet, so only the rating is compared.
-    // Of two that tie, the later entry goes.
-    int evictionIndex(const score_engine::Rating& rating) const
+    // Entry of the candidate that a new candidate with this stake evicts, -1 if none: the last candidate in the queue
+    // order, if the stake is at least BPP9000_PREDICTION_STAKE_STEP above its stake.
+    int evictionIndex(long long stake) const
     {
-        int first = -1;
+        int last = -1;
         for (unsigned int i = 0; i < count; i++)
         {
             if (entries[i].computor)
             {
                 continue;
             }
-            if (first < 0 || !isEvictedBefore(entries[first], entries[i]))
+            if (last < 0 || isEvictedBefore(entries[i], entries[last]))
             {
-                first = (int)i;
+                last = (int)i;
             }
         }
-        if (first >= 0 && rating.isBetterThan(entries[first].best))
+        if (last >= 0 && stake - entries[last].stake >= BPP9000_PREDICTION_STAKE_STEP)
         {
-            return first;
+            return last;
         }
         return -1;
     }
 
-    // True if an accepted solution with this rating changes the identity's state; its answers are needed then.
-    // A solution with more errors in its frame than BPP9000_PREDICTION_THRESHOLD (computor) or
+    // True if an accepted solution with this stake has an entry in the queue, its own or a new one, its answers are needed
+    // then. A solution with more errors in its frame than BPP9000_PREDICTION_THRESHOLD (computor) or
     // BPP9000_PREDICTION_CANDIDATE_THRESHOLD (candidate) never answers, at any shift.
     // A new identity that is not a computor finds room while fewer than PREDICTION_MAX_CANDIDATES are in, else only
     // by evicting a candidate.
-    bool needsAnswers(const m256i& publicKey, const score_engine::Rating& rating, bool isComputor) const
+    bool needsAnswers(const m256i& publicKey, const score_engine::Rating& rating, bool isComputor, long long stake) const
     {
         const unsigned int threshold = isComputor ? BPP9000_PREDICTION_THRESHOLD : BPP9000_PREDICTION_CANDIDATE_THRESHOLD;
         if (rating.error > threshold)
         {
             return false;
         }
-        const int index = find(publicKey);
-        if (index < 0)
+        if (find(publicKey) >= 0)
         {
-            if (isComputor)
-            {
-                return count < MAX_NUMBER_OF_MINERS;
-            }
-            return count - computorsQualified < PREDICTION_MAX_CANDIDATES || evictionIndex(rating) >= 0;
+            return true;
         }
-        return isSwitched() || rating.isBetterThan(entries[index].best);
+        if (isComputor)
+        {
+            return count < MAX_NUMBER_OF_MINERS;
+        }
+        return count - computorsQualified < PREDICTION_MAX_CANDIDATES || evictionIndex(stake) >= 0;
     }
 
-    // Records an accepted solution needsAnswers() agreed to. answers: the network's answer for each hour after baseHour.
-    // Before the switch the best network of the identity answers, after it the last accepted one.
+    // Records an accepted solution needsAnswers() agreed to. answers: the network's answer for each hour after baseHour,
+    // the solution answers the first hour still open and no other. stake: QU above the deposit, added to a candidate's stake.
     // A new candidate that evicts a candidate reports it in eviction.
     PredictionEntry& recordSolution(const m256i& publicKey, const score_engine::Rating& rating, unsigned int tick, unsigned int solutionIndexInTick,
-        long long nowMs, unsigned int baseHour, bool isComputor, const unsigned char* answers, PredictionEviction* eviction = nullptr)
+        long long nowMs, unsigned int baseHour, bool isComputor, long long stake, const unsigned char* answers,
+        PredictionEviction* eviction = nullptr)
     {
         const unsigned int firstHour = firstOpenHourAt(nowMs);
         int index = find(publicKey);
@@ -239,12 +249,13 @@ struct PredictionPhase
             }
             else
             {
-                index = evictionIndex(rating);
+                index = evictionIndex(stake);
                 ASSERT(index >= 0);
                 if (eviction)
                 {
                     eviction->evicted = true;
                     eviction->publicKey = entries[index].publicKey;
+                    eviction->stake = entries[index].stake;
                 }
             }
             PredictionEntry& created = entries[index];
@@ -252,6 +263,9 @@ struct PredictionPhase
             created.best = rating;
             created.bestTick = tick;
             created.firstHour = firstHour;
+            created.entryTick = tick;
+            created.entryIndexInTick = solutionIndexInTick;
+            created.stake = 0;
             created.hours = 0;
             created.correct = 0;
             created.computor = isComputor;
@@ -266,16 +280,16 @@ struct PredictionPhase
         }
         entry.solutionTick = tick;
         entry.solutionIndexInTick = solutionIndexInTick;
+        if (!entry.computor)
+        {
+            entry.stake += stake;
+        }
 
         // An hour whose deadline has passed keeps the answer it has.
-        unsigned int from = 0;
-        if (firstHour > baseHour + 1)
+        if (firstHour > baseHour && firstHour - baseHour <= PREDICTION_MAX_HOURS)
         {
-            from = firstHour - baseHour - 1;
-        }
-        if (from < PREDICTION_MAX_HOURS)
-        {
-            copyMem(entry.answers + from, answers + from, PREDICTION_MAX_HOURS - from);
+            const unsigned int answerIndex = firstHour - baseHour - 1;
+            entry.answers[answerIndex] = answers[answerIndex];
         }
         return entry;
     }
@@ -286,7 +300,7 @@ struct PredictionPhase
         return (epoch + 1) * PREDICTION_HOURS_PER_EPOCH;
     }
 
-    // Switches the epoch to the prediction ranking if enough computors have qualified and more than
+    // Switches the epoch to counting hours if enough computors have entered the queue and more than
     // BPP9000_PREDICTION_SWITCH_CLOSE_HOURS hours are left before endHour. True if it switched now.
     // The last tick of an epoch has a tick time at or after endHour, so it never switches.
     bool trySwitch(unsigned int tick, long long nowMs, unsigned int endHour)
@@ -306,31 +320,38 @@ struct PredictionPhase
         return true;
     }
 
-    // True if the identity takes part in the hour: the hour's deadline lies after the switch and after the identity qualified.
+    // True if the identity takes part in the hour: the hour's deadline lies after the switch and after the identity entered.
     bool participatesIn(const PredictionEntry& entry, unsigned int hour) const
     {
         return isSwitched() && hour >= switchFirstHour && hour >= entry.firstHour;
     }
 
-    // True once the identity answered BPP9000_PREDICTION_MIN_CORRECT hours correctly, however many hours were
-    // counted for it. A computor that is ranked stays ranked, a candidate until it is evicted.
-    static bool isRankedByAccuracy(const PredictionEntry& entry)
+    // Accuracy of an identity: correct calls * PREDICTION_ACCURACY_ONE / calls, 0 without a call.
+    static unsigned int accuracy(const PredictionEntry& entry)
     {
-        return entry.correct >= BPP9000_PREDICTION_MIN_CORRECT;
+        if (entry.hours == 0)
+        {
+            return 0;
+        }
+        return (unsigned int)entry.correct * PREDICTION_ACCURACY_ONE / entry.hours;
     }
 
-    // Ranking key of an identity, lower is better: higher accuracy (correct hours / counted hours), then more
-    // counted hours. PREDICTION_NO_RANKING_KEY while the identity is not ranked by its accuracy.
+    // Ranking key of an identity in the queue, lower is better: higher accuracy, then more counted hours, which is
+    // the earlier entry since every hour after an identity's entry is counted for it.
     static unsigned int rankingKey(const PredictionEntry& entry)
     {
-        if (!isRankedByAccuracy(entry))
+        return ((PREDICTION_ACCURACY_ONE - accuracy(entry)) << 8) | (0xFFU - entry.hours);
+    }
+
+    // Key an identity competes for a seat with: its ranking key, PREDICTION_NO_RANKING_KEY for a candidate with fewer
+    // than BPP9000_PREDICTION_MIN_CALLS calls.
+    static unsigned int seatKey(const PredictionEntry& entry)
+    {
+        if (!entry.computor && entry.hours < BPP9000_PREDICTION_MIN_CALLS)
         {
             return PREDICTION_NO_RANKING_KEY;
         }
-        const unsigned int hours = entry.hours;
-        const unsigned int correct = entry.correct;
-        const unsigned int accuracy = correct * PREDICTION_ACCURACY_ONE / hours;
-        return ((PREDICTION_ACCURACY_ONE - accuracy) << 8) | (0xFFU - hours);
+        return rankingKey(entry);
     }
 
     // Counts an hour whose target is known. Returns how many identities it was counted for.
@@ -370,7 +391,7 @@ struct PredictionPhase
         return true;
     }
 
-    // Digest of what the ranking depends on.
+    // Digest of what the ranking and the stakes depend on.
     unsigned int digest() const
     {
         KangarooTwelveStream stream;
@@ -383,6 +404,9 @@ struct PredictionPhase
             stream.update(&entry.publicKey, sizeof(entry.publicKey));
             stream.update(&entry.hours, sizeof(entry.hours));
             stream.update(&entry.correct, sizeof(entry.correct));
+            stream.update(&entry.entryTick, sizeof(entry.entryTick));
+            stream.update(&entry.entryIndexInTick, sizeof(entry.entryIndexInTick));
+            stream.update(&entry.stake, sizeof(entry.stake));
         }
         unsigned char streamDigest[32];
         stream.finalize(streamDigest);

@@ -131,12 +131,12 @@ struct SpecialCommandGetPredictionRanking
         // Attempts (hours counted for the identity) and how many of them were correct
         unsigned int hours;
         unsigned int correct;
-        // 0xFFFFFFFF while the identity is ranked by its training score
+        // Queue key, lower is better: ((0x10000 - accuracy) << 8) | (0xFF - hours)
         unsigned int predictionKey;
     };
 
     unsigned long long everIncreasingNonceAndCommandType;
-    // 0: training. Else the tick the epoch switched in
+    // 0: no hour counted yet. Else the tick the epoch switched in
     unsigned int switchTick;
     unsigned int numberOfEntries;
     Entry entries[maxNumberOfIdentities];
@@ -157,7 +157,7 @@ struct SpecialCommandGetMiningScoreWithPredictionRanking
         m256i publicKey;
         // Ranking value of the miner's best network: ((0xFFFF - shift) << 16) | error, 0xFFFFFFFF without a solution
         unsigned int score;
-        // The key the miner is ranked by, 0xFFFFFFFF while it is ranked by its training score
+        // The key the miner competes for a seat with, 0xFFFFFFFF while it does not compete
         unsigned int predictionKey;
         // 0: the miner has not qualified. Else the first hour its answers can count for; no hour before the switch counts
         unsigned int firstHour;
@@ -167,9 +167,9 @@ struct SpecialCommandGetMiningScoreWithPredictionRanking
     };
 
     unsigned long long everIncreasingNonceAndCommandType;
-    // 0: training. Else the tick the epoch switched in
+    // 0: no hour counted yet. Else the tick the epoch switched in
     unsigned int switchTick;
-    // Correct hours a miner needs to be ranked by its prediction accuracy
+    // Correct hours a miner needs to be ranked by its prediction accuracy, 0 for none
     unsigned int minCorrect;
     // Identities that have qualified; one without a place in the ranking has no entry here
     unsigned int numberOfQualified;

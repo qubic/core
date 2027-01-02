@@ -17,8 +17,10 @@ struct AntPendingSolution
     unsigned int padding;         // keeps the entry padding-free
     // Computed at receipt; the publisher re-runs the admission gate with it rather than re-scoring.
     score_engine::Rating rating;
+    // QU above the deposit the transaction adds to the identity's stake.
+    long long stake;
 };
-static_assert(sizeof(AntPendingSolution) == 32 + 32 + 8 + 4 + 4 + 8, "AntPendingSolution unexpected padding");
+static_assert(sizeof(AntPendingSolution) == 32 + 32 + 8 + 4 + 4 + 8 + 8, "AntPendingSolution unexpected padding");
 
 class AntPendingSolutions
 {
@@ -152,7 +154,7 @@ public:
 
     // Queue a solution for publication, called from request processors.
     bool add(const m256i& computorPublicKey, const SolutionRef& parentRef,
-        unsigned int anchorTick, const score_engine::Rating& rating, const m256i& nonce)
+        unsigned int anchorTick, const score_engine::Rating& rating, const m256i& nonce, long long stake = 0)
     {
         LockGuard guard(_lock);
         unsigned int slot = indexSlotFor(computorPublicKey, parentRef, nonce);
@@ -190,6 +192,7 @@ public:
         e.anchorTick = anchorTick;
         e.rating = rating;
         e.padding = 0;
+        e.stake = stake;
         _publicationTick[entryIdx] = NOT_SCHEDULED;
         if (_index[slot] == INDEX_EMPTY)
         {
@@ -278,6 +281,7 @@ public:
         e.anchorTick = 0;
         e.rating = score_engine::Rating::worst();
         e.padding = 0;
+        e.stake = 0;
         _publicationTick[entryIdx] = RECORDED;
         _index[slot] = entryIdx;
         _count++;

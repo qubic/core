@@ -142,10 +142,12 @@ static constexpr unsigned int BPP9000_PREDICTION_CANDIDATE_THRESHOLD = BPP9000_P
 static constexpr unsigned int BPP9000_PREDICTION_SWITCH_COMPUTORS = 1;
 // ... unless fewer than this many hours of the epoch are left.
 static constexpr unsigned int BPP9000_PREDICTION_SWITCH_CLOSE_HOURS = 24;
-// A solution answers an hour if it is executed more than this long before the hour.
+// A solution answers the first hour it is executed more than this long before, and no other hour.
 static constexpr unsigned int BPP9000_PREDICTION_DEADLINE_SEC = 60 * 60;
-// An identity is ranked by its prediction accuracy once it answered this many hours correctly.
-static constexpr unsigned int BPP9000_PREDICTION_MIN_CORRECT = 50;
+// A candidate needs this many counted hours (calls) to become a computor.
+static constexpr unsigned int BPP9000_PREDICTION_MIN_CALLS = 100;
+// A newcomer to a full queue must stake at least this much more than the last entry.
+static constexpr long long BPP9000_PREDICTION_STAKE_STEP = 1000000;
 
 // BTC price feed: the hourly Binance BTC/USDT price, captured through the Price oracle.
 static unsigned short BTC_PRICE_SERIES_FILE_NAME[] = L"btcPriceSeries.???";

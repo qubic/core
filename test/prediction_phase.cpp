@@ -47,28 +47,36 @@ static std::unique_ptr<PredictionPhase> makePhase()
     return phase;
 }
 
-// Qualifies identities first, first + 1, ... as computors, each answering `answer` for every hour.
+// Enters identities first, first + 1, ... as computors in ticks 1000, 1001, ..., each answering `answer` for the first
+// hour still open at nowMs.
 static void qualifyComputors(PredictionPhase& phase, unsigned int first, unsigned int number, long long nowMs, unsigned char answer)
 {
     const std::vector<unsigned char> answers = answersOf(answer);
     for (unsigned int i = 0; i < number; i++)
     {
         const score_engine::Rating r = rating(BPP9000_PREDICTION_THRESHOLD, 0);
-        ASSERT_TRUE(phase.needsAnswers(key(first + i), r, true));
-        phase.recordSolution(key(first + i), r, 1000 + i, 0, nowMs, BASE_HOUR, true, answers.data());
+        ASSERT_TRUE(phase.needsAnswers(key(first + i), r, true, 0));
+        phase.recordSolution(key(first + i), r, 1000 + i, 0, nowMs, BASE_HOUR, true, 0, answers.data());
     }
 }
 
-// Qualifies identities first, first + 1, ... that are not computors, each answering `answer` for every hour.
+// Enters identities first, first + 1, ... that are not computors in ticks 1000, 1001, ..., with no stake, each answering
+// `answer` for the first hour still open at nowMs.
 static void qualifyCandidates(PredictionPhase& phase, unsigned int first, unsigned int number, long long nowMs, unsigned char answer)
 {
     const std::vector<unsigned char> answers = answersOf(answer);
     for (unsigned int i = 0; i < number; i++)
     {
         const score_engine::Rating r = rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0);
-        ASSERT_TRUE(phase.needsAnswers(key(first + i), r, false));
-        phase.recordSolution(key(first + i), r, 1000 + i, 0, nowMs, BASE_HOUR, false, answers.data());
+        ASSERT_TRUE(phase.needsAnswers(key(first + i), r, false, 0));
+        phase.recordSolution(key(first + i), r, 1000 + i, 0, nowMs, BASE_HOUR, false, 0, answers.data());
     }
+}
+
+// Index of the answer for an hour in an entry's answer table.
+static unsigned int answerIndex(unsigned int hour)
+{
+    return hour - BASE_HOUR - 1;
 }
 
 TEST(TestPredictionPhase, DeadlineIsTheLastInstantForTheHour)
@@ -92,18 +100,18 @@ TEST(TestPredictionPhase, DeadlineAtOneHourClosesAtTheStartOfTheHourBefore)
 TEST(TestPredictionPhase, QualifyingNeedsTheThreshold)
 {
     auto phase = makePhase();
-    EXPECT_FALSE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD + 1, 0), false));
-    EXPECT_TRUE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0), false));
+    EXPECT_FALSE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD + 1, 0), false, 0));
+    EXPECT_TRUE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0), false, 0));
     // The threshold holds in every frame: a later frame does not qualify by itself.
-    EXPECT_FALSE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD + 1, 1), false));
-    EXPECT_FALSE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD + 500, 7), false));
-    EXPECT_TRUE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 7), false));
-    EXPECT_FALSE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_THRESHOLD + 1, 0), true));
-    EXPECT_TRUE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_THRESHOLD, 0), true));
+    EXPECT_FALSE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD + 1, 1), false, 0));
+    EXPECT_FALSE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD + 500, 7), false, 0));
+    EXPECT_TRUE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 7), false, 0));
+    EXPECT_FALSE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_THRESHOLD + 1, 0), true, 0));
+    EXPECT_TRUE(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_THRESHOLD, 0), true, 0));
     // A computor is held to its own threshold, not to the candidate one.
-    EXPECT_EQ(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD + 1, 0), true),
+    EXPECT_EQ(phase->needsAnswers(key(1), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD + 1, 0), true, 0),
         BPP9000_PREDICTION_CANDIDATE_THRESHOLD < BPP9000_PREDICTION_THRESHOLD);
-    EXPECT_FALSE(phase->needsAnswers(key(1), rating(score_engine::Rating::INVALID_ERROR, 0), true));
+    EXPECT_FALSE(phase->needsAnswers(key(1), rating(score_engine::Rating::INVALID_ERROR, 0), true, 0));
     EXPECT_EQ(phase->count, 0u);
 }
 
@@ -113,14 +121,14 @@ TEST(TestPredictionPhase, ACandidateSolutionAboveItsThresholdNeverUpdatesItsAnsw
     const long long nowMs = msAt(EPOCH_HOUR + 5);
     const m256i id = key(1000);
     const std::vector<unsigned char> up = answersOf(1);
-    ASSERT_TRUE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0), false));
-    phase->recordSolution(id, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0), 1000, 0, nowMs, BASE_HOUR, false, up.data());
+    ASSERT_TRUE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0), false, 0));
+    phase->recordSolution(id, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0), 1000, 0, nowMs, BASE_HOUR, false, 0, up.data());
     qualifyComputors(*phase, 0, BPP9000_PREDICTION_SWITCH_COMPUTORS, nowMs, 1);
     ASSERT_TRUE(phase->trySwitch(2000, nowMs, END_HOUR));
 
-    EXPECT_FALSE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD + 1, 0), false));
-    EXPECT_FALSE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD + 1, 9), false));
-    EXPECT_TRUE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0), false));
+    EXPECT_FALSE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD + 1, 0), false, 0));
+    EXPECT_FALSE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD + 1, 9), false, 0));
+    EXPECT_TRUE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0), false, 0));
 }
 
 TEST(TestPredictionPhase, SwitchNeedsEnoughComputors)
@@ -132,7 +140,7 @@ TEST(TestPredictionPhase, SwitchNeedsEnoughComputors)
 
     // A candidate qualifies but is not counted for the switch.
     const std::vector<unsigned char> answers = answersOf(1);
-    phase->recordSolution(key(5000), rating(100, 3), 1500, 0, nowMs, BASE_HOUR, false, answers.data());
+    phase->recordSolution(key(5000), rating(100, 3), 1500, 0, nowMs, BASE_HOUR, false, 0, answers.data());
     EXPECT_FALSE(phase->trySwitch(2000, nowMs, END_HOUR));
     EXPECT_FALSE(phase->isSwitched());
 
@@ -156,15 +164,15 @@ TEST(TestPredictionPhase, CandidatesLeaveRoomForEveryComputor)
     EXPECT_EQ(phase->computorsQualified, 0u);
 
     // No room for another candidate, a candidate already in still improves.
-    EXPECT_FALSE(phase->needsAnswers(key(200000), r, false));
-    EXPECT_TRUE(phase->needsAnswers(key(100000), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 1, 0), false));
+    EXPECT_FALSE(phase->needsAnswers(key(200000), r, false, 0));
+    EXPECT_TRUE(phase->needsAnswers(key(100000), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 1, 0), false, 0));
 
     // Every computor finds room.
     qualifyComputors(*phase, 0, NUMBER_OF_COMPUTORS, nowMs, 1);
     EXPECT_EQ(phase->count, (unsigned int)MAX_NUMBER_OF_MINERS);
     EXPECT_EQ(phase->computorsQualified, (unsigned int)NUMBER_OF_COMPUTORS);
     EXPECT_TRUE(phase->isValid());
-    EXPECT_FALSE(phase->needsAnswers(key(200000), r, false));
+    EXPECT_FALSE(phase->needsAnswers(key(200000), r, false, 0));
 }
 
 TEST(TestPredictionPhase, CandidatesFillingTheTableFirstDoNotStopTheSwitch)
@@ -179,117 +187,103 @@ TEST(TestPredictionPhase, CandidatesFillingTheTableFirstDoNotStopTheSwitch)
     EXPECT_TRUE(phase->isSwitched());
 }
 
-// Gives every candidate entry this best rating.
-static void rateCandidates(PredictionPhase& phase, const score_engine::Rating& r)
-{
-    for (unsigned int i = 0; i < phase.count; i++)
-    {
-        if (!phase.entries[i].computor)
-        {
-            phase.entries[i].best = r;
-        }
-    }
-}
-
-TEST(TestPredictionPhase, AFullTableEvictsTheLastCandidateInTheRankingOrder)
+TEST(TestPredictionPhase, AFullQueueEvictsTheLastCandidateForABetOneStepAbove)
 {
     auto phase = makePhase();
     const long long nowMs = msAt(EPOCH_HOUR + 5);
+    const score_engine::Rating r = rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0);
     qualifyComputors(*phase, 0, BPP9000_PREDICTION_SWITCH_COMPUTORS, nowMs, 1);
     qualifyCandidates(*phase, 100000, PREDICTION_MAX_CANDIDATES, nowMs, 1);
-    rateCandidates(*phase, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 10, 0));
 
-    // The worst rating of the table, but ranked by its accuracy, so it ranks above every unranked candidate.
-    const m256i ranked = key(100005);
-    const int rankedIndex = phase->find(ranked);
-    ASSERT_GE(rankedIndex, 0);
-    PredictionEntry& rankedEntry = phase->entries[rankedIndex];
-    rankedEntry.best = rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0);
-    rankedEntry.hours = 120;
-    rankedEntry.correct = BPP9000_PREDICTION_MIN_CORRECT;
-    ASSERT_TRUE(PredictionPhase::isRankedByAccuracy(rankedEntry));
-
-    // The worst rating of the unranked candidates: the last one in the ranking order.
-    const m256i victim = key(100006);
+    // Every candidate has accuracy 0, so the latest entry is the last one in the queue order.
+    const m256i victim = key(100000 + PREDICTION_MAX_CANDIDATES - 1);
     const int victimIndex = phase->find(victim);
     ASSERT_GE(victimIndex, 0);
-    phase->entries[victimIndex].best = rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 5, 0);
+    phase->entries[victimIndex].stake = 5 * BPP9000_PREDICTION_STAKE_STEP;
 
-    // Only a rating strictly better than the last one's evicts. Beating the ranked candidate's rating is not enough.
+    // One correct call ranks a candidate before every one with accuracy 0, with no stake.
+    const m256i ahead = key(100005);
+    const int aheadIndex = phase->find(ahead);
+    ASSERT_GE(aheadIndex, 0);
+    phase->entries[aheadIndex].hours = 1;
+    phase->entries[aheadIndex].correct = 1;
+
+    // Only a stake at least one step above the last one's evicts. The score does not count.
     const m256i newcomer = key(200000);
-    EXPECT_FALSE(phase->needsAnswers(newcomer, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 5, 0), false));
-    ASSERT_TRUE(phase->needsAnswers(newcomer, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 6, 0), false));
+    const long long enough = 6 * BPP9000_PREDICTION_STAKE_STEP;
+    EXPECT_FALSE(phase->needsAnswers(newcomer, rating(0, 0), false, enough - 1));
+    ASSERT_TRUE(phase->needsAnswers(newcomer, r, false, enough));
 
     const unsigned int count = phase->count;
     const std::vector<unsigned char> down = answersOf(0);
     PredictionEviction eviction;
     eviction.evicted = false;
-    const PredictionEntry& entry = phase->recordSolution(newcomer, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 6, 0), 5000, 3,
-        nowMs, BASE_HOUR, false, down.data(), &eviction);
+    const PredictionEntry& entry = phase->recordSolution(newcomer, r, 900000, 3, nowMs, BASE_HOUR, false, enough, down.data(), &eviction);
     EXPECT_TRUE(eviction.evicted);
     EXPECT_TRUE(eviction.publicKey == victim);
+    EXPECT_EQ(eviction.stake, 5 * BPP9000_PREDICTION_STAKE_STEP);
     EXPECT_EQ(phase->count, count);
     EXPECT_EQ(phase->computorsQualified, BPP9000_PREDICTION_SWITCH_COMPUTORS);
     EXPECT_LT(phase->find(victim), 0);
     EXPECT_EQ(phase->find(newcomer), victimIndex);
-    EXPECT_EQ(phase->find(ranked), rankedIndex);
+    EXPECT_EQ(phase->find(ahead), aheadIndex);
 
-    // The newcomer starts from nothing.
+    // The newcomer starts from nothing, with its own stake and entry time.
     EXPECT_EQ(entry.hours, 0);
     EXPECT_EQ(entry.correct, 0);
     EXPECT_FALSE(entry.computor);
-    EXPECT_EQ(entry.bestTick, 5000u);
+    EXPECT_EQ(entry.stake, enough);
+    EXPECT_EQ(entry.entryTick, 900000u);
+    EXPECT_EQ(entry.entryIndexInTick, 3u);
     EXPECT_EQ(entry.firstHour, PredictionPhase::firstOpenHourAt(nowMs));
-    EXPECT_EQ(entry.answers[PREDICTION_MAX_HOURS - 1], 0);
+    EXPECT_EQ(entry.answers[answerIndex(entry.firstHour)], 0);
     EXPECT_TRUE(phase->isValid());
 
-    // The evicted candidate comes back as a new one, again only by evicting. The newcomer is now the last one.
-    EXPECT_FALSE(phase->needsAnswers(victim, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 6, 0), false));
-    EXPECT_TRUE(phase->needsAnswers(victim, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 7, 0), false));
+    // The evicted candidate comes back as a new one, again only by evicting. The newcomer, the latest entry, is now
+    // the last one.
+    EXPECT_FALSE(phase->needsAnswers(victim, r, false, enough + BPP9000_PREDICTION_STAKE_STEP - 1));
+    EXPECT_TRUE(phase->needsAnswers(victim, r, false, enough + BPP9000_PREDICTION_STAKE_STEP));
 }
 
-TEST(TestPredictionPhase, WithEveryCandidateRankedTheLowestAccuracyIsEvicted)
+TEST(TestPredictionPhase, TheLowestAccuracyIsEvictedWhateverTheStakes)
 {
     auto phase = makePhase();
     const long long nowMs = msAt(EPOCH_HOUR + 5);
+    const score_engine::Rating r = rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0);
     qualifyCandidates(*phase, 100000, PREDICTION_MAX_CANDIDATES, nowMs, 1);
-    rateCandidates(*phase, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 10, 0));
     for (unsigned int i = 0; i < phase->count; i++)
     {
-        phase->entries[i].hours = 2 * BPP9000_PREDICTION_MIN_CORRECT;
-        phase->entries[i].correct = BPP9000_PREDICTION_MIN_CORRECT + 10;
+        phase->entries[i].hours = 100;
+        phase->entries[i].correct = 60;
+        phase->entries[i].stake = 10 * BPP9000_PREDICTION_STAKE_STEP;
     }
 
-    // The worst rating of the table with a high accuracy.
-    const m256i worstRated = key(100008);
-    const int worstRatedIndex = phase->find(worstRated);
-    ASSERT_GE(worstRatedIndex, 0);
-    phase->entries[worstRatedIndex].best = rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0);
+    // An equal accuracy with no stake is not the last one.
+    const m256i noStake = key(100008);
+    const int noStakeIndex = phase->find(noStake);
+    ASSERT_GE(noStakeIndex, 0);
+    phase->entries[noStakeIndex].stake = 0;
 
-    // The lowest accuracy with the best rating of the table: the last one in the ranking order.
-    const m256i victim = key(100007);
+    // The lowest accuracy, though it entered first: the last one in the queue order.
+    const m256i victim = key(100000);
     const int victimIndex = phase->find(victim);
     ASSERT_GE(victimIndex, 0);
-    PredictionEntry& victimEntry = phase->entries[victimIndex];
-    victimEntry.correct = BPP9000_PREDICTION_MIN_CORRECT;
-    victimEntry.best = rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 20, 0);
-    ASSERT_TRUE(PredictionPhase::isRankedByAccuracy(victimEntry));
+    phase->entries[victimIndex].correct = 59;
 
-    // The newcomer is compared with the last one by rating only.
     const m256i newcomer = key(200000);
-    EXPECT_FALSE(phase->needsAnswers(newcomer, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 20, 0), false));
-    ASSERT_TRUE(phase->needsAnswers(newcomer, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 21, 0), false));
+    EXPECT_FALSE(phase->needsAnswers(newcomer, r, false, BPP9000_PREDICTION_STAKE_STEP));
+    ASSERT_TRUE(phase->needsAnswers(newcomer, r, false, 11 * BPP9000_PREDICTION_STAKE_STEP));
 
     const std::vector<unsigned char> up = answersOf(1);
     PredictionEviction eviction;
     eviction.evicted = false;
-    phase->recordSolution(newcomer, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 21, 0), 5000, 0, nowMs, BASE_HOUR, false,
-        up.data(), &eviction);
+    phase->recordSolution(newcomer, r, 900000, 0, nowMs, BASE_HOUR, false, 11 * BPP9000_PREDICTION_STAKE_STEP, up.data(), &eviction);
     ASSERT_TRUE(eviction.evicted);
     EXPECT_TRUE(eviction.publicKey == victim);
+    EXPECT_EQ(eviction.stake, 10 * BPP9000_PREDICTION_STAKE_STEP);
     EXPECT_LT(phase->find(victim), 0);
     EXPECT_EQ(phase->find(newcomer), victimIndex);
-    EXPECT_EQ(phase->find(worstRated), worstRatedIndex);
+    EXPECT_EQ(phase->find(noStake), noStakeIndex);
     EXPECT_TRUE(phase->isValid());
 }
 
@@ -297,19 +291,18 @@ TEST(TestPredictionPhase, ComputorsAreNeverEvicted)
 {
     auto phase = makePhase();
     const long long nowMs = msAt(EPOCH_HOUR + 5);
+    const score_engine::Rating r = rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0);
     qualifyComputors(*phase, 0, NUMBER_OF_COMPUTORS, nowMs, 1);
     qualifyCandidates(*phase, 100000, PREDICTION_MAX_CANDIDATES, nowMs, 1);
-    rateCandidates(*phase, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 10, 0));
 
-    // Better than every computor, not better than any candidate.
-    EXPECT_FALSE(phase->needsAnswers(key(200000), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 5, 0), false));
+    // Computors have accuracy 0 and no stake too, still only a candidate can be the last one.
+    EXPECT_FALSE(phase->needsAnswers(key(200000), r, false, BPP9000_PREDICTION_STAKE_STEP - 1));
 
     const std::vector<unsigned char> up = answersOf(1);
     PredictionEviction eviction;
     eviction.evicted = false;
-    ASSERT_TRUE(phase->needsAnswers(key(200000), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 11, 0), false));
-    phase->recordSolution(key(200000), rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 11, 0), 5000, 0, nowMs, BASE_HOUR, false,
-        up.data(), &eviction);
+    ASSERT_TRUE(phase->needsAnswers(key(200000), r, false, BPP9000_PREDICTION_STAKE_STEP));
+    phase->recordSolution(key(200000), r, 900000, 0, nowMs, BASE_HOUR, false, BPP9000_PREDICTION_STAKE_STEP, up.data(), &eviction);
     ASSERT_TRUE(eviction.evicted);
     EXPECT_FALSE(phase->entries[phase->find(key(200000))].computor);
     for (unsigned int c = 0; c < NUMBER_OF_COMPUTORS; c++)
@@ -320,31 +313,59 @@ TEST(TestPredictionPhase, ComputorsAreNeverEvicted)
     EXPECT_TRUE(phase->isValid());
 }
 
-TEST(TestPredictionPhase, OfEqualWorstRatingsTheLaterTickThenTheLaterEntryIsEvicted)
+TEST(TestPredictionPhase, OfEqualAccuracyTheLaterEntryIsEvicted)
 {
     auto phase = makePhase();
     const long long nowMs = msAt(EPOCH_HOUR + 5);
+    // Candidate i entered in tick 1000 + i: the last one entered latest.
     qualifyCandidates(*phase, 100000, PREDICTION_MAX_CANDIDATES, nowMs, 1);
-    // Candidate i reached its rating in tick 1000 + i: the last one reached it latest.
     const std::vector<unsigned char> up = answersOf(1);
-    const score_engine::Rating better = rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD - 1, 0);
+    const score_engine::Rating r = rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0);
     PredictionEviction eviction;
     eviction.evicted = false;
-    phase->recordSolution(key(200000), better, 5000, 0, nowMs, BASE_HOUR, false, up.data(), &eviction);
+    phase->recordSolution(key(200000), r, 5000, 0, nowMs, BASE_HOUR, false, BPP9000_PREDICTION_STAKE_STEP, up.data(), &eviction);
     ASSERT_TRUE(eviction.evicted);
     EXPECT_TRUE(eviction.publicKey == key(100000 + PREDICTION_MAX_CANDIDATES - 1));
 
-    // Two candidates on the same latest tick: the later entry goes first, then the earlier one.
-    phase->entries[phase->find(key(100010))].bestTick = 900000;
-    phase->entries[phase->find(key(100020))].bestTick = 900000;
+    // Two candidates that entered in the same latest tick: the later place in the tick goes first, then the earlier one.
+    PredictionEntry& earlier = phase->entries[phase->find(key(100010))];
+    earlier.entryTick = 900000;
+    earlier.entryIndexInTick = 4;
+    PredictionEntry& later = phase->entries[phase->find(key(100020))];
+    later.entryTick = 900000;
+    later.entryIndexInTick = 7;
     eviction.evicted = false;
-    phase->recordSolution(key(200001), better, 5001, 0, nowMs, BASE_HOUR, false, up.data(), &eviction);
+    phase->recordSolution(key(200001), r, 5001, 0, nowMs, BASE_HOUR, false, BPP9000_PREDICTION_STAKE_STEP, up.data(), &eviction);
     ASSERT_TRUE(eviction.evicted);
     EXPECT_TRUE(eviction.publicKey == key(100020));
     eviction.evicted = false;
-    phase->recordSolution(key(200002), better, 5002, 0, nowMs, BASE_HOUR, false, up.data(), &eviction);
+    phase->recordSolution(key(200002), r, 5002, 0, nowMs, BASE_HOUR, false, BPP9000_PREDICTION_STAKE_STEP, up.data(), &eviction);
     ASSERT_TRUE(eviction.evicted);
     EXPECT_TRUE(eviction.publicKey == key(100010));
+    EXPECT_TRUE(phase->isValid());
+}
+
+TEST(TestPredictionPhase, ACandidateStakeGrowsWithEveryAcceptedSolutionAComputorStakesNothing)
+{
+    auto phase = makePhase();
+    const long long nowMs = msAt(EPOCH_HOUR + 5);
+    const std::vector<unsigned char> up = answersOf(1);
+    const m256i candidate = key(100000);
+    const m256i computor = key(0);
+
+    phase->recordSolution(candidate, rating(4000, 0), 1000, 2, nowMs, BASE_HOUR, false, 3 * BPP9000_PREDICTION_STAKE_STEP, up.data());
+    phase->recordSolution(candidate, rating(4100, 0), 1001, 0, nowMs, BASE_HOUR, false, 0, up.data());
+    const PredictionEntry& entry = phase->recordSolution(candidate, rating(3900, 0), 1005, 1, nowMs + PREDICTION_MS_PER_HOUR,
+        BASE_HOUR, false, 2 * BPP9000_PREDICTION_STAKE_STEP, up.data());
+    EXPECT_EQ(entry.stake, 5 * BPP9000_PREDICTION_STAKE_STEP);
+    // Updates and raises keep the entry time.
+    EXPECT_EQ(entry.entryTick, 1000u);
+    EXPECT_EQ(entry.entryIndexInTick, 2u);
+    EXPECT_EQ(entry.solutionTick, 1005u);
+
+    const PredictionEntry& computorEntry = phase->recordSolution(computor, rating(4000, 0), 1002, 0, nowMs, BASE_HOUR, true,
+        4 * BPP9000_PREDICTION_STAKE_STEP, up.data());
+    EXPECT_EQ(computorEntry.stake, 0);
     EXPECT_TRUE(phase->isValid());
 }
 
@@ -391,38 +412,60 @@ TEST(TestPredictionPhase, NoSwitchAtOrAfterTheEpochEnd)
     EXPECT_TRUE(next->trySwitch(2000, msAt(END_HOUR), PredictionPhase::epochEndHour(TEST_EPOCH + 1)));
 }
 
-TEST(TestPredictionPhase, BestNetworkAnswersUntilTheSwitchThenTheLastAccepted)
+TEST(TestPredictionPhase, EveryAcceptedSolutionAnswersOnlyTheFirstOpenHour)
 {
     auto phase = makePhase();
     const long long nowMs = msAt(EPOCH_HOUR + 5);
+    const unsigned int open = PredictionPhase::firstOpenHourAt(nowMs);
     const m256i id = key(0);
     const std::vector<unsigned char> up = answersOf(1);
     const std::vector<unsigned char> down = answersOf(0);
 
-    ASSERT_TRUE(phase->needsAnswers(id, rating(3000, 0), true));
-    phase->recordSolution(id, rating(3000, 0), 1000, 0, nowMs, BASE_HOUR, true, up.data());
+    ASSERT_TRUE(phase->needsAnswers(id, rating(3000, 0), true, 0));
+    const PredictionEntry& entry = phase->recordSolution(id, rating(3000, 0), 1000, 0, nowMs, BASE_HOUR, true, 0, up.data());
+    EXPECT_EQ(entry.answers[answerIndex(open)], 1);
+    EXPECT_EQ(entry.answers[answerIndex(open) - 1], PREDICTION_NO_ANSWER);
+    EXPECT_EQ(entry.answers[answerIndex(open) + 1], PREDICTION_NO_ANSWER);
+    EXPECT_EQ(entry.answers[PREDICTION_MAX_HOURS - 1], PREDICTION_NO_ANSWER);
 
-    // Before the switch a weaker solution changes nothing.
-    EXPECT_FALSE(phase->needsAnswers(id, rating(3200, 0), true));
-    // A better one replaces the answers.
-    ASSERT_TRUE(phase->needsAnswers(id, rating(2900, 0), true));
-    const PredictionEntry& entry = phase->recordSolution(id, rating(2900, 0), 1001, 2, nowMs, BASE_HOUR, true, down.data());
-    EXPECT_EQ(entry.best.error, 2900u);
-    EXPECT_EQ(entry.bestTick, 1001u);
-    EXPECT_EQ(entry.answers[PREDICTION_MAX_HOURS - 1], 0);
+    // A weaker solution answers too, also before the switch, and the best rating stays.
+    ASSERT_TRUE(phase->needsAnswers(id, rating(3200, 0), true, 0));
+    phase->recordSolution(id, rating(3200, 0), 1001, 2, nowMs, BASE_HOUR, true, 0, down.data());
+    EXPECT_EQ(entry.best.error, 3000u);
+    EXPECT_EQ(entry.bestTick, 1000u);
+    EXPECT_EQ(entry.solutionTick, 1001u);
+    EXPECT_EQ(entry.solutionIndexInTick, 2u);
+    EXPECT_EQ(entry.answers[answerIndex(open)], 0);
 
     qualifyComputors(*phase, 1, BPP9000_PREDICTION_SWITCH_COMPUTORS - 1, nowMs, 1);
     ASSERT_TRUE(phase->trySwitch(2000, nowMs, END_HOUR));
 
-    // After the switch a weaker solution answers too; the best rating stays.
-    ASSERT_TRUE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_THRESHOLD, 0), true));
-    const PredictionEntry& after = phase->recordSolution(id, rating(BPP9000_PREDICTION_THRESHOLD, 0), 2001, 5, nowMs, BASE_HOUR, true, up.data());
-    EXPECT_EQ(after.best.error, 2900u);
-    EXPECT_EQ(after.bestTick, 1001u);
-    EXPECT_EQ(after.solutionTick, 2001u);
-    EXPECT_EQ(after.solutionIndexInTick, 5u);
-    EXPECT_EQ(after.answers[PREDICTION_MAX_HOURS - 1], 1);
+    // A better solution an hour later answers the next hour, the hour before keeps its answer.
+    ASSERT_TRUE(phase->needsAnswers(id, rating(2900, 0), true, 0));
+    phase->recordSolution(id, rating(2900, 0), 2001, 5, nowMs + PREDICTION_MS_PER_HOUR, BASE_HOUR, true, 0, up.data());
+    EXPECT_EQ(entry.best.error, 2900u);
+    EXPECT_EQ(entry.bestTick, 2001u);
+    EXPECT_EQ(entry.answers[answerIndex(open)], 0);
+    EXPECT_EQ(entry.answers[answerIndex(open) + 1], 1);
+    EXPECT_EQ(entry.answers[answerIndex(open) + 2], PREDICTION_NO_ANSWER);
+    EXPECT_EQ(entry.entryTick, 1000u);
     EXPECT_EQ(phase->count, BPP9000_PREDICTION_SWITCH_COMPUTORS);
+}
+
+TEST(TestPredictionPhase, ASolutionForAnHourOutsideTheAnswerTableAnswersNothing)
+{
+    auto phase = makePhase();
+    const std::vector<unsigned char> up = answersOf(1);
+    // The first open hour is the base hour itself, then the hour after the table.
+    const PredictionEntry& early = phase->recordSolution(key(0), rating(3000, 0), 1000, 0, PredictionPhase::deadlineMs(BASE_HOUR),
+        BASE_HOUR, true, 0, up.data());
+    const PredictionEntry& late = phase->recordSolution(key(1), rating(3000, 0), 1001, 0,
+        PredictionPhase::deadlineMs(BASE_HOUR + PREDICTION_MAX_HOURS + 1), BASE_HOUR, true, 0, up.data());
+    for (unsigned int i = 0; i < PREDICTION_MAX_HOURS; i++)
+    {
+        EXPECT_EQ(early.answers[i], PREDICTION_NO_ANSWER);
+        EXPECT_EQ(late.answers[i], PREDICTION_NO_ANSWER);
+    }
 }
 
 TEST(TestPredictionPhase, AComputorSolutionAboveTheThresholdNeverAnswers)
@@ -432,28 +475,28 @@ TEST(TestPredictionPhase, AComputorSolutionAboveTheThresholdNeverAnswers)
     const m256i id = key(0);
     const std::vector<unsigned char> up = answersOf(1);
 
-    ASSERT_TRUE(phase->needsAnswers(id, rating(3000, 0), true));
-    phase->recordSolution(id, rating(3000, 0), 1000, 0, nowMs, BASE_HOUR, true, up.data());
+    ASSERT_TRUE(phase->needsAnswers(id, rating(3000, 0), true, 0));
+    phase->recordSolution(id, rating(3000, 0), 1000, 0, nowMs, BASE_HOUR, true, 0, up.data());
 
     // Before the switch: a later frame is the better rating, but not with too many errors in that frame.
-    EXPECT_FALSE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_THRESHOLD + 1, 2), true));
-    EXPECT_TRUE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_THRESHOLD, 2), true));
+    EXPECT_FALSE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_THRESHOLD + 1, 2), true, 0));
+    EXPECT_TRUE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_THRESHOLD, 2), true, 0));
 
     qualifyComputors(*phase, 1, BPP9000_PREDICTION_SWITCH_COMPUTORS - 1, nowMs, 1);
     ASSERT_TRUE(phase->trySwitch(2000, nowMs, END_HOUR));
 
     // After the switch: neither a first-frame solution nor a later-frame one above the threshold answers.
-    EXPECT_FALSE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_THRESHOLD + 1, 0), true));
-    EXPECT_FALSE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_THRESHOLD + 1, 9), true));
-    EXPECT_FALSE(phase->needsAnswers(id, rating(score_engine::Rating::INVALID_ERROR, 0), true));
-    EXPECT_TRUE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_THRESHOLD, 0), true));
+    EXPECT_FALSE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_THRESHOLD + 1, 0), true, 0));
+    EXPECT_FALSE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_THRESHOLD + 1, 9), true, 0));
+    EXPECT_FALSE(phase->needsAnswers(id, rating(score_engine::Rating::INVALID_ERROR, 0), true, 0));
+    EXPECT_TRUE(phase->needsAnswers(id, rating(BPP9000_PREDICTION_THRESHOLD, 0), true, 0));
 
     // The refused solutions left the entry as it was.
     const int index = phase->find(id);
     ASSERT_GE(index, 0);
     EXPECT_EQ(phase->entries[index].best.error, 3000u);
     EXPECT_EQ(phase->entries[index].solutionTick, 1000u);
-    EXPECT_EQ(phase->entries[index].answers[PREDICTION_MAX_HOURS - 1], 1);
+    EXPECT_EQ(phase->entries[index].answers[answerIndex(PredictionPhase::firstOpenHourAt(nowMs))], 1);
 }
 
 TEST(TestPredictionPhase, SolutionAfterTheDeadlineAnswersTheNextHour)
@@ -466,11 +509,11 @@ TEST(TestPredictionPhase, SolutionAfterTheDeadlineAnswersTheNextHour)
     ASSERT_TRUE(phase->trySwitch(2000, earlyMs, END_HOUR));
     EXPECT_EQ(phase->switchFirstHour, hour);
 
-    // One instant late for `hour`: the answer for it stays, the later hours change.
+    // One instant late for `hour`: the answer for it stays, the solution answers the next hour.
     const std::vector<unsigned char> down = answersOf(0);
-    const PredictionEntry& entry = phase->recordSolution(key(0), rating(100, 0), 2001, 0, earlyMs + 1, BASE_HOUR, true, down.data());
-    EXPECT_EQ(entry.answers[hour - BASE_HOUR - 1], 1);
-    EXPECT_EQ(entry.answers[hour - BASE_HOUR], 0);
+    const PredictionEntry& entry = phase->recordSolution(key(0), rating(100, 0), 2001, 0, earlyMs + 1, BASE_HOUR, true, 0, down.data());
+    EXPECT_EQ(entry.answers[answerIndex(hour)], 1);
+    EXPECT_EQ(entry.answers[answerIndex(hour + 1)], 0);
 
     EXPECT_EQ(phase->countHour(hour, BASE_HOUR, 1), identities);
     EXPECT_EQ(entry.hours, 1);
@@ -478,7 +521,9 @@ TEST(TestPredictionPhase, SolutionAfterTheDeadlineAnswersTheNextHour)
     EXPECT_EQ(phase->countHour(hour + 1, BASE_HOUR, 1), identities);
     EXPECT_EQ(entry.hours, 2);
     EXPECT_EQ(entry.correct, 1);
-    EXPECT_EQ(phase->entries[1].correct, 2);
+    // An identity that sent no solution for the next hour fails it.
+    EXPECT_EQ(phase->entries[1].hours, 2);
+    EXPECT_EQ(phase->entries[1].correct, 1);
 }
 
 TEST(TestPredictionPhase, HoursBeforeTheSwitchOrBeforeQualifyingAreNotCounted)
@@ -487,7 +532,7 @@ TEST(TestPredictionPhase, HoursBeforeTheSwitchOrBeforeQualifyingAreNotCounted)
     const unsigned int switchHour = EPOCH_HOUR + 6;
     const long long switchMs = PredictionPhase::deadlineMs(switchHour);
 
-    // Nothing is counted in training.
+    // Nothing is counted before the switch.
     qualifyComputors(*phase, 0, BPP9000_PREDICTION_SWITCH_COMPUTORS - 1, switchMs, 1);
     EXPECT_EQ(phase->countHour(switchHour, BASE_HOUR, 1), 0u);
 
@@ -500,9 +545,9 @@ TEST(TestPredictionPhase, HoursBeforeTheSwitchOrBeforeQualifyingAreNotCounted)
     const unsigned int lateHour = switchHour + 3;
     const std::vector<unsigned char> up = answersOf(1);
     const m256i late = key(9000);
-    ASSERT_TRUE(phase->needsAnswers(late, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0), false));
+    ASSERT_TRUE(phase->needsAnswers(late, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0), false, 0));
     const PredictionEntry& lateEntry = phase->recordSolution(late, rating(BPP9000_PREDICTION_CANDIDATE_THRESHOLD, 0), 2100, 0,
-        PredictionPhase::deadlineMs(lateHour), BASE_HOUR, false, up.data());
+        PredictionPhase::deadlineMs(lateHour), BASE_HOUR, false, 0, up.data());
     EXPECT_FALSE(phase->participatesIn(lateEntry, lateHour - 1));
     EXPECT_TRUE(phase->participatesIn(lateEntry, lateHour));
 
@@ -527,7 +572,7 @@ TEST(TestPredictionPhase, HoursBetweenQualifyingAndTheSwitchAreNotCounted)
     // One identity qualifies six hours before the switch.
     const m256i early = key(7000);
     const PredictionEntry& earlyEntry = phase->recordSolution(early, rating(BPP9000_PREDICTION_THRESHOLD, 0), 1900, 0,
-        PredictionPhase::deadlineMs(earlyHour), BASE_HOUR, true, up.data());
+        PredictionPhase::deadlineMs(earlyHour), BASE_HOUR, true, 0, up.data());
     EXPECT_EQ(earlyEntry.firstHour, earlyHour);
     EXPECT_EQ(phase->computorsQualified, 1u);
 
@@ -543,9 +588,10 @@ TEST(TestPredictionPhase, HoursBetweenQualifyingAndTheSwitchAreNotCounted)
         EXPECT_EQ(phase->countHour(hour, BASE_HOUR, 1), 0u);
     }
     EXPECT_EQ(earlyEntry.hours, 0);
+    // The early solution answered its own hour only, the first counted hour needs a solution of its own.
     EXPECT_EQ(phase->countHour(switchHour, BASE_HOUR, 1), BPP9000_PREDICTION_SWITCH_COMPUTORS);
     EXPECT_EQ(earlyEntry.hours, 1);
-    EXPECT_EQ(earlyEntry.correct, 1);
+    EXPECT_EQ(earlyEntry.correct, 0);
 }
 
 TEST(TestPredictionPhase, FirstAndLastHourOfTheAnswerTableAreCounted)
@@ -559,7 +605,7 @@ TEST(TestPredictionPhase, FirstAndLastHourOfTheAnswerTableAreCounted)
     const m256i first = key(0);
     for (unsigned int i = 0; i < BPP9000_PREDICTION_SWITCH_COMPUTORS; i++)
     {
-        phase->recordSolution(key(i), rating(BPP9000_PREDICTION_THRESHOLD, 0), 1000 + i, 0, nowMs, BASE_HOUR, true, answers.data());
+        phase->recordSolution(key(i), rating(BPP9000_PREDICTION_THRESHOLD, 0), 1000 + i, 0, nowMs, BASE_HOUR, true, 0, answers.data());
     }
     ASSERT_TRUE(phase->trySwitch(2000, nowMs, END_HOUR));
     ASSERT_EQ(phase->switchFirstHour, BASE_HOUR + 1);
@@ -568,9 +614,13 @@ TEST(TestPredictionPhase, FirstAndLastHourOfTheAnswerTableAreCounted)
     EXPECT_EQ(phase->countHour(BASE_HOUR + 1, BASE_HOUR, 1), BPP9000_PREDICTION_SWITCH_COMPUTORS);
     EXPECT_EQ(entry.hours, 1);
     EXPECT_EQ(entry.correct, 1);
+    // No solution answered the second hour: a failure.
     EXPECT_EQ(phase->countHour(BASE_HOUR + 2, BASE_HOUR, 1), BPP9000_PREDICTION_SWITCH_COMPUTORS);
     EXPECT_EQ(entry.hours, 2);
     EXPECT_EQ(entry.correct, 1);
+    // A solution in the hour before the last hour's deadline answers it.
+    phase->recordSolution(first, rating(BPP9000_PREDICTION_THRESHOLD, 0), 3000, 0, PredictionPhase::deadlineMs(BASE_HOUR + PREDICTION_MAX_HOURS),
+        BASE_HOUR, true, 0, answers.data());
     EXPECT_EQ(phase->countHour(BASE_HOUR + PREDICTION_MAX_HOURS, BASE_HOUR, 1), BPP9000_PREDICTION_SWITCH_COMPUTORS);
     EXPECT_EQ(entry.hours, 3);
     EXPECT_EQ(entry.correct, 2);
@@ -630,6 +680,22 @@ TEST(TestPredictionPhase, ALoadedStateWithCountersNoNodeWritesIsNotValid)
     entry.computor = true;
     EXPECT_TRUE(phase->isValid());
 
+    // A computor stakes nothing, a stake is never negative.
+    entry.stake = 1;
+    EXPECT_FALSE(phase->isValid());
+    entry.stake = 0;
+    EXPECT_TRUE(phase->isValid());
+    phase->entries[0].computor = false;
+    phase->computorsQualified--;
+    phase->entries[0].stake = BPP9000_PREDICTION_STAKE_STEP;
+    EXPECT_TRUE(phase->isValid());
+    phase->entries[0].stake = -1;
+    EXPECT_FALSE(phase->isValid());
+    phase->entries[0].stake = 0;
+    phase->entries[0].computor = true;
+    phase->computorsQualified++;
+    EXPECT_TRUE(phase->isValid());
+
     phase->firstOpenHour = phase->switchFirstHour - 1;
     EXPECT_FALSE(phase->isValid());
 }
@@ -654,7 +720,7 @@ TEST(TestPredictionPhase, ASolutionChosenAfterAStallIsTimedByItsTickData)
 
     const std::vector<unsigned char> up = answersOf(1);
     const PredictionEntry& entry = phase->recordSolution(key(0), rating(BPP9000_PREDICTION_THRESHOLD, 0), 1000, 0,
-        PredictionPhase::laterTimeMs(tickTimeMs, tickDataMs), BASE_HOUR, true, up.data());
+        PredictionPhase::laterTimeMs(tickTimeMs, tickDataMs), BASE_HOUR, true, 0, up.data());
     EXPECT_EQ(entry.firstHour, hour + 1);
     EXPECT_EQ(entry.answers[hour - BASE_HOUR - 1], PREDICTION_NO_ANSWER);
     EXPECT_EQ(entry.answers[hour - BASE_HOUR], 1);
@@ -700,82 +766,64 @@ TEST(TestPredictionPhase, NoAnswerIsNeverCorrect)
     EXPECT_EQ(phase->entries[0].correct, 0);
 }
 
-static PredictionEntry counted(unsigned int hours, unsigned int correct)
+static PredictionEntry counted(unsigned int hours, unsigned int correct, bool computor = false)
 {
     PredictionEntry entry;
     setMem(&entry, sizeof(entry), 0);
     entry.hours = (unsigned short)hours;
     entry.correct = (unsigned short)correct;
+    entry.computor = computor;
     return entry;
 }
 
-TEST(TestPredictionPhase, RankedByAccuracyNeedsEnoughCorrectHours)
+TEST(TestPredictionPhase, EveryIdentityHasAnAccuracyFromItsFirstCall)
 {
-    const unsigned int minCorrect = BPP9000_PREDICTION_MIN_CORRECT;
-
-    // A record passes exactly when it has the minimum of correct hours, however many hours were counted.
-    EXPECT_FALSE(PredictionPhase::isRankedByAccuracy(counted(0, 0)));
-    EXPECT_FALSE(PredictionPhase::isRankedByAccuracy(counted(minCorrect - 1, minCorrect - 1)));
-    EXPECT_TRUE(PredictionPhase::isRankedByAccuracy(counted(minCorrect, minCorrect)));
-    for (unsigned int hours = 1; hours <= PREDICTION_MAX_HOURS; hours++)
-    {
-        for (unsigned int correct = 0; correct <= hours; correct++)
-        {
-            EXPECT_EQ(PredictionPhase::isRankedByAccuracy(counted(hours, correct)), correct >= minCorrect);
-        }
-    }
-
-    // Any number of counted hours is not enough without the minimum of correct ones.
-    EXPECT_FALSE(PredictionPhase::isRankedByAccuracy(counted(PREDICTION_MAX_HOURS, 0)));
-    EXPECT_FALSE(PredictionPhase::isRankedByAccuracy(counted(PREDICTION_MAX_HOURS, minCorrect - 1)));
-    EXPECT_EQ(PredictionPhase::rankingKey(counted(PREDICTION_MAX_HOURS, minCorrect - 1)), PREDICTION_NO_RANKING_KEY);
-
-    // A wrong hour after the minimum of correct hours leaves the identity ranked, with a worse key.
-    EXPECT_TRUE(PredictionPhase::isRankedByAccuracy(counted(minCorrect + 1, minCorrect)));
-    EXPECT_NE(PredictionPhase::rankingKey(counted(minCorrect + 1, minCorrect)), PREDICTION_NO_RANKING_KEY);
-    EXPECT_LT(PredictionPhase::rankingKey(counted(minCorrect, minCorrect)), PredictionPhase::rankingKey(counted(minCorrect + 1, minCorrect)));
+    // No call is accuracy 0, below every identity with a correct call, however few calls it has.
+    EXPECT_EQ(PredictionPhase::accuracy(counted(0, 0)), 0u);
+    EXPECT_EQ(PredictionPhase::accuracy(counted(1, 1)), PREDICTION_ACCURACY_ONE);
+    EXPECT_EQ(PredictionPhase::accuracy(counted(4, 1)), PREDICTION_ACCURACY_ONE / 4);
+    EXPECT_LT(PredictionPhase::rankingKey(counted(1, 1)), PredictionPhase::rankingKey(counted(100, 60)));
+    EXPECT_LT(PredictionPhase::rankingKey(counted(PREDICTION_MAX_HOURS, 1)), PredictionPhase::rankingKey(counted(0, 0)));
+    // Of two with accuracy 0 the one with more calls entered earlier and ranks first.
+    EXPECT_LT(PredictionPhase::rankingKey(counted(5, 0)), PredictionPhase::rankingKey(counted(0, 0)));
+    EXPECT_LT(PredictionPhase::rankingKey(counted(0, 0)), PREDICTION_NO_RANKING_KEY);
 }
 
-// Counted and correct hours only grow, so no record that is ranked by accuracy can lose that with another hour.
-TEST(TestPredictionPhase, RankedByAccuracyIsKeptByEveryFurtherHour)
+TEST(TestPredictionPhase, ACandidateNeedsTheMinimumOfCallsToCompeteForASeat)
 {
-    for (unsigned int hours = 1; hours < PREDICTION_MAX_HOURS; hours++)
-    {
-        for (unsigned int correct = 0; correct <= hours; correct++)
-        {
-            if (PredictionPhase::isRankedByAccuracy(counted(hours, correct)))
-            {
-                EXPECT_TRUE(PredictionPhase::isRankedByAccuracy(counted(hours + 1, correct)));
-                EXPECT_TRUE(PredictionPhase::isRankedByAccuracy(counted(hours + 1, correct + 1)));
-            }
-        }
-    }
+    const unsigned int minCalls = BPP9000_PREDICTION_MIN_CALLS;
+    EXPECT_EQ(PredictionPhase::seatKey(counted(minCalls - 1, minCalls - 1)), PREDICTION_NO_RANKING_KEY);
+    EXPECT_EQ(PredictionPhase::seatKey(counted(minCalls, 0)), PredictionPhase::rankingKey(counted(minCalls, 0)));
+    EXPECT_EQ(PredictionPhase::seatKey(counted(PREDICTION_MAX_HOURS, 90)), PredictionPhase::rankingKey(counted(PREDICTION_MAX_HOURS, 90)));
+    // A computor competes with any number of calls.
+    EXPECT_EQ(PredictionPhase::seatKey(counted(0, 0, true)), PredictionPhase::rankingKey(counted(0, 0, true)));
+    EXPECT_EQ(PredictionPhase::seatKey(counted(3, 3, true)), PredictionPhase::rankingKey(counted(3, 3, true)));
 }
 
-// Every pair of records that are ranked by accuracy: the keys must order them as the exact fractions do.
+// Every pair of records with at least one call: the keys must order them as the exact fractions do.
 TEST(TestPredictionPhase, RankingKeyOrdersByAccuracyThenCountedHours)
 {
     std::vector<PredictionEntry> entries;
+    std::vector<unsigned int> keys;
     for (unsigned int hours = 1; hours <= PREDICTION_MAX_HOURS; hours++)
     {
         for (unsigned int correct = 0; correct <= hours; correct++)
         {
-            const PredictionEntry entry = counted(hours, correct);
-            if (PredictionPhase::isRankedByAccuracy(entry))
-            {
-                entries.push_back(entry);
-            }
+            entries.push_back(counted(hours, correct));
+            keys.push_back(PredictionPhase::rankingKey(entries.back()));
         }
     }
-    ASSERT_GT(entries.size(), 5000u);
+    ASSERT_GT(entries.size(), 14000u);
 
     unsigned long long wrong = 0;
-    for (const PredictionEntry& a : entries)
+    for (size_t i = 0; i < entries.size(); i++)
     {
-        const unsigned int keyA = PredictionPhase::rankingKey(a);
-        for (const PredictionEntry& b : entries)
+        const PredictionEntry& a = entries[i];
+        const unsigned int keyA = keys[i];
+        for (size_t j = 0; j < entries.size(); j++)
         {
-            const unsigned int keyB = PredictionPhase::rankingKey(b);
+            const PredictionEntry& b = entries[j];
+            const unsigned int keyB = keys[j];
             const unsigned int left = (unsigned int)a.correct * (unsigned int)b.hours;
             const unsigned int right = (unsigned int)b.correct * (unsigned int)a.hours;
             bool aFirst = false;
@@ -804,12 +852,11 @@ TEST(TestPredictionPhase, RankingKeyValues)
     // 54 of 72 before 60 of 90; at the same accuracy 81 of 108 before 54 of 72.
     EXPECT_LT(PredictionPhase::rankingKey(counted(72, 54)), PredictionPhase::rankingKey(counted(90, 60)));
     EXPECT_LT(PredictionPhase::rankingKey(counted(108, 81)), PredictionPhase::rankingKey(counted(72, 54)));
-    // A record of the minimum of correct hours with none wrong is before every record with a wrong hour.
-    EXPECT_LT(PredictionPhase::rankingKey(counted(BPP9000_PREDICTION_MIN_CORRECT, BPP9000_PREDICTION_MIN_CORRECT)),
-        PredictionPhase::rankingKey(counted(PREDICTION_MAX_HOURS, PREDICTION_MAX_HOURS - 1)));
-    // Every key is below the key of an identity that is not ranked by accuracy, also the worst one: the
-    // minimum of correct hours of every hour of the epoch.
-    EXPECT_LT(PredictionPhase::rankingKey(counted(PREDICTION_MAX_HOURS, BPP9000_PREDICTION_MIN_CORRECT)), PREDICTION_NO_RANKING_KEY);
+    // A record with no wrong call is before every record with a wrong one.
+    EXPECT_LT(PredictionPhase::rankingKey(counted(1, 1)), PredictionPhase::rankingKey(counted(PREDICTION_MAX_HOURS, PREDICTION_MAX_HOURS - 1)));
+    // Every key is below the key of no seat, also the worst one: no call.
+    EXPECT_EQ(PredictionPhase::rankingKey(counted(0, 0)), (PREDICTION_ACCURACY_ONE << 8) | 0xFFU);
+    EXPECT_LT(PredictionPhase::rankingKey(counted(0, 0)), PREDICTION_NO_RANKING_KEY);
     // The best possible key: every hour of the epoch right.
     EXPECT_EQ(PredictionPhase::rankingKey(counted(PREDICTION_MAX_HOURS, PREDICTION_MAX_HOURS)), 0xFFU - PREDICTION_MAX_HOURS);
 }
@@ -852,6 +899,26 @@ TEST(TestPredictionPhase, DigestFollowsTheCounts)
 
     phase->countHour(hour, BASE_HOUR, 1);
     copy->countHour(hour, BASE_HOUR, 0);
+    EXPECT_NE(copy->digest(), phase->digest());
+}
+
+TEST(TestPredictionPhase, DigestFollowsTheStakesAndTheEntryTimes)
+{
+    auto phase = makePhase();
+    const long long nowMs = msAt(EPOCH_HOUR + 5);
+    qualifyCandidates(*phase, 100000, 3, nowMs, 1);
+
+    auto copy = std::make_unique<PredictionPhase>();
+    copyMem(copy.get(), phase.get(), sizeof(PredictionPhase));
+    copy->entries[1].stake += BPP9000_PREDICTION_STAKE_STEP;
+    EXPECT_NE(copy->digest(), phase->digest());
+
+    copyMem(copy.get(), phase.get(), sizeof(PredictionPhase));
+    copy->entries[1].entryIndexInTick++;
+    EXPECT_NE(copy->digest(), phase->digest());
+
+    copyMem(copy.get(), phase.get(), sizeof(PredictionPhase));
+    copy->entries[1].entryTick++;
     EXPECT_NE(copy->digest(), phase->digest());
 }
 
