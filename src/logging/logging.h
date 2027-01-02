@@ -68,6 +68,7 @@ struct Peer;
 #define CUSTOM_MESSAGE_PREDICTION_SWITCH 5284784356374958672ULL // PRED_SWI
 #define CUSTOM_MESSAGE_PREDICTION_ANSWER 6002807230754542160ULL // PRED_ANS
 #define CUSTOM_MESSAGE_PREDICTION_RESULT 6000292647661818448ULL // PRED_RES
+#define CUSTOM_MESSAGE_PREDICTION_EVICTION 5284487488235459152ULL // PRED_EVI
 /*
 * STRUCTS FOR LOGGING
 */
@@ -242,6 +243,18 @@ struct PredictionResultLogMessage
     unsigned int hour;
     // 0 = down, 1 = up, 2 = no price: the hour is counted for nobody
     unsigned int target;
+
+    char _terminator; // Only data before "_terminator" are logged
+};
+
+// A new candidate took the entry of the last candidate of the full prediction queue, the evicted stake is lost.
+struct PredictionEvictionLogMessage
+{
+    unsigned long long _type; // CUSTOM_MESSAGE_PREDICTION_EVICTION
+    m256i evictedPublicKey;
+    m256i newPublicKey;
+    long long evictedStake;
+    long long newStake;
 
     char _terminator; // Only data before "_terminator" are logged
 };

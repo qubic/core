@@ -243,22 +243,24 @@ static unsigned long long* minerSolutionFlags = NULL;
 static unsigned long long* gAntSolutionFlags = NULL;
 static volatile m256i minerPublicKeys[MAX_NUMBER_OF_MINERS + 1];
 static volatile unsigned int minerScores[MAX_NUMBER_OF_MINERS + 1];
-// PredictionPhase::rankingKey() of each miner; PREDICTION_NO_RANKING_KEY while it is ranked by its training score
+// PredictionPhase::seatKey() of each miner, PREDICTION_NO_RANKING_KEY while it does not compete for a seat
 static volatile unsigned int minerPredictionKeys[MAX_NUMBER_OF_MINERS + 1];
-// Tick in which each miner reached its currently recorded best score, used as ranking tie-breaker
-static volatile unsigned int minerBestScoreTicks[MAX_NUMBER_OF_MINERS + 1];
+// PredictionPhase::entryOrder() of each miner, the ranking tie-breaker. NO_ENTRY_ORDER for a candidate without an entry
+// in the prediction queue, 0 for a computor without one, so it keeps its seat against every candidate that does not compete.
+static volatile unsigned long long minerEntryOrders[MAX_NUMBER_OF_MINERS + 1];
 static volatile unsigned int numberOfMiners = NUMBER_OF_COMPUTORS;
 static m256i competitorPublicKeys[(NUMBER_OF_COMPUTORS - QUORUM) * 2];
 static unsigned int competitorScores[(NUMBER_OF_COMPUTORS - QUORUM) * 2];
 static unsigned int competitorPredictionKeys[(NUMBER_OF_COMPUTORS - QUORUM) * 2];
-static unsigned int competitorTicks[(NUMBER_OF_COMPUTORS - QUORUM) * 2];
+static unsigned long long competitorEntryOrders[(NUMBER_OF_COMPUTORS - QUORUM) * 2];
 static bool competitorComputorStatuses[(NUMBER_OF_COMPUTORS - QUORUM) * 2];
 // The 225 worst current computors, copied out of the competitor list for its merge
 static m256i worstComputorPublicKeys[NUMBER_OF_COMPUTORS - QUORUM];
 static unsigned int worstComputorScores[NUMBER_OF_COMPUTORS - QUORUM];
 static unsigned int worstComputorPredictionKeys[NUMBER_OF_COMPUTORS - QUORUM];
-static unsigned int worstComputorTicks[NUMBER_OF_COMPUTORS - QUORUM];
+static unsigned long long worstComputorEntryOrders[NUMBER_OF_COMPUTORS - QUORUM];
 static constexpr unsigned int NO_MINER_SCORE = 0xFFFFFFFFU;
+static constexpr unsigned long long NO_ENTRY_ORDER = 0xFFFFFFFFFFFFFFFFULL;
 static unsigned int minimumComputorScore = NO_MINER_SCORE;
 static unsigned int minimumCandidateScore = NO_MINER_SCORE;
 static int solutionThreshold[MAX_NUMBER_EPOCH][score_engine::AlgoType::MaxAlgoCount];
@@ -670,7 +672,7 @@ static void queueAntSolution(unsigned long long processorNumber, const m256i& co
     }
 
     gAntPendingSolutions.add(computorPublicKey, parentRef, payload.anchorTick, childRating,
-        payload.nonce);
+        payload.nonce, payload.stake);
 }
 
 // Reseed the colony for a new epoch. The root seed is score->currentRandomSeed, the epoch-start
@@ -717,10 +719,10 @@ struct
     Tick etalonTick;
     m256i minerPublicKeys[MAX_NUMBER_OF_MINERS + 1];
     unsigned int minerScores[MAX_NUMBER_OF_MINERS + 1];
-    unsigned int minerBestScoreTicks[MAX_NUMBER_OF_MINERS + 1];
+    unsigned long long minerEntryOrders[MAX_NUMBER_OF_MINERS + 1];
     m256i competitorPublicKeys[(NUMBER_OF_COMPUTORS - QUORUM) * 2];
     unsigned int competitorScores[(NUMBER_OF_COMPUTORS - QUORUM) * 2];
-    unsigned int competitorTicks[(NUMBER_OF_COMPUTORS - QUORUM) * 2];
+    unsigned long long competitorEntryOrders[(NUMBER_OF_COMPUTORS - QUORUM) * 2];
     bool competitorComputorStatuses[(NUMBER_OF_COMPUTORS - QUORUM) * 2];
     m256i currentRandomSeed;    
     int solutionPublicationTicks[MAX_NUMBER_OF_SOLUTIONS];
@@ -1139,13 +1141,19 @@ static void processBroadcastMessage(const unsigned long long processorNumber, Re
 
                                 case MESSAGE_TYPE_ANT_SOLUTION:
                                 {
-                                    // Exact size, not a minimum: the payload is fixed, so a longer
-                                    // one is a different message rather than a forward-compatible
-                                    // variant of this one.
-                                    if (messagePayloadSize == sizeof(AntSolutionBroadcastPayload))
+                                    // Exact sizes, not a minimum: the payload with a stake, or the one without, which
+                                    // stakes nothing. Only the identity itself may spend its QU on a stake.
+                                    if (messagePayloadSize == sizeof(AntSolutionBroadcastPayload)
+                                        || messagePayloadSize == ANT_SOLUTION_PAYLOAD_SIZE_WITHOUT_STAKE)
                                     {
-                                        queueAntSolution(processorNumber, request->destinationPublicKey,
-                                            *(AntSolutionBroadcastPayload*)((unsigned char*)request + sizeof(BroadcastMessage)));
+                                        AntSolutionBroadcastPayload payload;
+                                        setMem(&payload, sizeof(payload), 0);
+                                        copyMem(&payload, (unsigned char*)request + sizeof(BroadcastMessage), messagePayloadSize);
+                                        if (request->sourcePublicKey != request->destinationPublicKey || payload.stake < 0)
+                                        {
+                                            payload.stake = 0;
+                                        }
+                                        queueAntSolution(processorNumber, request->destinationPublicKey, payload);
                                     }
                                 }
                                 break;
@@ -2607,7 +2615,7 @@ static void processSpecialCommand(unsigned long long processorNumber, Peer* peer
                 SpecialCommandGetMiningScoreWithPredictionRanking<MAX_NUMBER_OF_MINERS>& response = buffers.response;
                 response.everIncreasingNonceAndCommandType =
                     (request->everIncreasingNonceAndCommandType & 0xFFFFFFFFFFFFFF) | (SPECIAL_COMMAND_GET_MINING_SCORE_WITH_PREDICTION_RANKING << 56);
-                response.minCorrect = BPP9000_PREDICTION_MIN_CORRECT;
+                response.minCorrect = 0;
 
                 ACQUIRE(minerScoreArrayLock);
                 response.numberOfEntries = numberOfMiners;
@@ -3513,34 +3521,27 @@ static bool processTickTransactionContractProcedure(const Transaction* transacti
     return transaction->amount > 0;
 }
 
-// Ranking order of miners and competitors. An entry ranked by its prediction accuracy comes before every
-// entry that is not, and of two such entries the smaller prediction key ranks first. On equal prediction
-// key the score decides: it is an error count, so the smaller score ranks first, and on equal score the
-// entry that reached it in the earlier tick ranks first. Returns true if entry A ranks below entry B.
-static bool ranksBelow(unsigned int predictionKeyA, unsigned int scoreA, unsigned int tickA,
-    unsigned int predictionKeyB, unsigned int scoreB, unsigned int tickB)
+// Ranking order of miners and competitors: the smaller prediction key ranks first, so a miner that competes for a
+// seat ranks before every one that does not, and on equal key the earlier entry in the prediction queue ranks first.
+// The score does not count. Returns true if entry A ranks below entry B.
+static bool ranksBelow(unsigned int predictionKeyA, unsigned long long entryOrderA,
+    unsigned int predictionKeyB, unsigned long long entryOrderB)
 {
     if (predictionKeyA != predictionKeyB)
     {
         return predictionKeyA > predictionKeyB;
     }
-    if (scoreA != scoreB)
-    {
-        return scoreA > scoreB;
-    }
-    return tickA > tickB;
+    return entryOrderA > entryOrderB;
 }
 
-// Tick-processor only. The score of an entry only ever improves. With setPredictionKey the entry's
-// prediction key becomes newPredictionKey, better or worse; without it the key stays as it is.
+// Tick-processor only. The score of an entry only ever improves and is kept for display. The entry's prediction key
+// and entry order become the given ones, better or worse.
 static void updateMinerRankingAndFutureComputors(
     const m256i& sourcePublicKey,
     unsigned int newScore,
-    unsigned int newTick,
-    bool setPredictionKey = false,
-    unsigned int newPredictionKey = PREDICTION_NO_RANKING_KEY)
+    unsigned int newPredictionKey,
+    unsigned long long newEntryOrder)
 {
-    const unsigned int entryPredictionKey = setPredictionKey ? newPredictionKey : PREDICTION_NO_RANKING_KEY;
     ACQUIRE(minerScoreArrayLock);
     bool minerEntryChanged = false;
     unsigned int minerIndex;
@@ -3551,12 +3552,11 @@ static void updateMinerRankingAndFutureComputors(
             if (newScore < minerScores[minerIndex])
             {
                 minerScores[minerIndex] = newScore;
-                minerBestScoreTicks[minerIndex] = newTick;
-                minerEntryChanged = true;
             }
-            if (setPredictionKey && minerPredictionKeys[minerIndex] != newPredictionKey)
+            if (minerPredictionKeys[minerIndex] != newPredictionKey || minerEntryOrders[minerIndex] != newEntryOrder)
             {
                 minerPredictionKeys[minerIndex] = newPredictionKey;
+                minerEntryOrders[minerIndex] = newEntryOrder;
                 minerEntryChanged = true;
             }
 
@@ -3568,8 +3568,8 @@ static void updateMinerRankingAndFutureComputors(
         if (numberOfMiners < MAX_NUMBER_OF_MINERS)
         {
             minerPublicKeys[numberOfMiners] = sourcePublicKey;
-            minerBestScoreTicks[numberOfMiners] = newTick;
-            minerPredictionKeys[numberOfMiners] = entryPredictionKey;
+            minerEntryOrders[numberOfMiners] = newEntryOrder;
+            minerPredictionKeys[numberOfMiners] = newPredictionKey;
             minerScores[numberOfMiners++] = newScore;
             minerEntryChanged = true;
         }
@@ -3578,13 +3578,12 @@ static void updateMinerRankingAndFutureComputors(
             // The table is full. Entries beyond the computor block are kept sorted, so the
             // worst-ranked one sits at the end and is replaced only if the newcomer outranks it.
             const unsigned int worstIndex = numberOfMiners - 1;
-            if (ranksBelow(minerPredictionKeys[worstIndex], minerScores[worstIndex], minerBestScoreTicks[worstIndex],
-                entryPredictionKey, newScore, newTick))
+            if (ranksBelow(minerPredictionKeys[worstIndex], minerEntryOrders[worstIndex], newPredictionKey, newEntryOrder))
             {
                 minerPublicKeys[worstIndex] = sourcePublicKey;
-                minerPredictionKeys[worstIndex] = entryPredictionKey;
+                minerPredictionKeys[worstIndex] = newPredictionKey;
                 minerScores[worstIndex] = newScore;
-                minerBestScoreTicks[worstIndex] = newTick;
+                minerEntryOrders[worstIndex] = newEntryOrder;
                 minerIndex = worstIndex;
                 minerEntryChanged = true;
             }
@@ -3596,35 +3595,35 @@ static void updateMinerRankingAndFutureComputors(
         const m256i tmpPublicKey = minerPublicKeys[minerIndex];
         const unsigned int tmpScore = minerScores[minerIndex];
         const unsigned int tmpPredictionKey = minerPredictionKeys[minerIndex];
-        const unsigned int tmpTick = minerBestScoreTicks[minerIndex];
+        const unsigned long long tmpEntryOrder = minerEntryOrders[minerIndex];
         while (minerIndex > (unsigned int)(minerIndex < NUMBER_OF_COMPUTORS ? 0 : NUMBER_OF_COMPUTORS)
-            && ranksBelow(minerPredictionKeys[minerIndex - 1], minerScores[minerIndex - 1], minerBestScoreTicks[minerIndex - 1],
-                minerPredictionKeys[minerIndex], minerScores[minerIndex], minerBestScoreTicks[minerIndex]))
+            && ranksBelow(minerPredictionKeys[minerIndex - 1], minerEntryOrders[minerIndex - 1],
+                minerPredictionKeys[minerIndex], minerEntryOrders[minerIndex]))
         {
             minerPublicKeys[minerIndex] = minerPublicKeys[minerIndex - 1];
             minerScores[minerIndex] = minerScores[minerIndex - 1];
             minerPredictionKeys[minerIndex] = minerPredictionKeys[minerIndex - 1];
-            minerBestScoreTicks[minerIndex] = minerBestScoreTicks[minerIndex - 1];
+            minerEntryOrders[minerIndex] = minerEntryOrders[minerIndex - 1];
             minerPublicKeys[--minerIndex] = tmpPublicKey;
             minerScores[minerIndex] = tmpScore;
             minerPredictionKeys[minerIndex] = tmpPredictionKey;
-            minerBestScoreTicks[minerIndex] = tmpTick;
+            minerEntryOrders[minerIndex] = tmpEntryOrder;
         }
         // A prediction key can get worse, so the entry may also have to move towards the end of its block.
         const unsigned int lastIndexOfBlock = (minerIndex < NUMBER_OF_COMPUTORS ? NUMBER_OF_COMPUTORS : numberOfMiners) - 1;
         while (minerIndex < lastIndexOfBlock
-            && ranksBelow(minerPredictionKeys[minerIndex], minerScores[minerIndex], minerBestScoreTicks[minerIndex],
-                minerPredictionKeys[minerIndex + 1], minerScores[minerIndex + 1], minerBestScoreTicks[minerIndex + 1]))
+            && ranksBelow(minerPredictionKeys[minerIndex], minerEntryOrders[minerIndex],
+                minerPredictionKeys[minerIndex + 1], minerEntryOrders[minerIndex + 1]))
         {
             minerPublicKeys[minerIndex] = minerPublicKeys[minerIndex + 1];
             minerScores[minerIndex] = minerScores[minerIndex + 1];
             minerPredictionKeys[minerIndex] = minerPredictionKeys[minerIndex + 1];
-            minerBestScoreTicks[minerIndex] = minerBestScoreTicks[minerIndex + 1];
+            minerEntryOrders[minerIndex] = minerEntryOrders[minerIndex + 1];
             minerIndex++;
             minerPublicKeys[minerIndex] = tmpPublicKey;
             minerScores[minerIndex] = tmpScore;
             minerPredictionKeys[minerIndex] = tmpPredictionKey;
-            minerBestScoreTicks[minerIndex] = tmpTick;
+            minerEntryOrders[minerIndex] = tmpEntryOrder;
         }
     }
 
@@ -3634,7 +3633,7 @@ static void updateMinerRankingAndFutureComputors(
         competitorPublicKeys[i] = minerPublicKeys[QUORUM + i];
         competitorScores[i] = minerScores[QUORUM + i];
         competitorPredictionKeys[i] = minerPredictionKeys[QUORUM + i];
-        competitorTicks[i] = minerBestScoreTicks[QUORUM + i];
+        competitorEntryOrders[i] = minerEntryOrders[QUORUM + i];
         competitorComputorStatuses[i] = true;
 
         if (NUMBER_OF_COMPUTORS + i < numberOfMiners)
@@ -3642,13 +3641,13 @@ static void updateMinerRankingAndFutureComputors(
             competitorPublicKeys[i + (NUMBER_OF_COMPUTORS - QUORUM)] = minerPublicKeys[NUMBER_OF_COMPUTORS + i];
             competitorScores[i + (NUMBER_OF_COMPUTORS - QUORUM)] = minerScores[NUMBER_OF_COMPUTORS + i];
             competitorPredictionKeys[i + (NUMBER_OF_COMPUTORS - QUORUM)] = minerPredictionKeys[NUMBER_OF_COMPUTORS + i];
-            competitorTicks[i + (NUMBER_OF_COMPUTORS - QUORUM)] = minerBestScoreTicks[NUMBER_OF_COMPUTORS + i];
+            competitorEntryOrders[i + (NUMBER_OF_COMPUTORS - QUORUM)] = minerEntryOrders[NUMBER_OF_COMPUTORS + i];
         }
         else
         {
             competitorScores[i + (NUMBER_OF_COMPUTORS - QUORUM)] = NO_MINER_SCORE;
             competitorPredictionKeys[i + (NUMBER_OF_COMPUTORS - QUORUM)] = PREDICTION_NO_RANKING_KEY;
-            competitorTicks[i + (NUMBER_OF_COMPUTORS - QUORUM)] = 0;
+            competitorEntryOrders[i + (NUMBER_OF_COMPUTORS - QUORUM)] = NO_ENTRY_ORDER;
         }
         competitorComputorStatuses[i + (NUMBER_OF_COMPUTORS - QUORUM)] = false;
     }
@@ -3661,7 +3660,7 @@ static void updateMinerRankingAndFutureComputors(
     copyMem(worstComputorPublicKeys, competitorPublicKeys, sizeof(worstComputorPublicKeys));
     copyMem(worstComputorScores, competitorScores, sizeof(worstComputorScores));
     copyMem(worstComputorPredictionKeys, competitorPredictionKeys, sizeof(worstComputorPredictionKeys));
-    copyMem(worstComputorTicks, competitorTicks, sizeof(worstComputorTicks));
+    copyMem(worstComputorEntryOrders, competitorEntryOrders, sizeof(worstComputorEntryOrders));
     unsigned int computorPosition = 0;
     unsigned int candidatePosition = NUMBER_OF_COMPUTORS - QUORUM;
     for (unsigned int i = 0; i < (NUMBER_OF_COMPUTORS - QUORUM) * 2; i++)
@@ -3669,16 +3668,15 @@ static void updateMinerRankingAndFutureComputors(
         bool takeCandidate = (computorPosition == NUMBER_OF_COMPUTORS - QUORUM);
         if (!takeCandidate && candidatePosition < (NUMBER_OF_COMPUTORS - QUORUM) * 2)
         {
-            takeCandidate = ranksBelow(worstComputorPredictionKeys[computorPosition], worstComputorScores[computorPosition],
-                worstComputorTicks[computorPosition], competitorPredictionKeys[candidatePosition],
-                competitorScores[candidatePosition], competitorTicks[candidatePosition]);
+            takeCandidate = ranksBelow(worstComputorPredictionKeys[computorPosition], worstComputorEntryOrders[computorPosition],
+                competitorPredictionKeys[candidatePosition], competitorEntryOrders[candidatePosition]);
         }
         if (takeCandidate)
         {
             competitorPublicKeys[i] = competitorPublicKeys[candidatePosition];
             competitorScores[i] = competitorScores[candidatePosition];
             competitorPredictionKeys[i] = competitorPredictionKeys[candidatePosition];
-            competitorTicks[i] = competitorTicks[candidatePosition];
+            competitorEntryOrders[i] = competitorEntryOrders[candidatePosition];
             competitorComputorStatuses[i] = false;
             candidatePosition++;
         }
@@ -3687,7 +3685,7 @@ static void updateMinerRankingAndFutureComputors(
             competitorPublicKeys[i] = worstComputorPublicKeys[computorPosition];
             competitorScores[i] = worstComputorScores[computorPosition];
             competitorPredictionKeys[i] = worstComputorPredictionKeys[computorPosition];
-            competitorTicks[i] = worstComputorTicks[computorPosition];
+            competitorEntryOrders[i] = worstComputorEntryOrders[computorPosition];
             competitorComputorStatuses[i] = true;
             computorPosition++;
         }
@@ -3720,6 +3718,21 @@ static void updateMinerRankingAndFutureComputors(
     {
         system.futureComputors[i] = competitorPublicKeys[i - QUORUM];
     }
+}
+
+// Seat key and entry order of an identity: those of its entry in the prediction queue, else those of a miner without one.
+static void getSeatKeyAndEntryOrder(const m256i& publicKey, unsigned int& seatKey, unsigned long long& entryOrder)
+{
+    seatKey = PREDICTION_NO_RANKING_KEY;
+    entryOrder = (computorIndex(publicKey) >= 0) ? 0 : NO_ENTRY_ORDER;
+    ACQUIRE(gPredictionPhaseLock);
+    const int index = gPredictionPhase.find(publicKey);
+    if (index >= 0)
+    {
+        seatKey = PredictionPhase::seatKey(gPredictionPhase.entries[index]);
+        entryOrder = PredictionPhase::entryOrder(gPredictionPhase.entries[index]);
+    }
+    RELEASE(gPredictionPhaseLock);
 }
 
 // Tick processor only. The digest kept by the last PredictionPhase::updateFoldedDigest() enters the mining digest.
@@ -3837,8 +3850,8 @@ static void applyPredictionTarget()
                 const PredictionEntry& entry = gPredictionPhase.entries[i];
                 if (gPredictionPhase.participatesIn(entry, hour))
                 {
-                    updateMinerRankingAndFutureComputors(entry.publicKey, entry.best.rankingKey(), entry.bestTick,
-                        true, PredictionPhase::rankingKey(entry));
+                    updateMinerRankingAndFutureComputors(entry.publicKey, entry.best.rankingKey(),
+                        PredictionPhase::seatKey(entry), PredictionPhase::entryOrder(entry));
                 }
             }
             foldPredictionDigest();
@@ -3930,12 +3943,14 @@ static void processTickTransactionSolution(const MiningSolutionTransaction* tran
                     }
                 }
 
-                // A miner is ranked by its single best rating of the epoch, not by the number of
-                // accepted solutions. A standalone solution carries no reach, so it ranks at frame 0.
+                // The miner keeps its best rating for display. A standalone solution carries no reach, so it rates at
+                // frame 0. It does not enter the prediction queue.
                 const score_engine::Rating standaloneRating = { solutionScore, 0 };
                 const unsigned int newScore = standaloneRating.rankingKey();
-                const unsigned int newTick = system.tick;
-                updateMinerRankingAndFutureComputors(transaction->sourcePublicKey, newScore, newTick);
+                unsigned int seatKey = PREDICTION_NO_RANKING_KEY;
+                unsigned long long entryOrder = NO_ENTRY_ORDER;
+                getSeatKeyAndEntryOrder(transaction->sourcePublicKey, seatKey, entryOrder);
+                updateMinerRankingAndFutureComputors(transaction->sourcePublicKey, newScore, seatKey, entryOrder);
             }
         }
     }
@@ -4136,32 +4151,36 @@ static void processTickTransactionAntColonySolution(
         return;   // commit() counted this one itself
     }
 
-    // Refund AND ranking. A valid solution is refunded whether or not it improved this miner's best,
-    // and whether or not the store had room for it, ranking is best-score-only
+    // Refund AND ranking, for a valid solution whether or not it improved this miner's best and whether or not the store
+    // had room for it. A candidate in the prediction queue gets the deposit back, the QU above it are added to its stake.
+    // A computor, and a candidate the full queue does not take, get the whole amount back.
     if (transaction->claimedScore == childRating.error)
     {
-        // Refund if this score == its claimed score and the ann tree check
-        increaseEnergy(transaction->sourcePublicKey, transaction->amount);
-
-        const QuTransfer quTransfer = { m256i::zero(), transaction->sourcePublicKey, transaction->amount };
-        logger.logQuTransfer(quTransfer);
-
-        // A miner is ranked by its single best rating of the epoch: reach first, then errors.
-        // An identity ranked by its prediction accuracy keeps that rank; a solution changes no counted hour.
+        const bool isComputor = (computorIndex(transaction->sourcePublicKey) >= 0);
+        long long stake = 0;
+        if (!isComputor && transaction->amount > AntColonyMiningSolutionTransaction::minAmount())
+        {
+            stake = transaction->amount - AntColonyMiningSolutionTransaction::minAmount();
+        }
         const unsigned int newScore = childRating.rankingKey();
         bool switchedNow = false;
+        bool inQueue = false;
+        unsigned int seatKey = PREDICTION_NO_RANKING_KEY;
+        unsigned long long entryOrder = isComputor ? 0 : NO_ENTRY_ORDER;
         long long nowMs = 0;
         PredictionEviction eviction;
         eviction.evicted = false;
-        const bool isComputor = (computorIndex(transaction->sourcePublicKey) >= 0);
         if (getPredictionTickTimeMs(nextTickData, nowMs)
-            && gPredictionPhase.needsAnswers(transaction->sourcePublicKey, childRating, isComputor))
+            && gPredictionPhase.needsAnswers(transaction->sourcePublicKey, childRating, isComputor, stake))
         {
             score->computeAntAnswers(processorNumber, *childAnn, gPredictionAnswers);
             ACQUIRE(gPredictionPhaseLock);
-            gPredictionPhase.recordSolution(
+            const PredictionEntry& entry = gPredictionPhase.recordSolution(
                 transaction->sourcePublicKey, childRating, system.tick, transactionIndex, nowMs,
-                gBtcPriceFeed.image.baseHour, isComputor, gPredictionAnswers, &eviction);
+                gBtcPriceFeed.image.baseHour, isComputor, stake, gPredictionAnswers, &eviction);
+            inQueue = true;
+            seatKey = PredictionPhase::seatKey(entry);
+            entryOrder = PredictionPhase::entryOrder(entry);
             switchedNow = gPredictionPhase.trySwitch(system.tick, nowMs, PredictionPhase::epochEndHour(system.epoch));
             if (switchedNow)
             {
@@ -4169,13 +4188,31 @@ static void processTickTransactionAntColonySolution(
             }
             RELEASE(gPredictionPhaseLock);
         }
-        // The evicted candidate lost its prediction record, so it is no longer ranked by its accuracy. Its score
+        else
+        {
+            // Not recorded, an identity already in the queue keeps its place there.
+            getSeatKeyAndEntryOrder(transaction->sourcePublicKey, seatKey, entryOrder);
+        }
+
+        const long long refund = inQueue ? transaction->amount - stake : transaction->amount;
+        increaseEnergy(transaction->sourcePublicKey, refund);
+        const QuTransfer quTransfer = { m256i::zero(), transaction->sourcePublicKey, refund };
+        logger.logQuTransfer(quTransfer);
+
+        // The evicted candidate left the queue and lost its stake, so it no longer competes for a seat. Its score
         // stays: NO_MINER_SCORE never improves it.
         if (eviction.evicted)
         {
-            updateMinerRankingAndFutureComputors(eviction.publicKey, NO_MINER_SCORE, system.tick, true, PREDICTION_NO_RANKING_KEY);
+            PredictionEvictionLogMessage logMsg;
+            logMsg._type = CUSTOM_MESSAGE_PREDICTION_EVICTION;
+            logMsg.evictedPublicKey = eviction.publicKey;
+            logMsg.newPublicKey = transaction->sourcePublicKey;
+            logMsg.evictedStake = eviction.stake;
+            logMsg.newStake = stake;
+            logger.logCustomMessage(logMsg);
+            updateMinerRankingAndFutureComputors(eviction.publicKey, NO_MINER_SCORE, PREDICTION_NO_RANKING_KEY, NO_ENTRY_ORDER);
         }
-        updateMinerRankingAndFutureComputors(transaction->sourcePublicKey, newScore, system.tick);
+        updateMinerRankingAndFutureComputors(transaction->sourcePublicKey, newScore, seatKey, entryOrder);
         if (switchedNow)
         {
             applyPredictionSwitch();
@@ -4840,11 +4877,22 @@ static void publishAntSolutionFor(unsigned long long processorNumber, unsigned i
         return;
     }
 
+    // The stake rides above the deposit if the balance covers both, else the solution goes out with the deposit alone.
+    long long amount = AntColonyMiningSolutionTransaction::minAmount();
+    if (entry.stake > 0)
+    {
+        const int spectrumIndex = ::spectrumIndex(computorPublicKeys[computorIndex]);
+        if (spectrumIndex >= 0 && energy(spectrumIndex) - amount >= entry.stake)
+        {
+            amount += entry.stake;
+        }
+    }
+
     AntColonyMiningSolutionTransaction payload;
     setMem(&payload, sizeof(payload), 0);
     payload.sourcePublicKey = computorPublicKeys[computorIndex];
     payload.destinationPublicKey = m256i::zero();
-    payload.amount = AntColonyMiningSolutionTransaction::minAmount();
+    payload.amount = amount;
     payload.tick = publishTick;
     payload.inputType = AntColonyMiningSolutionTransaction::transactionType();
     payload.inputSize = AntColonyMiningSolutionTransaction::minInputSize();
@@ -5906,12 +5954,12 @@ static void beginEpoch()
     setMem((void*)minerPublicKeys, sizeof(minerPublicKeys), 0);
     setMem((void*)minerScores, sizeof(minerScores), 0xFF);
     setMem((void*)minerPredictionKeys, sizeof(minerPredictionKeys), 0xFF);
-    setMem((void*)minerBestScoreTicks, sizeof(minerBestScoreTicks), 0);
+    setMem((void*)minerEntryOrders, sizeof(minerEntryOrders), 0);
     numberOfMiners = NUMBER_OF_COMPUTORS;
     setMem(competitorPublicKeys, sizeof(competitorPublicKeys), 0);
     setMem(competitorScores, sizeof(competitorScores), 0xFF);
     setMem(competitorPredictionKeys, sizeof(competitorPredictionKeys), 0xFF);
-    setMem(competitorTicks, sizeof(competitorTicks), 0);
+    setMem(competitorEntryOrders, sizeof(competitorEntryOrders), 0);
     setMem(competitorComputorStatuses, sizeof(competitorComputorStatuses), 0);
     ACQUIRE(gPredictionPhaseLock);
     gPredictionPhase.reset();
@@ -6060,6 +6108,18 @@ static void endEpoch()
         increaseEnergy(arbitratorPublicKey, arbitratorRevenue);
         const QuTransfer quTransfer = { m256i::zero(), arbitratorPublicKey, arbitratorRevenue };
         logger.logQuTransfer(quTransfer);
+    }
+
+    // Stakes of the candidates still in the prediction queue go back to them.
+    for (unsigned int i = 0; i < gPredictionPhase.count; i++)
+    {
+        const PredictionEntry& entry = gPredictionPhase.entries[i];
+        if (!entry.computor && entry.stake > 0)
+        {
+            increaseEnergy(entry.publicKey, entry.stake);
+            const QuTransfer quTransfer = { m256i::zero(), entry.publicKey, entry.stake };
+            logger.logQuTransfer(quTransfer);
+        }
     }
 
     // Reorganize spectrum hash map (also updates spectrumInfo)
@@ -6307,13 +6367,13 @@ static bool saveAllNodeStates()
     copyMem(&nodeStateBuffer.etalonTick, &etalonTick, sizeof(etalonTick));
     copyMem(nodeStateBuffer.minerPublicKeys, (void*)minerPublicKeys, sizeof(minerPublicKeys));
     copyMem(nodeStateBuffer.minerScores, (void*)minerScores, sizeof(minerScores));
-    copyMem(nodeStateBuffer.minerBestScoreTicks, (void*)minerBestScoreTicks, sizeof(minerBestScoreTicks));
+    copyMem(nodeStateBuffer.minerEntryOrders, (void*)minerEntryOrders, sizeof(minerEntryOrders));
     copyMem(nodeStateBuffer.competitorPublicKeys, (void*)competitorPublicKeys, sizeof(competitorPublicKeys));
     copyMem(nodeStateBuffer.competitorScores, (void*)competitorScores, sizeof(competitorScores));
     copyMem(&nodeStateBuffer.predictionPhase, &gPredictionPhase, sizeof(gPredictionPhase));
     copyMem(nodeStateBuffer.minerPredictionKeys, (void*)minerPredictionKeys, sizeof(minerPredictionKeys));
     copyMem(nodeStateBuffer.competitorPredictionKeys, (void*)competitorPredictionKeys, sizeof(competitorPredictionKeys));
-    copyMem(nodeStateBuffer.competitorTicks, (void*)competitorTicks, sizeof(competitorTicks));
+    copyMem(nodeStateBuffer.competitorEntryOrders, (void*)competitorEntryOrders, sizeof(competitorEntryOrders));
     copyMem(nodeStateBuffer.competitorComputorStatuses, (void*)competitorComputorStatuses, sizeof(competitorComputorStatuses));
     copyMem(nodeStateBuffer.solutionPublicationTicks, (void*)solutionPublicationTicks, sizeof(solutionPublicationTicks));
     copyMem(nodeStateBuffer.faultyComputorFlags, (void*)faultyComputorFlags, sizeof(faultyComputorFlags));
@@ -6572,13 +6632,13 @@ static bool loadAllNodeStates()
     copyMem(&etalonTick, &nodeStateBuffer.etalonTick, sizeof(etalonTick));
     copyMem((void*)minerPublicKeys, nodeStateBuffer.minerPublicKeys, sizeof(minerPublicKeys));
     copyMem((void*)minerScores, nodeStateBuffer.minerScores, sizeof(minerScores));
-    copyMem((void*)minerBestScoreTicks, nodeStateBuffer.minerBestScoreTicks, sizeof(minerBestScoreTicks));
+    copyMem((void*)minerEntryOrders, nodeStateBuffer.minerEntryOrders, sizeof(minerEntryOrders));
     copyMem((void*)competitorPublicKeys, nodeStateBuffer.competitorPublicKeys, sizeof(competitorPublicKeys));
     copyMem((void*)competitorScores, nodeStateBuffer.competitorScores, sizeof(competitorScores));
     copyMem(&gPredictionPhase, &nodeStateBuffer.predictionPhase, sizeof(gPredictionPhase));
     copyMem((void*)minerPredictionKeys, nodeStateBuffer.minerPredictionKeys, sizeof(minerPredictionKeys));
     copyMem((void*)competitorPredictionKeys, nodeStateBuffer.competitorPredictionKeys, sizeof(competitorPredictionKeys));
-    copyMem((void*)competitorTicks, nodeStateBuffer.competitorTicks, sizeof(competitorTicks));
+    copyMem((void*)competitorEntryOrders, nodeStateBuffer.competitorEntryOrders, sizeof(competitorEntryOrders));
     copyMem((void*)competitorComputorStatuses, nodeStateBuffer.competitorComputorStatuses, sizeof(competitorComputorStatuses));
     copyMem((void*)solutionPublicationTicks, nodeStateBuffer.solutionPublicationTicks, sizeof(solutionPublicationTicks));
     copyMem((void*)faultyComputorFlags, nodeStateBuffer.faultyComputorFlags, sizeof(faultyComputorFlags));
@@ -7909,10 +7969,10 @@ static void tickProcessor(void*)
                                     ASSERT(isZero(minerSolutionFlags, NUMBER_OF_MINER_SOLUTION_FLAGS / 8));
                                     ASSERT(minerScores[0] == NO_MINER_SCORE && minerScores[MAX_NUMBER_OF_MINERS] == NO_MINER_SCORE);
                                     ASSERT(minerPredictionKeys[0] == PREDICTION_NO_RANKING_KEY && competitorPredictionKeys[0] == PREDICTION_NO_RANKING_KEY);
-                                    ASSERT(isZero((void*)minerBestScoreTicks, sizeof(minerBestScoreTicks)));
+                                    ASSERT(isZero((void*)minerEntryOrders, sizeof(minerEntryOrders)));
                                     ASSERT(isZero((void*)minerPublicKeys, sizeof(minerPublicKeys)));
                                     ASSERT(competitorScores[0] == NO_MINER_SCORE);
-                                    ASSERT(isZero(competitorTicks, sizeof(competitorTicks)));
+                                    ASSERT(isZero(competitorEntryOrders, sizeof(competitorEntryOrders)));
                                     ASSERT(isZero(competitorPublicKeys, sizeof(competitorPublicKeys)));
                                     ASSERT(isZero(competitorComputorStatuses, sizeof(competitorComputorStatuses)));
                                     ASSERT(minimumComputorScore == NO_MINER_SCORE && minimumCandidateScore == NO_MINER_SCORE);

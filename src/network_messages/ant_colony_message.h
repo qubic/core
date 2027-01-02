@@ -25,7 +25,7 @@ struct RequestAntIdentityTree
 static_assert(sizeof(RequestAntIdentityTree) == 40, "RequestAntIdentityTree unexpected size");
 
 // A pool miner hands its computor a solution over BroadcastMessage(MESSAGE_TYPE_ANT_SOLUTION); this
-// is the payload that follows the header.
+// is the payload that follows the header. A payload of ANT_SOLUTION_PAYLOAD_SIZE_WITHOUT_STAKE bytes has no stake.
 struct AntSolutionBroadcastPayload
 {
     unsigned int parentTick;            // ABSOLUTE
@@ -33,8 +33,13 @@ struct AntSolutionBroadcastPayload
     unsigned int anchorTick;            // ABSOLUTE
     unsigned int claimedScore;
     m256i nonce;
+    // QU above the deposit that the solution's transaction adds to the identity's stake. Only a message signed by the
+    // identity itself may spend them.
+    long long stake;
 };
-static_assert(sizeof(AntSolutionBroadcastPayload) == 48, "AntSolutionBroadcastPayload unexpected size");
+static_assert(sizeof(AntSolutionBroadcastPayload) == 56, "AntSolutionBroadcastPayload unexpected size");
+static constexpr unsigned int ANT_SOLUTION_PAYLOAD_SIZE_WITHOUT_STAKE = 48;
+static_assert(ANT_SOLUTION_PAYLOAD_SIZE_WITHOUT_STAKE + sizeof(long long) == sizeof(AntSolutionBroadcastPayload), "the stake must be the last field");
 
 // Max identity-tree nodes returned per response. Miners page through the
 // rest via the nextIndex cursor.

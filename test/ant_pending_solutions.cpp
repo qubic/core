@@ -192,6 +192,19 @@ TEST(TestAntColonyPending, CarriesTheScore)
     AntPendingSolution out;
     ASSERT_NE(pool->selectForPublish(key(1), 5000, out), AntPendingSolutions::NO_ENTRY);
     EXPECT_EQ(out.rating.error, 3771u);
+    EXPECT_EQ(out.stake, 0);
+}
+
+// The stake from the miner's message rides with the entry to the publisher.
+TEST(TestAntColonyPending, CarriesTheStake)
+{
+    AntPendingSolutions* pool = freshPool();
+    ASSERT_NE(pool, nullptr);
+    ASSERT_TRUE(pool->add(key(1), ref(100, 0), 5000, score_engine::Rating{ 3771, 0 }, key(900), 7000000));
+
+    AntPendingSolution out;
+    ASSERT_NE(pool->selectForPublish(key(1), 5000, out), AntPendingSolutions::NO_ENTRY);
+    EXPECT_EQ(out.stake, 7000000);
 }
 
 // A live entry is a real duplicate, whether it has been scheduled or not.
